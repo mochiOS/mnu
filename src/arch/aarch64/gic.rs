@@ -1,12 +1,13 @@
-//! Assigned GICv2 CPU-interface mechanism. No Distributor discovery, routing,
-//! device ownership or board addresses belong in this module. EL2 retains
-//! those resources and supplies the Domain's virtual CPU interface separately.
+//! GICv2 CPU-interface mechanism and direct-boot timer routing. The frontend
+//! admits physical resources, or EL2 supplies only a virtual CPU interface.
 use crate::percpu::hardware_id;
 use core::{
     arch::asm,
     marker::PhantomData,
     ptr::{read_volatile, write_volatile},
 };
+#[cfg(not(mnu_arch_probe))]
+use spin::Once;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -14,6 +15,93 @@ pub enum Error {
     InterruptsEnabled,
     WrongCpu,
     RegisterRejected,
+}
+
+/// Physical GICv2 resources admitted by an EL1 firmware frontend. A native
+/// boot can route its local timer without acquiring any virtual IRQ channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(not(mnu_arch_probe))]
+pub struct NativeTimer {
+    pub distributor: u64,
+    pub cpu_interface: u64,
+    pub interrupt: u32,
+}
+
+#[cfg(not(mnu_arch_probe))]
+static NATIVE_TIMER: Once<NativeTimer> = Once::new();
+
+/// # Safety
+/// The non-secure boot CPU exclusively owns these two distinct 4 KiB MMIO
+/// pages and the banked PPI. No firmware, CPU or driver may program them
+/// concurrently. Register this once, before entering the kernel.
+#[cfg(not(mnu_arch_probe))]
+pub unsafe fn install_native_timer(timer: NativeTimer) -> Result<(), Error> {
+    if [timer.distributor, timer.cpu_interface]
+        .into_iter()
+        .any(|base| base == 0 || base & 4095 != 0 || base >= 1 << 48)
+        || timer.distributor == timer.cpu_interface
+        || !(16..32).contains(&timer.interrupt)
+    {
+        return Err(Error::InvalidRange);
+    }
+    let mut installed = false;
+    NATIVE_TIMER.call_once(|| {
+        installed = true;
+        timer
+    });
+    if !installed {
+        return Err(Error::RegisterRejected);
+    }
+    Ok(())
+}
+
+#[cfg(not(mnu_arch_probe))]
+pub(crate) fn native_timer() -> Option<NativeTimer> {
+    NATIVE_TIMER.get().copied()
+}
+
+/// # Safety
+/// `base` is the admitted non-secure Distributor, mapped Device/RW. IRQs
+/// remain masked, and the boot CPU exclusively owns the visible interrupts.
+#[cfg(not(mnu_arch_probe))]
+pub(crate) unsafe fn enable_timer_ppi(base: u64, interrupt: u32) -> Result<(), Error> {
+    if crate::arch::interrupts::are_enabled() {
+        return Err(Error::InterruptsEnabled);
+    }
+    // SAFETY: All offsets are architectural registers within that mapped page.
+    let read = |offset| unsafe { read_volatile((base + offset) as *const u32) };
+    let write = |offset, value| unsafe { write_volatile((base + offset) as *mut u32, value) };
+    let timer_bit = 1 << interrupt;
+    let banks = (read(4) & 31) + 1;
+    for bank in 0..u64::from(banks) {
+        let enabled = read(0x100 + bank * 4);
+        let active = read(0x300 + bank * 4);
+        let foreign_mask = if bank == 0 {
+            0xffff_0000 & !timer_bit
+        } else {
+            u32::MAX
+        };
+        if enabled & foreign_mask != 0 || active != 0 {
+            return Err(Error::RegisterRejected);
+        }
+    }
+    let config_bit = 2 << ((interrupt - 16) * 2);
+    write(0x180, timer_bit);
+    write(0xc04, read(0xc04) & !config_bit);
+    let offset = 0x400 + u64::from(interrupt / 4) * 4;
+    let shift = (interrupt % 4) * 8;
+    write(offset, (read(offset) & !(0xff << shift)) | (0x80 << shift));
+    // Non-secure CTLR bit 0 enables Group 1 where grouping is supported.
+    // The security configuration and interrupts owned by firmware are untouched.
+    write(0, read(0) | 1);
+    write(0x100, timer_bit);
+    // SAFETY: Order Distributor writes before the CPU interface is enabled.
+    unsafe { asm!("dsb sy", "isb", options(nostack, preserves_flags)) };
+    if read(0) & 1 == 0 || read(0x100) & timer_bit == 0 || read(0xc04) & config_bit != 0 {
+        write(0x180, timer_bit);
+        return Err(Error::RegisterRejected);
+    }
+    Ok(())
 }
 
 /// A CPU-local, privately mapped GICC/GICV register bank. It cannot be sent to
@@ -32,7 +120,7 @@ impl CpuInterface {
     pub unsafe fn new(base: u64, size: u64) -> Result<Self, Error> {
         if base == 0
             || base & 4095 != 0
-            || size != mnu_abi::arm64_interrupts::CPU_INTERFACE_SIZE
+            || !matches!(size, 4096 | mnu_abi::arm64_interrupts::CPU_INTERFACE_SIZE)
             || !super::memory::VirtAddr::is_canonical(base)
             || base
                 .checked_add(size - 1)

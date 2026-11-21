@@ -200,9 +200,9 @@ mod arm {
             core::ptr::write_volatile(GICD as *mut u32, 1);
             check(matches!(arch::gic::CpuInterface::new(GICC as u64 + 4, 8192),
                 Err(arch::gic::Error::InvalidRange)), "misaligned CPU interface accepted");
-            check(matches!(arch::gic::CpuInterface::new(GICC as u64, 4096),
+            check(matches!(arch::gic::CpuInterface::new(GICC as u64, 2048),
                 Err(arch::gic::Error::InvalidRange)), "short CPU interface accepted");
-            let mut interface = arch::gic::CpuInterface::new(GICC as u64, 8192)
+            let mut interface = arch::gic::CpuInterface::new(GICC as u64, 4096)
                 .unwrap_or_else(|_| fail("assigned CPU interface rejected"));
             check(interface.enable().is_ok(), "CPU interface enable");
             check(interface.acknowledge().unwrap_or_else(|_| fail("spurious acknowledge")).is_none(),
