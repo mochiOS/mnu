@@ -83,6 +83,8 @@ pub enum MemoryType {
     KernelStack = 6,
     PageTable = 7,
     Framebuffer = 8,
+    /// Kernel image and retained boot objects. Never a driver MMIO aperture.
+    KernelImage = 9,
 }
 
 #[repr(C)]
