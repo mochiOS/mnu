@@ -303,6 +303,46 @@ pub fn unmap_kernel_page(page: Page<Size4KiB>) -> Result<Option<PhysFrame<Size4K
     }
 }
 
+/// Give a boot frontend temporary read-only access to an admitted device page.
+///
+/// # Safety
+/// Only the boot CPU runs, with IRQs masked. `physical` names a page of owned
+/// MMIO with safe reads for the callback. The callback may only perform MMIO
+/// reads and must not retain the mapping or reenter the VM or frame allocator.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn with_boot_mmio_page<T>(physical: u64, read: impl FnOnce(u64) -> T) -> Option<T> {
+    const APERTURE: u64 = 0xffff_c000_0000_4000;
+    if crate::arch::interrupts::are_enabled()
+        || physical & 4095 != 0
+        || !frame::is_allowed_mmio_range(physical, 4096)
+    {
+        return None;
+    }
+    let frame = PhysFrame::containing_address(arch64::PhysAddr::try_new(physical).ok()?);
+    let page = Page::containing_address(VirtAddr::new(APERTURE));
+    let mut table = PAGE_TABLE.lock();
+    let table = table.as_mut()?;
+    if !table.page_is_vacant(page) {
+        return None;
+    }
+    let mut allocator = frame::lock_allocator();
+    let allocator = allocator.as_mut()?;
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::NO_EXECUTE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH
+        | PageTableFlags::BIT_52;
+    // SAFETY: The page is vacant, the range is admitted and the page table
+    // remains exclusively borrowed for the entire mapping lifetime.
+    unsafe { table.map_to(page, frame, flags, allocator).ok()?.flush() };
+    let result = read(APERTURE);
+    let Ok((_, flush)) = table.unmap(page) else {
+        crate::arch::halt()
+    };
+    flush.flush();
+    Some(result)
+}
+
 pub(crate) fn release_kernel_range(addr: u64, len: u64) -> Result<()> {
     if len == 0 {
         return Ok(());

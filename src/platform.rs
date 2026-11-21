@@ -61,6 +61,22 @@ pub struct PlatformOps {
 }
 
 static PLATFORM_OPS: SpinLock<Option<&'static PlatformOps>> = SpinLock::new(None);
+static BOOT_REALTIME: SpinLock<Option<fn() -> Option<u64>>> = SpinLock::new(None);
+
+/// Select the trusted platform's UTC reader before entering the kernel. It
+/// runs once during initialization after the kernel page table is available.
+pub fn install_boot_realtime(source: fn() -> Option<u64>) -> Result<(), PlatformError> {
+    let mut slot = BOOT_REALTIME.lock();
+    if slot.is_some() {
+        return Err(PlatformError::InvalidRequest);
+    }
+    *slot = Some(source);
+    Ok(())
+}
+
+pub(crate) fn take_boot_realtime() -> Option<fn() -> Option<u64>> {
+    BOOT_REALTIME.lock().take()
+}
 
 pub fn install(ops: &'static PlatformOps) -> Result<(), PlatformError> {
     let mut slot = PLATFORM_OPS.lock();

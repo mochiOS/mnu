@@ -42,6 +42,8 @@ pub enum RealtimeError {
 pub fn initialize_realtime() -> Result<(), RealtimeError> {
     let seconds = if crate::hypervisor_guest::is_active() {
         crate::hypervisor_guest::realtime_seconds().ok_or(RealtimeError::Unavailable)?
+    } else if let Some(read_utc) = crate::platform::take_boot_realtime() {
+        read_utc().ok_or(RealtimeError::Unavailable)?
     } else {
         let date = crate::cpu::rtc_utc().ok_or(RealtimeError::Unavailable)?;
         mnu_time_core::unix_seconds(date).map_err(|error| match error {
