@@ -705,12 +705,12 @@ impl Mailbox {
         receiver_generation: u64,
         output: &mut [u8],
     ) -> Option<(u64, usize)> {
-        if self.count == 0 {
+        if self.count > MAILBOX_CAP {
+            self.quarantine("ipc mailbox queue count out of range");
             return None;
         }
-        let original = self.count;
-        for _ in 0..original {
-            let slot_idx = self.dequeue_slot()?;
+        for offset in 0..self.count {
+            let slot_idx = self.queue[(self.head + offset) % MAILBOX_CAP] as usize;
             let Some(msg) = self.slots.get(slot_idx).and_then(Option::as_deref) else {
                 self.quarantine("ipc mailbox queue points to an empty slot");
                 return None;
@@ -722,15 +722,24 @@ impl Mailbox {
                 || msg.to_generation != receiver_generation
                 || !msg.is_reply
             {
-                if self.enqueue_slot(slot_idx).is_err() {
-                    let _ = self.free_slot(slot_idx);
-                    return None;
-                }
                 continue;
             }
             let copy_len = core::cmp::min(msg.len, output.len());
             output[..copy_len].copy_from_slice(&msg.data[..copy_len]);
             let from = msg.from;
+            // Remove just the selected reply. Rotating the prefix during the
+            // scan moves earlier notifications behind later ones.
+            if offset == 0 {
+                self.dequeue_slot()?;
+            } else {
+                for position in offset..self.count - 1 {
+                    let index = (self.head + position) % MAILBOX_CAP;
+                    let next = (index + 1) % MAILBOX_CAP;
+                    self.queue[index] = self.queue[next];
+                }
+                self.tail = (self.tail + MAILBOX_CAP - 1) % MAILBOX_CAP;
+                self.count -= 1;
+            }
             if !self.free_slot(slot_idx) {
                 return None;
             }
