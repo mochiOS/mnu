@@ -122,7 +122,7 @@ static COPY_ON_WRITE_FAULTS: AtomicU64 = AtomicU64::new(0);
 static COPY_ON_WRITE_PAGES_COPIED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "performance-instrumentation")]
-const ALLOCATION_THREAD_SLOTS: usize = 64;
+const ALLOCATION_THREAD_SLOTS: usize = crate::task::ThreadQueue::MAX_THREADS;
 #[cfg(feature = "performance-instrumentation")]
 const ALLOCATION_CONTEXT_SLOTS: usize =
     ALLOCATION_THREAD_SLOTS + mnu_abi::performance::PERFORMANCE_CPU_SLOTS;
