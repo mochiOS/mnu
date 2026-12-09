@@ -476,7 +476,9 @@ pub fn physical_memory_offset() -> Option<u64> {
 }
 
 fn user_page_flags_in_table(table_phys: u64, page_addr: u64) -> Option<PageTableFlags> {
-    // Ensure SMAP/SMEP disabled while dereferencing HHDM pointers
+    // The x86 direct map is supervisor-only. The user address only supplies
+    // indices, so leave both protections enabled throughout this walk.
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
     let phys_off = physical_memory_offset()?;
@@ -554,16 +556,30 @@ fn with_user_leaf_entry_mut<R>(
     page_addr: u64,
     inspect: impl FnOnce(&mut PageTableEntry) -> R,
 ) -> Option<R> {
-    with_user_leaf_requiring(table_phys, page_addr, PageTableFlags::empty(), inspect)
+    with_user_leaf_table(table_phys, page_addr, LeafLookup::Existing, |table, index| {
+        Ok(inspect(&mut table[index]))
+    })?
+    .ok()
 }
 
-fn with_user_leaf_requiring<R>(
+enum LeafLookup {
+    Existing,
+    #[cfg(target_arch = "x86_64")]
+    PrivateWrite,
+}
+
+fn with_user_leaf_table<R>(
     table_phys: u64,
     page_addr: u64,
-    additional: PageTableFlags,
-    inspect: impl FnOnce(&mut PageTableEntry) -> R,
-) -> Option<R> {
-    let required = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | additional;
+    lookup: LeafLookup,
+    inspect: impl FnOnce(&mut PageTable, usize) -> Result<R>,
+) -> Option<Result<R>> {
+    let required = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    let required = match lookup {
+        LeafLookup::Existing => required,
+        #[cfg(target_arch = "x86_64")]
+        LeafLookup::PrivateWrite => required | PageTableFlags::WRITABLE,
+    };
     let phys_off = physical_memory_offset()?;
     let vaddr = VirtAddr::new(page_addr);
     let l4 = unsafe { &mut *((table_phys + phys_off) as *mut PageTable) };
@@ -580,7 +596,17 @@ fn with_user_leaf_requiring<R>(
         return None;
     }
     let l2 = unsafe { &mut *((l3e.addr().as_u64() + phys_off) as *mut PageTable) };
-    let l2e = &l2[vaddr.p2_index()];
+    let l2e = &mut l2[vaddr.p2_index()];
+    // At a 2 MiB boundary keep the whole admitted write window on the fast
+    // path. Never split a large mapping or change an existing ancestor here.
+    #[cfg(target_arch = "x86_64")]
+    if l2e.is_unused() && matches!(lookup, LeafLookup::PrivateWrite) {
+        let table = match frame::allocate_zeroed_frame() {
+            Ok(table) => table,
+            Err(error) => return Some(Err(error)),
+        };
+        l2e.set_addr(table.start_address(), required);
+    }
     if l2e.is_unused()
         || !l2e.flags().contains(required)
         || l2e.flags().contains(PageTableFlags::HUGE_PAGE)
@@ -588,7 +614,7 @@ fn with_user_leaf_requiring<R>(
         return None;
     }
     let l1 = unsafe { &mut *((l2e.addr().as_u64() + phys_off) as *mut PageTable) };
-    Some(inspect(&mut l1[vaddr.p1_index()]))
+    Some(inspect(l1, ((page_addr >> 12) & 511) as usize))
 }
 
 /// # Safety
@@ -608,6 +634,8 @@ pub(crate) unsafe fn next_user_page_entry_bounded(
 ) -> Result<Option<u64>> {
     use super::sparse_page_walk::{self, Entry};
     let offset = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
+    // Walk only supervisor direct-map entries, never the user mapping.
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     sparse_page_walk::next(table, start, end, |table, index, level| {
         if !budget.take(1) {
