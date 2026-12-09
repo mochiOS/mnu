@@ -27,6 +27,9 @@ static FRAME_ALLOCATOR: Mutex<Option<MnuFrameAllocator>> = Mutex::new(None);
 pub(crate) struct MnuFrameAllocator {
     /// メモリマップ
     memory_map: &'static [MemoryRegion],
+    // The boot map is immutable. Recycled frames usually come from the same
+    // usable span, even after the bump cursor has moved to a different one.
+    recent_usable: core::ops::Range<u64>,
     /// バンプアロケータの次フレームインデックス
     next_frame: usize,
     /// `next_frame` を含む、またはその次にあるメモリマップ領域
@@ -100,6 +103,7 @@ impl MnuFrameAllocator {
             ^ FRAME_FREE_COOKIE_CONST;
         Self {
             memory_map,
+            recent_usable: 0..0,
             next_frame: 0x100000 / 4096, // 1MB から開始（低位メモリ予約領域をスキップ）
             next_region: 0,
             free_list_head: 0,
@@ -195,12 +199,22 @@ impl MnuFrameAllocator {
         performance::gauge_subtract(GaugeMetric::FramesQuarantined, 1);
     }
 
-    fn is_usable_frame_addr(&self, phys_addr: u64) -> bool {
-        self.memory_map.iter().any(|r| {
-            r.region_type == MemoryType::Usable
-                && phys_addr >= r.start
-                && phys_addr < r.start + r.len
-        })
+    fn is_usable_frame_addr(&mut self, phys_addr: u64) -> bool {
+        if self.recent_usable.contains(&phys_addr) {
+            return true;
+        }
+        for region in self.memory_map {
+            if region.region_type != MemoryType::Usable || phys_addr < region.start {
+                continue;
+            }
+            if let Some(end) = region.start.checked_add(region.len) {
+                if phys_addr < end {
+                    self.recent_usable = region.start..end;
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn deallocate_frame(&mut self, frame: PhysFrame) -> bool {
@@ -557,8 +571,8 @@ pub fn performance_snapshot() -> (u64, mnu_abi::performance::FrameFragmentationS
 
 /// 指定した物理アドレスがアロケータ管理対象の Usable フレームか判定
 pub fn is_usable_physical_address(phys_addr: u64) -> bool {
-    let guard = lock_allocator();
-    let Some(alloc) = guard.as_ref() else {
+    let mut guard = lock_allocator();
+    let Some(alloc) = guard.as_mut() else {
         return false;
     };
     alloc.is_usable_frame_addr(phys_addr)
