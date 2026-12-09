@@ -853,22 +853,21 @@ pub(super) fn page_fault_handler(
         registers.iret.cs = crate::mem::gdt::user_code_selector() as u64 | 3;
         registers.iret.ss = crate::mem::gdt::user_data_selector() as u64 | 3;
     }
-    let user_page_table = is_user_mode
-        .then(|| {
-            crate::task::current_thread_id()
-                .and_then(|tid| crate::task::with_thread(tid, |thread| thread.process_id()))
-                .and_then(|pid| {
-                    crate::task::with_process(pid, |process| process.page_table()).flatten()
-                })
-        })
-        .flatten();
+    // Normal demand faults already acquire the root under with_process_vm.
+    // Only COW and the final diagnostic need a separate root lookup. Keep
+    // the same snapshot for both if COW resolution fails.
+    let user_page_table = core::cell::LazyCell::new(|| {
+        crate::task::current_thread_id()
+            .and_then(|tid| crate::task::with_thread(tid, |thread| thread.process_id()))
+            .and_then(|pid| crate::task::with_process(pid, |process| process.page_table()).flatten())
+    });
 
     let mut copy_on_write_failed = false;
     if is_user_mode
         && error_code.contains(x86_64::structures::idt::PageFaultErrorCode::PROTECTION_VIOLATION)
         && error_code.contains(x86_64::structures::idt::PageFaultErrorCode::CAUSED_BY_WRITE)
     {
-        if let Some(table) = user_page_table {
+        if let Some(table) = *user_page_table {
             match crate::syscall::process::resolve_user_copy_on_write(table, faulting_addr.as_u64())
             {
                 Ok(true) => {
@@ -947,7 +946,7 @@ pub(super) fn page_fault_handler(
     );
 
     let translated = if is_user_mode {
-        user_page_table
+        (*user_page_table)
             .and_then(|table| translate_current_user_fault(table, faulting_addr.as_u64()))
             .map(PhysAddr::new)
     } else {
