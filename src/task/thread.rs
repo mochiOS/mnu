@@ -288,7 +288,8 @@ const KSTACK_POOL_SIZE: usize = KSTACK_SLOT_STRIDE * KSTACK_SLOT_COUNT;
 const KSTACK_ARENA_BASE: u64 = 0xffff_9000_0000_0000;
 const KSTACK_SLOT_RESERVED: u8 = u8::MAX;
 
-const _: () = assert!(KSTACK_SLOT_COUNT <= u64::BITS as usize);
+// One bit per runnable slot. Per-process thread quotas are independent.
+type ReadyBitmap = u128;
 
 #[derive(Clone, Copy)]
 struct KernelStackSlot {
@@ -1239,7 +1240,7 @@ pub struct ThreadQueue {
     /// スロット世代番号（スロット再利用時に増加）
     slot_generations: [u64; Self::MAX_THREADS],
     /// Ready 状態のスレッドを表すビットマップ
-    ready_bitmap: u64,
+    ready_bitmap: ReadyBitmap,
     /// ラウンドロビンの開始位置
     rr_cursor: usize,
     /// 現在のスレッド数
@@ -1248,7 +1249,7 @@ pub struct ThreadQueue {
 
 impl ThreadQueue {
     /// スレッドキューの最大容量
-    pub const MAX_THREADS: usize = 64;
+    pub const MAX_THREADS: usize = ReadyBitmap::BITS as usize;
 
     /// 新しいスレッドキューを作成
     pub const fn new() -> Self {
@@ -1303,7 +1304,7 @@ impl ThreadQueue {
                 }
                 // Ready状態のスレッドをビットマップに登録
                 if is_ready {
-                    self.ready_bitmap |= 1u64 << idx;
+                    self.ready_bitmap |= 1 << idx;
                 }
                 if self.count == 0 {
                     self.rr_cursor = idx;
@@ -1373,7 +1374,7 @@ impl ThreadQueue {
             if let Some(ref thread) = slot {
                 if thread.id() == id {
                     self.count -= 1;
-                    self.ready_bitmap &= !(1u64 << idx);
+                    self.ready_bitmap &= !(1 << idx);
                     return slot.take();
                 }
             }
@@ -1401,14 +1402,8 @@ impl ThreadQueue {
             return None;
         }
 
-        // Linear search from start_slot, wrapping around if needed
-        for i in 0..Self::MAX_THREADS {
-            let slot = (start_slot + i) % Self::MAX_THREADS;
-            if (self.ready_bitmap & (1u64 << slot)) != 0 {
-                return Some(slot);
-            }
-        }
-        None
+        let ready = self.ready_bitmap.rotate_right(start_slot as u32);
+        Some((start_slot + ready.trailing_zeros() as usize) % Self::MAX_THREADS)
     }
 
     /// 指定スロットの次のReady状態のスロットを取得（ラウンドロビン用）
@@ -1435,11 +1430,11 @@ impl ThreadQueue {
         let start = current_slot
             .map(|slot| (slot + 1) % Self::MAX_THREADS)
             .unwrap_or(self.rr_cursor);
-        for offset in 0..Self::MAX_THREADS {
-            let slot = (start + offset) % Self::MAX_THREADS;
-            if self.ready_bitmap & (1u64 << slot) == 0 {
-                continue;
-            }
+        // Rotate once to retain round-robin order, skipping all empty slots.
+        let mut ready = self.ready_bitmap.rotate_right(start as u32);
+        while ready != 0 {
+            let slot = (start + ready.trailing_zeros() as usize) % Self::MAX_THREADS;
+            ready &= ready - 1;
             if self
                 .get_slot(slot)
                 .is_some_and(|thread| thread.cpu_affinity().is_none_or(|owner| owner == cpu))
@@ -1461,9 +1456,9 @@ impl ThreadQueue {
         }
         thread.set_state(state);
         if thread.state() == ThreadState::Ready && !thread.is_scheduling_suspended() {
-            self.ready_bitmap |= 1u64 << slot;
+            self.ready_bitmap |= 1 << slot;
         } else {
-            self.ready_bitmap &= !(1u64 << slot);
+            self.ready_bitmap &= !(1 << slot);
         }
         true
     }
@@ -1493,7 +1488,7 @@ impl ThreadQueue {
                 continue;
             };
             if thread.process_id() == process_id && thread.suspend() {
-                self.ready_bitmap &= !(1u64 << slot);
+                self.ready_bitmap &= !(1 << slot);
                 suspended += 1;
             }
         }
@@ -1517,7 +1512,7 @@ impl ThreadQueue {
                 continue;
             }
             thread.image_held = true;
-            self.ready_bitmap &= !(1u64 << slot);
+            self.ready_bitmap &= !(1 << slot);
             held[count] = Some(thread.id());
             count += 1;
         }
@@ -1533,7 +1528,7 @@ impl ThreadQueue {
         };
         thread.image_held = false;
         if thread.state() == ThreadState::Ready && !thread.is_scheduling_suspended() {
-            self.ready_bitmap |= 1u64 << slot;
+            self.ready_bitmap |= 1 << slot;
         }
     }
 
@@ -1552,7 +1547,7 @@ impl ThreadQueue {
                 continue;
             }
             if thread.state() == ThreadState::Ready && !thread.is_scheduling_suspended() {
-                self.ready_bitmap |= 1u64 << slot;
+                self.ready_bitmap |= 1 << slot;
             }
             resumed += 1;
         }

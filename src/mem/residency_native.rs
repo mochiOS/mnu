@@ -152,12 +152,20 @@ pub(crate) fn get(root: u64) -> Option<Arc<Stats>> {
 }
 
 pub(crate) fn transition(root: u64, before: u64, after: u64) {
-    if super::residency::is_resident(before) == super::residency::is_resident(after) {
+    transition_run(root, before, after, 1);
+}
+
+/// One committed, monotonic run under VM exclusion. Preserve the per-leaf
+/// overflow checks, but acquire the observer locks only for the final peak.
+pub(crate) fn transition_run(root: u64, before: u64, after: u64, count: u64) {
+    if count == 0 || super::residency::is_resident(before) == super::residency::is_resident(after) {
         return;
     }
     if let Some(stats) = get(root) {
         let mut state = stats.0.lock();
-        state.counter.transition(before, after);
+        for _ in 0..count {
+            state.counter.transition(before, after);
+        }
         state.notify(root);
     }
 }

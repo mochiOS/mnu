@@ -476,7 +476,22 @@ pub fn physical_memory_offset() -> Option<u64> {
 }
 
 fn user_page_flags_in_table(table_phys: u64, page_addr: u64) -> Option<PageTableFlags> {
-    // Ensure SMAP/SMEP disabled while dereferencing HHDM pointers
+    translate_user_addr_in_table(table_phys, page_addr).map(|(_, flags)| flags)
+}
+
+/// Validate the user path and return the address from that same leaf. The
+/// caller retains the table for the walk and any subsequent direct-map copy.
+fn translate_user_addr_in_table(
+    table_phys: u64,
+    addr: u64,
+) -> Option<(PhysAddr, PageTableFlags)> {
+    if addr > USER_SPACE_END {
+        return None;
+    }
+    let page_addr = addr & !0xfff;
+    // The x86 direct map is supervisor-only. The user address only supplies
+    // indices, so leave both protections enabled throughout this walk.
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
     let phys_off = physical_memory_offset()?;
@@ -511,7 +526,8 @@ fn user_page_flags_in_table(table_phys: u64, page_addr: u64) -> Option<PageTable
         return None;
     }
     if l3f.contains(PageTableFlags::HUGE_PAGE) {
-        return Some(l3f);
+        let offset = addr & ((1u64 << 30) - 1);
+        return Some((PhysAddr::new(l3e.addr().as_u64().checked_add(offset)?), l3f));
     }
 
     let l2_vaddr = l3e.addr().as_u64().checked_add(phys_off)?;
@@ -526,7 +542,8 @@ fn user_page_flags_in_table(table_phys: u64, page_addr: u64) -> Option<PageTable
         return None;
     }
     if l2f.contains(PageTableFlags::HUGE_PAGE) {
-        return Some(l2f);
+        let offset = addr & ((1u64 << 21) - 1);
+        return Some((PhysAddr::new(l2e.addr().as_u64().checked_add(offset)?), l2f));
     }
 
     let l1_vaddr = l2e.addr().as_u64().checked_add(phys_off)?;
@@ -540,7 +557,8 @@ fn user_page_flags_in_table(table_phys: u64, page_addr: u64) -> Option<PageTable
     {
         return None;
     }
-    Some(l1f)
+    let phys = l1e.addr().as_u64().checked_add(addr & 0xfff)?;
+    Some((PhysAddr::new(phys), l1f))
 }
 
 fn page_is_user_mapped_in_table(table_phys: u64, page_addr: u64) -> bool {
@@ -554,39 +572,65 @@ fn with_user_leaf_entry_mut<R>(
     page_addr: u64,
     inspect: impl FnOnce(&mut PageTableEntry) -> R,
 ) -> Option<R> {
+    with_user_leaf_table(table_phys, page_addr, LeafLookup::Existing, |table, index| {
+        Ok(inspect(&mut table[index]))
+    })?
+    .ok()
+}
+
+enum LeafLookup {
+    Existing,
+    #[cfg(target_arch = "x86_64")]
+    PrivateWrite,
+}
+
+fn with_user_leaf_table<R>(
+    table_phys: u64,
+    page_addr: u64,
+    lookup: LeafLookup,
+    inspect: impl FnOnce(&mut PageTable, usize) -> Result<R>,
+) -> Option<Result<R>> {
+    let required = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    let required = match lookup {
+        LeafLookup::Existing => required,
+        #[cfg(target_arch = "x86_64")]
+        LeafLookup::PrivateWrite => required | PageTableFlags::WRITABLE,
+    };
     let phys_off = physical_memory_offset()?;
     let vaddr = VirtAddr::new(page_addr);
     let l4 = unsafe { &mut *((table_phys + phys_off) as *mut PageTable) };
     let l4e = &l4[vaddr.p4_index()];
-    if l4e.is_unused()
-        || !l4e
-            .flags()
-            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
-    {
+    if l4e.is_unused() || !l4e.flags().contains(required) {
         return None;
     }
     let l3 = unsafe { &mut *((l4e.addr().as_u64() + phys_off) as *mut PageTable) };
     let l3e = &l3[vaddr.p3_index()];
     if l3e.is_unused()
-        || !l3e
-            .flags()
-            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+        || !l3e.flags().contains(required)
         || l3e.flags().contains(PageTableFlags::HUGE_PAGE)
     {
         return None;
     }
     let l2 = unsafe { &mut *((l3e.addr().as_u64() + phys_off) as *mut PageTable) };
-    let l2e = &l2[vaddr.p2_index()];
+    let l2e = &mut l2[vaddr.p2_index()];
+    // At a 2 MiB boundary keep the whole admitted write window on the fast
+    // path. Never split a large mapping or change an existing ancestor here.
+    #[cfg(target_arch = "x86_64")]
+    if l2e.is_unused() && matches!(lookup, LeafLookup::PrivateWrite) {
+        let table = match frame::allocate_zeroed_frame() {
+            Ok(table) => table,
+            Err(error) => return Some(Err(error)),
+        };
+        l2e.set_addr(table.start_address(), required);
+    }
     if l2e.is_unused()
-        || !l2e
-            .flags()
-            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+        || !l2e.flags().contains(required)
         || l2e.flags().contains(PageTableFlags::HUGE_PAGE)
     {
         return None;
     }
     let l1 = unsafe { &mut *((l2e.addr().as_u64() + phys_off) as *mut PageTable) };
-    Some(inspect(&mut l1[vaddr.p1_index()]))
+    Some(inspect(l1, ((page_addr >> 12) & 511) as usize))
 }
 
 /// # Safety
@@ -606,6 +650,8 @@ pub(crate) unsafe fn next_user_page_entry_bounded(
 ) -> Result<Option<u64>> {
     use super::sparse_page_walk::{self, Entry};
     let offset = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
+    // Walk only supervisor direct-map entries, never the user mapping.
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     sparse_page_walk::next(table, start, end, |table, index, level| {
         if !budget.take(1) {
@@ -746,28 +792,6 @@ pub fn resolve_copy_on_write(table_phys: u64, address: u64) -> Result<bool> {
     Ok(resolved)
 }
 
-fn translate_user_addr_in_table(
-    table_phys: u64,
-    addr: u64,
-    require_writable: bool,
-) -> Option<(u64, usize)> {
-    if addr > USER_SPACE_END {
-        return None;
-    }
-    let page_base = addr & !0xfffu64;
-    let page_off = (addr & 0xfff) as usize;
-    let flags = user_page_flags_in_table(table_phys, page_base)?;
-    if !flags.contains(PageTableFlags::PRESENT) || !flags.contains(PageTableFlags::USER_ACCESSIBLE)
-    {
-        return None;
-    }
-    if require_writable && !flags.contains(PageTableFlags::WRITABLE) {
-        return None;
-    }
-    let (phys, _) = translate_addr_in_table(table_phys, VirtAddr::new(addr))?;
-    Some((phys.as_u64(), page_off))
-}
-
 #[inline]
 fn nospec_usercopy_barrier() {
     #[cfg(target_arch = "x86_64")]
@@ -787,8 +811,8 @@ pub fn copy_from_user_in_table(table_phys: u64, src_ptr: u64, dst: &mut [u8]) ->
         return Ok(());
     }
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Disable SMAP/SMEP while performing the actual kernel-side copies
-    // so dereferencing (phys + phys_off) is allowed.
+    // The x86 copy uses the supervisor direct map, never the user pointer.
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
     let len = dst.len() as u64;
@@ -807,11 +831,13 @@ pub fn copy_from_user_in_table(table_phys: u64, src_ptr: u64, dst: &mut [u8]) ->
         let cur = src_ptr
             .checked_add(copied as u64)
             .ok_or(Kernel::Memory(Memory::InvalidAddress))?;
-        let (phys, page_off) = translate_user_addr_in_table(table_phys, cur, false)
+        let (phys, _) = translate_user_addr_in_table(table_phys, cur)
             .ok_or(Kernel::Memory(Memory::InvalidAddress))?;
         nospec_usercopy_barrier();
+        let page_off = (cur & 0xfff) as usize;
         let chunk = core::cmp::min(4096usize.saturating_sub(page_off), dst.len() - copied);
         let src = phys
+            .as_u64()
             .checked_add(phys_off)
             .ok_or(Kernel::Memory(Memory::InvalidAddress))? as *const u8;
         unsafe {
@@ -830,8 +856,8 @@ pub fn copy_to_user_in_table(table_phys: u64, dst_ptr: u64, src: &[u8]) -> Resul
         return Ok(());
     }
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Disable SMAP/SMEP while performing the actual kernel-side copies
-    // so dereferencing (phys + phys_off) is allowed.
+    // The x86 copy uses the supervisor direct map, never the user pointer.
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
     let len = src.len() as u64;
@@ -850,16 +876,24 @@ pub fn copy_to_user_in_table(table_phys: u64, dst_ptr: u64, src: &[u8]) -> Resul
         let cur = dst_ptr
             .checked_add(copied as u64)
             .ok_or(Kernel::Memory(Memory::InvalidAddress))?;
-        if user_page_flags_in_table(table_phys, cur & !0xfff)
-            .is_some_and(|flags| flags.contains(COPY_ON_WRITE))
-        {
+        let lookup = || {
+            translate_user_addr_in_table(table_phys, cur)
+                .ok_or(Kernel::Memory(Memory::PermissionDenied))
+        };
+        let (mut phys, mut flags) = lookup()?;
+        if flags.contains(COPY_ON_WRITE) {
             resolve_copy_on_write(table_phys, cur)?;
+            // COW may replace the frame. Never use its previous translation.
+            (phys, flags) = lookup()?;
         }
-        let (phys, page_off) = translate_user_addr_in_table(table_phys, cur, true)
-            .ok_or(Kernel::Memory(Memory::PermissionDenied))?;
+        if !flags.contains(PageTableFlags::WRITABLE) {
+            return Err(Kernel::Memory(Memory::PermissionDenied));
+        }
         nospec_usercopy_barrier();
+        let page_off = (cur & 0xfff) as usize;
         let chunk = core::cmp::min(4096usize.saturating_sub(page_off), src.len() - copied);
         let dst = phys
+            .as_u64()
             .checked_add(phys_off)
             .ok_or(Kernel::Memory(Memory::InvalidAddress))? as *mut u8;
         unsafe {

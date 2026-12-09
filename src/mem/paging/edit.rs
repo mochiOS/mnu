@@ -27,6 +27,58 @@ impl<'owner> TableEdit<'owner> {
     pub(crate) fn table(&self) -> u64 {
         self.table
     }
+
+    /// Fill a prefix of unused leaves within one authorized private write
+    /// interval. Missing upper levels, retained leaves and COW stay with the
+    /// general resolver. Speculative allocation failures stop the run.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn try_zeroed_write(&mut self, page: u64, pages: u64) -> Result<u64> {
+        use super::PageTableFlags as Flags;
+        if pages == 0 {
+            return Ok(0);
+        }
+        let bytes = pages.checked_mul(4096).ok_or(Kernel::InvalidParam)?;
+        if super::check_user_mapping_range(self.table, page, bytes).is_err() {
+            return Ok(0);
+        }
+        // Only supervisor direct-map addresses are accessed here. Publish
+        // the zeroed frame with its final permissions in a single PTE write.
+        let flags = Flags::PRESENT
+            | Flags::USER_ACCESSIBLE
+            | Flags::WRITABLE
+            | Flags::NO_EXECUTE
+            | super::RESIDENT_RAM;
+        let installed = super::with_user_leaf_table(
+            self.table,
+            page,
+            super::LeafLookup::PrivateWrite,
+            |l1, first| {
+                // Never index the next table, even if a caller requests a longer run.
+                let count = pages.min((512 - first) as u64) as usize;
+                for i in 0..count {
+                    let entry = &mut l1[first + i];
+                    if !entry.is_unused() || (i == 1 && !super::frame::has_fault_headroom()) {
+                        return Ok(i as u64);
+                    }
+                    match super::frame::allocate_zeroed_frame() {
+                        Ok(frame) => entry.set_addr(frame.start_address(), flags),
+                        Err(error) if i == 0 => return Err(error),
+                        Err(_) => return Ok(i as u64),
+                    }
+                }
+                Ok(count as u64)
+            },
+        )
+        .unwrap_or(Ok(0))?;
+        // No present translation was replaced. Invalidate the faulting
+        // address locally before retrying the instruction.
+        if installed != 0 {
+            crate::mem::residency_native::transition_run(self.table, 0, flags.bits(), installed);
+            super::flush_page_if_active(self.table, page);
+        }
+        Ok(installed)
+    }
+
     pub(crate) fn map_segment(
         &mut self,
         address: u64,

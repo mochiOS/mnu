@@ -485,11 +485,8 @@ pub(crate) fn handle_user_memory_fault(
         page_addr,
         is_write
     );
-    let resident = crate::task::with_process_mut(pid, |process| {
-        let pt_phys = match process.page_table() {
-            Some(p) => p,
-            None => return Err(MemoryFault::Operation(Error::InvalidArgument.into())),
-        };
+    let resident = crate::task::process::with_process_vm(pid, |process, edit| {
+        let pt_phys = edit.table();
 
         let region = match process.find_memory_region_mut(fault_addr) {
             Some(region) => region,
@@ -516,6 +513,22 @@ pub(crate) fn handle_user_memory_fault(
         if is_execute && !region.allows_execute_at(fault_addr) {
             crate::debug!("[MEMORY_FAULT] instruction fault on non-executable mapping");
             return Err(MemoryFault::AccessDenied);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if is_write && !is_execute {
+            let pages = region.private_write_window(page_addr);
+            let installed = edit
+                .try_zeroed_write(page_addr, pages)
+                .map_err(|_| Error::ResourceUnavailable)?;
+            if installed != 0 {
+                // Writable leaves no longer trap on write. Conservatively
+                // include the entire installed private run in dirty tracking.
+                let first = (page_addr - region.start()) / 4096;
+                for i in 0..installed {
+                    region.mark_dirty_page(first + i);
+                }
+                return Ok(true);
+            }
         }
         if crate::mem::paging::is_user_range_mapped_in_table(pt_phys, page_addr, 1) {
             if !is_write {

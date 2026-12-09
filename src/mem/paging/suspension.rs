@@ -1,6 +1,8 @@
 //! Immediate PTE tokens remain bound to their original VM-lock scope. A
 //! recorded token contains coordinates, not a borrowed page-table pointer;
 //! every later edit rewalks and checks the still-suspended entry under VM lock.
+//! On x86 every entry here comes from the supervisor direct map. Leave
+//! SMAP/SMEP enabled for the entire transaction, including rollback.
 use super::{
     Kernel, Memory, PageTableEntry, PageTableFlags, Result, physical_memory_offset,
     release_user_frame, with_user_leaf_entry_mut,
@@ -42,6 +44,7 @@ pub(crate) unsafe fn suspend_user_page(
     if physical_memory_offset().is_none() {
         return Err(Kernel::Memory(Memory::NotMapped));
     }
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     Ok(with_user_leaf_entry_mut(table_phys, page_addr, |entry| {
         if entry.is_unused() || !entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
@@ -77,6 +80,7 @@ impl SuspendedUserPage {
     /// # Safety
     /// The original mapping lock is still held and the table is alive.
     pub(crate) unsafe fn restore(self) {
+        #[cfg(not(target_arch = "x86_64"))]
         let _smap_guard = crate::cpu::SmapSmepGuard::new();
         unsafe {
             *self.entry = self.record.original;
@@ -97,6 +101,7 @@ impl SuspendedUserPage {
     /// Same exclusion and synchronization as release; storage remains owned
     /// externally, for example a device MMIO aperture.
     pub(crate) unsafe fn detach(self) {
+        #[cfg(not(target_arch = "x86_64"))]
         let _smap_guard = crate::cpu::SmapSmepGuard::new();
         unsafe {
             let previous_flags = (*self.entry).flags();
@@ -140,6 +145,7 @@ impl RecordedUserPage {
     /// Hold the VM lock and retain the root. This only checks the entry;
     /// admission exclusion must remain held until the eventual edit too.
     pub(crate) unsafe fn is_current(&self) -> bool {
+        #[cfg(not(target_arch = "x86_64"))]
         let _smap_guard = crate::cpu::SmapSmepGuard::new();
         with_user_leaf_entry_mut(self.table, self.address, |entry| self.matches(entry))
             .unwrap_or(false)
@@ -149,6 +155,7 @@ impl RecordedUserPage {
         self,
         edit: impl FnOnce(&mut PageTableEntry, &PageTableEntry),
     ) -> core::result::Result<(), Self> {
+        #[cfg(not(target_arch = "x86_64"))]
         let _smap_guard = crate::cpu::SmapSmepGuard::new();
         let changed = with_user_leaf_entry_mut(self.table, self.address, |entry| {
             if !self.matches(entry) {
