@@ -372,6 +372,42 @@ impl MemoryRegion {
         &self.dirty_pages
     }
 
+    /// Keep isolated writes sparse. After two adjacent writable pages, allow
+    /// a bounded run within this exact protection interval and L1 table.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn private_write_window(&mut self, page: u64) -> u64 {
+        const PAGE: u64 = 4096;
+        let Some((access, end)) = self.access_span(page) else {
+            return 0;
+        };
+        if self.is_shared()
+            || self.backing().file_object().is_some()
+            || access & mnu_abi::MEMORY_ACCESS_WRITE == 0
+            || access & mnu_abi::MEMORY_ACCESS_EXECUTE != 0
+        {
+            return 0;
+        }
+        let available = ((end - page) / PAGE).min(512 - (page / PAGE) % 512);
+        let index = (page - self.start) / PAGE;
+        if available <= 1 || index < 2 {
+            return available.min(1);
+        }
+        // Sorted, unique page indices let us check a run by its endpoints.
+        // Ramp up only for sustained streams. Never depend on extra storage
+        // for a speculative run in order to satisfy the faulting write.
+        let preceding = self.dirty_pages.partition_point(|&p| p < index);
+        for (prior, window) in [(64, 128), (16, 64), (4, 16), (2, 4)] {
+            if preceding >= prior && self.dirty_pages[preceding - prior] == index - prior as u64 {
+                let count = available.min(window);
+                if self.dirty_pages.try_reserve(count as usize).is_ok() {
+                    return count;
+                }
+                break;
+            }
+        }
+        1
+    }
+
     pub fn is_writable(&self) -> bool {
         self.access & mnu_abi::MEMORY_ACCESS_WRITE != 0
     }

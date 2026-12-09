@@ -554,23 +554,27 @@ fn with_user_leaf_entry_mut<R>(
     page_addr: u64,
     inspect: impl FnOnce(&mut PageTableEntry) -> R,
 ) -> Option<R> {
+    with_user_leaf_requiring(table_phys, page_addr, PageTableFlags::empty(), inspect)
+}
+
+fn with_user_leaf_requiring<R>(
+    table_phys: u64,
+    page_addr: u64,
+    additional: PageTableFlags,
+    inspect: impl FnOnce(&mut PageTableEntry) -> R,
+) -> Option<R> {
+    let required = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | additional;
     let phys_off = physical_memory_offset()?;
     let vaddr = VirtAddr::new(page_addr);
     let l4 = unsafe { &mut *((table_phys + phys_off) as *mut PageTable) };
     let l4e = &l4[vaddr.p4_index()];
-    if l4e.is_unused()
-        || !l4e
-            .flags()
-            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
-    {
+    if l4e.is_unused() || !l4e.flags().contains(required) {
         return None;
     }
     let l3 = unsafe { &mut *((l4e.addr().as_u64() + phys_off) as *mut PageTable) };
     let l3e = &l3[vaddr.p3_index()];
     if l3e.is_unused()
-        || !l3e
-            .flags()
-            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+        || !l3e.flags().contains(required)
         || l3e.flags().contains(PageTableFlags::HUGE_PAGE)
     {
         return None;
@@ -578,9 +582,7 @@ fn with_user_leaf_entry_mut<R>(
     let l2 = unsafe { &mut *((l3e.addr().as_u64() + phys_off) as *mut PageTable) };
     let l2e = &l2[vaddr.p2_index()];
     if l2e.is_unused()
-        || !l2e
-            .flags()
-            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+        || !l2e.flags().contains(required)
         || l2e.flags().contains(PageTableFlags::HUGE_PAGE)
     {
         return None;

@@ -475,6 +475,23 @@ pub fn allocate_frame() -> Result<PhysFrame> {
         .ok_or(Kernel::Memory(Memory::OutOfMemory))
 }
 
+/// Speculative faults must not consume the last frames. Count only unused
+/// space in the current usable region, never recycled or quarantined pages.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn has_fault_headroom() -> bool {
+    let guard = lock_allocator();
+    let Some(allocator) = guard.as_ref() else {
+        return false;
+    };
+    let Some(region) = allocator.memory_map.get(allocator.next_region) else {
+        return false;
+    };
+    let next = (allocator.next_frame as u64).saturating_mul(4096);
+    let end = region.start.saturating_add(region.len);
+    region.region_type == MemoryType::Usable
+        && end.saturating_sub(next.max(region.start)) >= 16 * 1024 * 1024
+}
+
 pub fn allocate_zeroed_frame() -> Result<PhysFrame> {
     let frame = allocate_frame()?;
     if let Err(error) = zero_frame(frame) {
