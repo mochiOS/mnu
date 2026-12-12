@@ -13,6 +13,12 @@ use spin::Mutex;
 
 mod reuse;
 
+const SLAB_LAYOUT: Layout = match Layout::from_size_align(reuse::BYTES, reuse::BYTES) {
+    Ok(layout) => layout,
+    Err(_) => panic!("invalid kernel slab layout"),
+};
+const _: () = assert!(HEAP_START % reuse::BYTES == 0);
+
 use crate::performance::{self, CounterMetric, GaugeMetric};
 
 /// 仮想アドレス空間のどこからヒープを開始するか
@@ -120,13 +126,13 @@ impl HeapQuarantine {
 
 /// カーネルヒープのラッパー
 ///
-/// 内部の `LockedHeap` は従来どおり first-fit のまま使い、
+/// 小さな割り当ては同じサイズごとにまとめ、空になった領域を first-fit に返す。
 /// 解放済みブロックは固定長 quarantine に一時退避させる。
 pub struct HardenedKernelHeap {
     inner: LockedHeap,
     quarantine: Mutex<HeapQuarantine>,
-    // At most 83.25 KiB of raw allocations, still counted as reserved.
-    reusable: Mutex<reuse::Reuse<QuarantinedBlock>>,
+    // 96 KiB of static metadata. No heap storage is permanently reserved.
+    slabs: Mutex<reuse::Slabs<2048>>,
     growth: Mutex<()>,
     committed_bytes: AtomicUsize,
     cookie_seed: AtomicU64,
@@ -139,7 +145,7 @@ impl HardenedKernelHeap {
         Self {
             inner: LockedHeap::empty(),
             quarantine: Mutex::new(HeapQuarantine::new()),
-            reusable: Mutex::new(reuse::Reuse::new()),
+            slabs: Mutex::new(reuse::Slabs::new()),
             growth: Mutex::new(()),
             committed_bytes: AtomicUsize::new(0),
             cookie_seed: AtomicU64::new(0),
@@ -152,13 +158,50 @@ impl HardenedKernelHeap {
         KERNEL_HEAP_PTR.store(self as *const Self as usize, Ordering::Release);
     }
 
+    // Reserve whole slabs from first-fit. Never nest the two locks, and
+    // fall back to first-fit for small requests under fragmentation.
+    unsafe fn allocate_raw(&self, layout: Layout) -> *mut u8 {
+        if reuse::eligible(layout) {
+            if let Some(offset) = self.slabs.lock().take(layout) {
+                return (HEAP_START + offset) as *mut u8;
+            }
+            let base = GlobalAlloc::alloc(&self.inner, SLAB_LAYOUT);
+            if !base.is_null() {
+                if self.slabs.lock().register(base as usize - HEAP_START, layout) {
+                    performance::gauge_add(GaugeMetric::HeapReservedBytes, reuse::BYTES as u64);
+                    return base;
+                }
+                GlobalAlloc::dealloc(&self.inner, base, SLAB_LAYOUT);
+            }
+        }
+        let raw = GlobalAlloc::alloc(&self.inner, layout);
+        if !raw.is_null() {
+            performance::gauge_add(GaugeMetric::HeapReservedBytes, layout.size() as u64);
+        }
+        raw
+    }
+
+    unsafe fn release_raw(&self, mut raw: *mut u8, mut layout: Layout) {
+        if reuse::eligible(layout) {
+            match self.slabs.lock().release(raw as usize - HEAP_START, layout) {
+                reuse::Release::Direct => {}
+                reuse::Release::Occupied => return,
+                reuse::Release::Empty(offset) => {
+                    raw = (HEAP_START + offset) as *mut u8;
+                    layout = SLAB_LAYOUT;
+                }
+            }
+        }
+        performance::gauge_subtract(GaugeMetric::HeapReservedBytes, layout.size() as u64);
+        GlobalAlloc::dealloc(&self.inner, raw, layout);
+    }
+
     fn release_block(&self, block: QuarantinedBlock) {
-        performance::gauge_subtract(
-            GaugeMetric::HeapReservedBytes,
-            block.raw_layout.size() as u64,
-        );
+        // Retire the header after quarantine, before another CPU can reuse
+        // this slot. The free bitmap and slab links live outside the heap.
         unsafe {
-            GlobalAlloc::dealloc(&self.inner, block.raw_ptr, block.raw_layout);
+            block.user_ptr.sub(size_of::<HeapHeader>()).write_bytes(0, size_of::<HeapHeader>());
+            self.release_raw(block.raw_ptr, block.raw_layout);
         }
     }
 
@@ -279,20 +322,12 @@ unsafe impl GlobalAlloc for HardenedKernelHeap {
         };
 
         loop {
-            let recycled = self.reusable.lock().take(raw_layout);
-            let raw_ptr = match recycled {
-                Some(block) => block.raw_ptr,
-                None => GlobalAlloc::alloc(&self.inner, raw_layout),
-            };
+            let raw_ptr = self.allocate_raw(raw_layout);
             if !raw_ptr.is_null() {
                 let cookie = self.cookie_seed();
                 let user_ptr = align_user_ptr(raw_ptr, header_size, user_align);
                 let Ok(raw_offset) = u32::try_from(user_ptr.offset_from(raw_ptr) as usize) else {
-                    if let Some(block) = recycled {
-                        self.release_block(block);
-                    } else {
-                        GlobalAlloc::dealloc(&self.inner, raw_ptr, raw_layout);
-                    }
+                    self.release_raw(raw_ptr, raw_layout);
                     return ptr::null_mut();
                 };
                 let header_ptr = user_ptr.sub(header_size) as *mut HeapHeader;
@@ -315,25 +350,10 @@ unsafe impl GlobalAlloc for HardenedKernelHeap {
                 performance::increment(CounterMetric::HeapAllocations, 1);
                 performance::increment(CounterMetric::HeapAllocationBytes, layout.size() as u64);
                 performance::gauge_add(GaugeMetric::HeapLiveBytes, layout.size() as u64);
-                if recycled.is_none() {
-                    performance::gauge_add(GaugeMetric::HeapReservedBytes, raw_layout.size() as u64);
-                }
                 performance::record_heap_allocation(layout.size(), raw_layout.size());
                 return user_ptr;
             }
 
-            // Return all reusable blocks to first-fit for coalescing before
-            // shortening quarantine or growing the committed heap.
-            let mut released = false;
-            loop {
-                let block = self.reusable.lock().evict();
-                let Some(block) = block else { break };
-                self.release_block(block);
-                released = true;
-            }
-            if released {
-                continue;
-            }
             if let Some(block) = self.release_one_quarantine_block() {
                 self.release_block(block);
                 continue;
@@ -438,13 +458,7 @@ unsafe impl GlobalAlloc for HardenedKernelHeap {
                 GaugeMetric::HeapQuarantinedBytes,
                 evicted.raw_layout.size() as u64,
             );
-            // Only blocks that completed quarantine may enter the exact-layout
-            // cache. Retire the old header so a stale free cannot pass validation.
-            evicted.user_ptr.sub(size_of::<HeapHeader>()).write_bytes(0, size_of::<HeapHeader>());
-            let returned = self.reusable.lock().put(evicted.raw_layout, evicted);
-            if let Err(block) = returned {
-                self.release_block(block);
-            }
+            self.release_block(evicted);
         }
     }
 }
