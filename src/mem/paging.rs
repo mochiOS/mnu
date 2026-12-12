@@ -1000,7 +1000,8 @@ pub fn is_user_initial_context_in_table(
     let stack = crate::task::memory_range::any_page(context.stack_pointer - 16, 16, |page| {
         !user_page_flags_in_table(table, page).is_some_and(|flags| {
             flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
-                && (flags.contains(PageTableFlags::WRITABLE) || flags.contains(COPY_ON_WRITE))
+                && (flags.contains(PageTableFlags::WRITABLE)
+                    || super::cow_access::may_resolve(flags.bits()))
         })
     })
     .is_some_and(|invalid| !invalid);
@@ -1598,6 +1599,7 @@ pub(crate) unsafe fn map_and_copy_segment_to(
     src: &[u8],
     writable: bool,
     executable: bool,
+    code_domain: Option<(&[u8; 32], bool)>,
 ) -> Result<()> {
     use crate::arch::memory::paging::PageTableFlags as Flags;
     use crate::result::{Kernel, Memory};
@@ -1660,8 +1662,9 @@ pub(crate) unsafe fn map_and_copy_segment_to(
         .map(|v| v & !0xfffu64)
         .ok_or(Kernel::Memory(Memory::InvalidAddress))?;
 
-    let mut needs_protection_pass =
-        !cfg!(target_arch = "x86_64") || arch64::is_root_active(table_phys);
+    let active = arch64::is_root_active(table_phys);
+    let code_domain = code_domain.filter(|_| executable && !writable && !active);
+    let mut needs_protection_pass = !cfg!(target_arch = "x86_64") || active;
     let mut page_addr = start;
     while page_addr < end {
         let l4_index = ((page_addr >> 39) & 0x1ff) as usize;
@@ -1709,17 +1712,45 @@ pub(crate) unsafe fn map_and_copy_segment_to(
 
         let previous_flags = l1[l1_index].flags();
         let existing = !l1[l1_index].is_unused() && previous_flags.contains(Flags::USER_ACCESSIBLE);
+        // Only a new, completely file-backed page can have a shared owner.
+        // Each indexed leaf remains read-only, including after a fork. A
+        // separately authorized writable mapping must first go through COW.
+        let full_page = page_addr >= vaddr && page_addr + 4096 <= file_end;
+        let code = code_domain.and_then(|(signer, builtin)| {
+            if existing || !full_page {
+                return None;
+            }
+            let start = (page_addr - vaddr) as usize;
+            let bytes = src.get(start..start + 4096)?.try_into().ok()?;
+            Some(super::frame_refs::CodePage::new(bytes, signer, builtin))
+        });
+        let code_flags = final_flags | COPY_ON_WRITE | COW_WRITE_DISABLED;
+        if let Some(page) = &code {
+            let hit = SHARED_USER_FRAMES.lock().reuse_code(page, |phys, bytes| {
+                // SAFETY: Only initialized RX frames are indexed. The frame
+                // lock excludes their last release or in-place COW promotion.
+                let resident = unsafe { &*((phys_off + phys) as *const [u8; 4096]) };
+                resident == bytes
+            });
+            if let Some(phys) = hit {
+                l1[l1_index].set_addr(PhysAddr::new(phys), code_flags);
+                record_user_leaf_change(table_phys, previous_flags, code_flags);
+                page_addr += 4096;
+                continue;
+            }
+        }
         let phys_frame_addr = if existing {
             // LOAD segments can share a boundary page. Preserve the bytes
             // outside the new segment and reject every W/X overlap.
-            if (!previous_flags.contains(Flags::NO_EXECUTE) && writable)
+            if previous_flags.contains(COPY_ON_WRITE)
+                || (!previous_flags.contains(Flags::NO_EXECUTE) && writable)
                 || (previous_flags.contains(Flags::WRITABLE) && executable)
             {
                 return Err(Kernel::Memory(Memory::PermissionDenied));
             }
             needs_protection_pass = true;
             l1[l1_index].addr().as_u64()
-        } else if page_addr >= vaddr && page_addr + 4096 <= file_end {
+        } else if full_page {
             // The copy below overwrites every byte before PTE publication.
             frame::allocate_frame()?.start_address().as_u64()
         } else {
@@ -1744,8 +1775,15 @@ pub(crate) unsafe fn map_and_copy_segment_to(
             }
         }
 
-        l1[l1_index].set_addr(PhysAddr::new(phys_frame_addr), final_flags);
-        record_user_leaf_change(table_phys, previous_flags, final_flags);
+        let flags = if code.as_ref().is_some_and(|page| {
+            SHARED_USER_FRAMES.lock().index_code(page, phys_frame_addr)
+        }) {
+            code_flags
+        } else {
+            final_flags
+        };
+        l1[l1_index].set_addr(PhysAddr::new(phys_frame_addr), flags);
+        record_user_leaf_change(table_phys, previous_flags, flags);
         page_addr += 4096;
     }
 
@@ -1815,6 +1853,9 @@ pub fn protect_user_range_in_table(
         new_flags.remove(Flags::PRESENT | Flags::WRITABLE | Flags::NO_EXECUTE);
         if present {
             new_flags |= Flags::PRESENT | Flags::USER_ACCESSIBLE;
+            if writable && existing_flags.contains(COPY_ON_WRITE) {
+                return Err(Kernel::Memory(Memory::PermissionDenied));
+            }
             if writable {
                 new_flags |= Flags::WRITABLE;
             }

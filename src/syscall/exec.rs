@@ -877,7 +877,9 @@ fn exec_with_data(prepared: PreparedLaunch<'_>, measurement: &mut ExecMeasuremen
         } = match new_pt_guard
             .edit()
             .map_err(mapping_error_native)
-            .and_then(|mut edit| map_elf_image(data, &mut edit, measurement))
+            .and_then(|mut edit| {
+                map_elf_image(data, &mut edit, measurement, application_identity.as_ref())
+            })
         {
             Ok(layout) => layout,
             Err(error) => {
@@ -975,7 +977,12 @@ fn exec_with_data(prepared: PreparedLaunch<'_>, measurement: &mut ExecMeasuremen
             Ok(process) => process,
             Err(error) => return error.into_raw(),
         };
-        proc.set_image_digest(Sha256::digest(data).into());
+        // Created images still point to the same immutable kernel snapshot
+        // checked before mapping. Only bootstrap has no measured input.
+        proc.set_image_digest(match launch {
+            ImageLaunch::Created(_, digest) => digest,
+            ImageLaunch::Bootstrap(_) => Sha256::digest(data).into(),
+        });
         if let Some(identity) = application_identity {
             proc.set_application_identity(identity);
         }
@@ -1210,7 +1217,9 @@ fn replace_current_process_image(
     } = match new_pt_guard
         .edit()
         .map_err(mapping_error_native)
-        .and_then(|mut edit| map_elf_image(data, &mut edit, &mut measurement))
+        .and_then(|mut edit| {
+            map_elf_image(data, &mut edit, &mut measurement, Some(&authorization.identity))
+        })
     {
         Ok(layout) => layout,
         Err(error) => return Err(error.into_raw()),
@@ -1634,7 +1643,7 @@ pub fn process_create_syscall(image_handle: u64, request_ptr: u64, request_len: 
             },
             inherited_handles: &grants,
             inherited_values: &values,
-            launch: ImageLaunch::Created(startup),
+            launch: ImageLaunch::Created(startup, digest),
         },
         &mut measurement,
     );

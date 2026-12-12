@@ -5,7 +5,8 @@ use mnu_abi::process_image::StartupImage;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ImageLaunch<'a> {
     Bootstrap(Option<StartupImage<'a>>),
-    Created(StartupImage<'a>),
+    /// Digest of the kernel-owned bytes already matched to the launch permit.
+    Created(StartupImage<'a>, [u8; 32]),
 }
 
 impl<'a> ImageLaunch<'a> {
@@ -16,7 +17,7 @@ impl<'a> ImageLaunch<'a> {
     pub(super) fn startup(self) -> Option<StartupImage<'a>> {
         match self {
             Self::Bootstrap(startup) => startup,
-            Self::Created(startup) => Some(startup),
+            Self::Created(startup, _) => Some(startup),
         }
     }
 }

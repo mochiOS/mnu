@@ -5,6 +5,7 @@ use mnu_abi::status::Error;
 const PAGE_SIZE: u64 = 4096;
 const USER_EXEC_ADDRESS_MIN: u64 = 0x0040_0000;
 const USER_ADDRESS_MAX: u64 = 0x0000_7fff_ffff_ffff;
+const PF_READ: u32 = 0x4;
 const PF_EXECUTE: u32 = 0x1;
 const PF_WRITE: u32 = 0x2;
 
@@ -235,7 +236,20 @@ pub(super) fn map_elf_image(
     data: &[u8],
     edit: &mut crate::mem::paging::TableEdit<'_>,
     measurement: &mut ExecMeasurement,
+    identity: Option<&crate::task::process::ApplicationIdentity>,
 ) -> Result<ElfImageLayout, Error> {
+    use crate::task::process::ApplicationProvenance;
+    // The launch permit has already covered the complete kernel snapshot.
+    // Built-ins have a verified System manifest and use the reserved zero
+    // subject ID. Never treat an empty package key as System provenance.
+    let domain = identity.and_then(|id| {
+        let key = id.subject_key_id();
+        match (id.provenance(), *key == [0; 32]) {
+            (ApplicationProvenance::BuiltIn, true) => Some((key, true)),
+            (ApplicationProvenance::VerifiedPackage, false) => Some((key, false)),
+            _ => None,
+        }
+    });
     let (header, segments) = parse_load_segments(data, measurement)?;
     let headers = program_headers(data, &header, &segments)?;
     let phdr_vaddr = headers.address;
@@ -268,7 +282,30 @@ pub(super) fn map_elf_image(
         let eager_memory_size = deferred
             .map(|(start, _)| start - segment.p_vaddr)
             .unwrap_or(segment.p_memsz);
+        let shared_code = domain.filter(|_| {
+            // Leave overlapping LOADs to the ordinary ordered copy path.
+            segments.len() <= 1024
+                && segment.p_flags == (PF_READ | PF_EXECUTE)
+                && segment.p_filesz >= PAGE_SIZE
+                && segment_page_range(segment).is_some_and(|(start, end)| {
+                    segments.iter().enumerate().all(|(i, other)| {
+                        i == index
+                            || other.p_memsz == 0
+                            || segment_page_range(other)
+                                .is_some_and(|(lo, hi)| end <= lo || hi <= start)
+                    })
+                })
+        });
         let mapped = measurement.load(|| {
+            if let Some((signer, builtin)) = shared_code {
+                return edit.map_verified_code(
+                    segment.p_vaddr,
+                    eager_memory_size,
+                    &data[source_offset..source_end],
+                    signer,
+                    builtin,
+                );
+            }
             edit.map_segment(
                 segment.p_vaddr,
                 segment.p_filesz,

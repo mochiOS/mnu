@@ -1,6 +1,10 @@
 use crate::result::{Kernel, Memory, Result};
 use alloc::vec::Vec;
 
+#[path = "frame_refs/code.rs"]
+mod code;
+pub(super) use code::CodePage;
+
 const EMPTY: u32 = 0;
 const DELETED: u32 = 1;
 const INITIAL_CAPACITY: usize = 64;
@@ -8,15 +12,23 @@ const INITIAL_CAPACITY: usize = 64;
 #[derive(Clone, Copy)]
 struct Slot {
     phys: u64,
+    // An indexed code frame includes one weak marker in this count.
+    // code_slot is one-based, so zero always denotes ordinary ownership.
     refs: u32,
+    code_slot: u32,
 }
 
 impl Slot {
-    const EMPTY: Self = Self { phys: 0, refs: 0 };
+    const EMPTY: Self = Self {
+        phys: 0,
+        refs: 0,
+        code_slot: 0,
+    };
 }
 
 pub(super) struct FrameReferenceTable {
     slots: Vec<Slot>,
+    code: Vec<code::Entry>,
     live: usize,
     deleted: usize,
 }
@@ -25,12 +37,17 @@ impl FrameReferenceTable {
     pub(super) const fn new() -> Self {
         Self {
             slots: Vec::new(),
+            code: Vec::new(),
             live: 0,
             deleted: 0,
         }
     }
 
     pub(super) fn retain(&mut self, phys: u64) -> Result<()> {
+        self.add_reference(phys).map(|_| ())
+    }
+
+    fn add_reference(&mut self, phys: u64) -> Result<usize> {
         self.ensure_insert_capacity()?;
         let mut first_deleted = None;
         let mut index = Self::hash(phys) & (self.slots.len() - 1);
@@ -39,12 +56,16 @@ impl FrameReferenceTable {
             match slot.refs {
                 EMPTY => {
                     let target = first_deleted.unwrap_or(index);
-                    self.slots[target] = Slot { phys, refs: 2 };
+                    self.slots[target] = Slot {
+                        phys,
+                        refs: 2,
+                        code_slot: 0,
+                    };
                     self.live += 1;
                     if first_deleted.is_some() {
                         self.deleted -= 1;
                     }
-                    return Ok(());
+                    return Ok(target);
                 }
                 DELETED => {
                     first_deleted.get_or_insert(index);
@@ -54,7 +75,7 @@ impl FrameReferenceTable {
                         .refs
                         .checked_add(1)
                         .ok_or(Kernel::Memory(Memory::OutOfMemory))?;
-                    return Ok(());
+                    return Ok(index);
                 }
                 _ => {}
             }
@@ -73,10 +94,16 @@ impl FrameReferenceTable {
                 EMPTY => return true,
                 DELETED => {}
                 2 if slot.phys == phys => {
+                    // Last mapping of indexed code: forget the weak address
+                    // under the same lock before free or in-place COW promotion.
+                    let indexed = slot.code_slot != 0;
+                    if indexed {
+                        self.code[slot.code_slot as usize - 1] = code::Entry::EMPTY;
+                    }
                     slot.refs = DELETED;
                     self.live -= 1;
                     self.deleted += 1;
-                    return false;
+                    return indexed;
                 }
                 _ if slot.phys == phys => {
                     slot.refs -= 1;
@@ -98,7 +125,7 @@ impl FrameReferenceTable {
             match slot.refs {
                 EMPTY => return false,
                 DELETED => {}
-                _ if slot.phys == phys => return true,
+                _ if slot.phys == phys => return slot.refs > 1 + u32::from(slot.code_slot != 0),
                 _ => {}
             }
             index = (index + 1) & (self.slots.len() - 1);

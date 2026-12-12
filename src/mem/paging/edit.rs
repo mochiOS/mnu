@@ -106,6 +106,31 @@ impl<'owner> TableEdit<'owner> {
                 source,
                 writable,
                 executable,
+                None,
+            )
+        }
+    }
+
+    /// For disjoint RX segments of an authorized, measured ELF snapshot.
+    pub(crate) fn map_verified_code(
+        &mut self,
+        address: u64,
+        memory_size: u64,
+        source: &[u8],
+        signer: &[u8; 32],
+        builtin: bool,
+    ) -> Result<()> {
+        // SAFETY: identical root/exclusion requirements to map_segment.
+        unsafe {
+            super::map_and_copy_segment_to(
+                self.table,
+                address,
+                source.len() as u64,
+                memory_size,
+                source,
+                false,
+                true,
+                Some((signer, builtin)),
             )
         }
     }
