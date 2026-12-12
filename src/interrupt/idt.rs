@@ -894,6 +894,7 @@ pub(super) fn page_fault_handler(
             faulting_addr.as_u64(),
             error_code.contains(x86_64::structures::idt::PageFaultErrorCode::CAUSED_BY_WRITE),
             error_code.contains(x86_64::structures::idt::PageFaultErrorCode::INSTRUCTION_FETCH),
+            !error_code.contains(x86_64::structures::idt::PageFaultErrorCode::PROTECTION_VIOLATION),
         ) {
             Ok(()) => {
                 leave_to_user(entered_from_user);

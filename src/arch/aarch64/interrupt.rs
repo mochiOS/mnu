@@ -289,6 +289,7 @@ fn resolve_user_abort(abort: UserAbort) -> Result<(), mnu_abi::MemoryFaultCause>
         abort.address,
         abort.write,
         abort.execute,
+        false,
     ) {
         Ok(()) => return Ok(()),
         Err(fault) if fault.is_retryable() => {

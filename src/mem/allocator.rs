@@ -11,6 +11,8 @@ use core::{
 use linked_list_allocator::LockedHeap;
 use spin::Mutex;
 
+mod reuse;
+
 use crate::performance::{self, CounterMetric, GaugeMetric};
 
 /// 仮想アドレス空間のどこからヒープを開始するか
@@ -123,6 +125,8 @@ impl HeapQuarantine {
 pub struct HardenedKernelHeap {
     inner: LockedHeap,
     quarantine: Mutex<HeapQuarantine>,
+    // At most 83.25 KiB of raw allocations, still counted as reserved.
+    reusable: Mutex<reuse::Reuse<QuarantinedBlock>>,
     growth: Mutex<()>,
     committed_bytes: AtomicUsize,
     cookie_seed: AtomicU64,
@@ -135,6 +139,7 @@ impl HardenedKernelHeap {
         Self {
             inner: LockedHeap::empty(),
             quarantine: Mutex::new(HeapQuarantine::new()),
+            reusable: Mutex::new(reuse::Reuse::new()),
             growth: Mutex::new(()),
             committed_bytes: AtomicUsize::new(0),
             cookie_seed: AtomicU64::new(0),
@@ -274,12 +279,20 @@ unsafe impl GlobalAlloc for HardenedKernelHeap {
         };
 
         loop {
-            let raw_ptr = GlobalAlloc::alloc(&self.inner, raw_layout);
+            let recycled = self.reusable.lock().take(raw_layout);
+            let raw_ptr = match recycled {
+                Some(block) => block.raw_ptr,
+                None => GlobalAlloc::alloc(&self.inner, raw_layout),
+            };
             if !raw_ptr.is_null() {
                 let cookie = self.cookie_seed();
                 let user_ptr = align_user_ptr(raw_ptr, header_size, user_align);
                 let Ok(raw_offset) = u32::try_from(user_ptr.offset_from(raw_ptr) as usize) else {
-                    GlobalAlloc::dealloc(&self.inner, raw_ptr, raw_layout);
+                    if let Some(block) = recycled {
+                        self.release_block(block);
+                    } else {
+                        GlobalAlloc::dealloc(&self.inner, raw_ptr, raw_layout);
+                    }
                     return ptr::null_mut();
                 };
                 let header_ptr = user_ptr.sub(header_size) as *mut HeapHeader;
@@ -302,11 +315,25 @@ unsafe impl GlobalAlloc for HardenedKernelHeap {
                 performance::increment(CounterMetric::HeapAllocations, 1);
                 performance::increment(CounterMetric::HeapAllocationBytes, layout.size() as u64);
                 performance::gauge_add(GaugeMetric::HeapLiveBytes, layout.size() as u64);
-                performance::gauge_add(GaugeMetric::HeapReservedBytes, raw_layout.size() as u64);
+                if recycled.is_none() {
+                    performance::gauge_add(GaugeMetric::HeapReservedBytes, raw_layout.size() as u64);
+                }
                 performance::record_heap_allocation(layout.size(), raw_layout.size());
                 return user_ptr;
             }
 
+            // Return all reusable blocks to first-fit for coalescing before
+            // shortening quarantine or growing the committed heap.
+            let mut released = false;
+            loop {
+                let block = self.reusable.lock().evict();
+                let Some(block) = block else { break };
+                self.release_block(block);
+                released = true;
+            }
+            if released {
+                continue;
+            }
             if let Some(block) = self.release_one_quarantine_block() {
                 self.release_block(block);
                 continue;
@@ -411,7 +438,13 @@ unsafe impl GlobalAlloc for HardenedKernelHeap {
                 GaugeMetric::HeapQuarantinedBytes,
                 evicted.raw_layout.size() as u64,
             );
-            self.release_block(evicted);
+            // Only blocks that completed quarantine may enter the exact-layout
+            // cache. Retire the old header so a stale free cannot pass validation.
+            evicted.user_ptr.sub(size_of::<HeapHeader>()).write_bytes(0, size_of::<HeapHeader>());
+            let returned = self.reusable.lock().put(evicted.raw_layout, evicted);
+            if let Err(block) = returned {
+                self.release_block(block);
+            }
         }
     }
 }

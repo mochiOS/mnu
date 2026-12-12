@@ -28,11 +28,11 @@ impl<'owner> TableEdit<'owner> {
         self.table
     }
 
-    /// Fill a prefix of unused leaves within one authorized private write
-    /// interval. Missing upper levels, retained leaves and COW stay with the
-    /// general resolver. Speculative allocation failures stop the run.
+    /// Fill unused leaves within one authorized private anonymous interval.
+    /// Missing upper levels, retained leaves and COW stay with the general
+    /// resolver. Speculative allocation failures stop the run.
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn try_zeroed_write(&mut self, page: u64, pages: u64) -> Result<u64> {
+    pub(crate) fn try_zeroed_run(&mut self, page: u64, pages: u64, write: bool) -> Result<u64> {
         use super::PageTableFlags as Flags;
         if pages == 0 {
             return Ok(0);
@@ -43,18 +43,26 @@ impl<'owner> TableEdit<'owner> {
         }
         // Only supervisor direct-map addresses are accessed here. Publish
         // the zeroed frame with its final permissions in a single PTE write.
-        let flags = Flags::PRESENT
-            | Flags::USER_ACCESSIBLE
-            | Flags::WRITABLE
-            | Flags::NO_EXECUTE
-            | super::RESIDENT_RAM;
+        let mut flags =
+            Flags::PRESENT | Flags::USER_ACCESSIBLE | Flags::NO_EXECUTE | super::RESIDENT_RAM;
+        if write {
+            flags |= Flags::WRITABLE;
+        }
         let installed = super::with_user_leaf_table(
             self.table,
             page,
-            super::LeafLookup::PrivateWrite,
+            super::LeafLookup::PrivateZero,
             |l1, first| {
                 // Never index the next table, even if a caller requests a longer run.
-                let count = pages.min((512 - first) as u64) as usize;
+                let mut count = pages.min((512 - first) as u64) as usize;
+                // Isolated reads stay sparse. Require two preceding resident,
+                // read-only data leaves before allocating any extra frames.
+                if !write && count > 1 && (first < 2 || (first - 2..first).any(|i| {
+                    let prior = l1[i].flags();
+                    !prior.contains(flags) || prior.intersects(Flags::WRITABLE | super::COPY_ON_WRITE)
+                })) {
+                    count = 1;
+                }
                 for i in 0..count {
                     let entry = &mut l1[first + i];
                     if !entry.is_unused() || (i == 1 && !super::frame::has_fault_headroom()) {

@@ -25,6 +25,7 @@ impl<'owner> TableEdit<'owner> {
         if present && writable && executable {
             return Err(super::Kernel::Memory(super::Memory::PermissionDenied));
         }
+        #[cfg(not(target_arch = "x86_64"))]
         let _smap = crate::cpu::SmapSmepGuard::new();
         Ok(
             super::with_user_leaf_entry_mut(self.table(), address, |entry| {
@@ -65,6 +66,7 @@ impl<'owner> TableEdit<'owner> {
 }
 impl PreparedProtection<'_> {
     fn write(&mut self, flags: Flags) {
+        #[cfg(not(target_arch = "x86_64"))]
         let _smap = crate::cpu::SmapSmepGuard::new();
         // SAFETY: TableEdit tied this journal to root retention and VM writer
         // exclusion. No leaf pointer outlives that scope; no frame is replaced.

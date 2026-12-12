@@ -55,6 +55,9 @@ fn first_conflict(
         return Ok(Some(limit));
     }
     let offset = super::physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
+    // The walk only reads supervisor direct-map aliases, even when it
+    // examines a leaf that will become user accessible.
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap = crate::cpu::SmapSmepGuard::new();
     let mut prefix = 0;
     let mut user_path = true;

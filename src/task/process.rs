@@ -372,6 +372,24 @@ impl MemoryRegion {
         &self.dirty_pages
     }
 
+    /// Bound anonymous read-ahead to a single permission span and leaf table.
+    /// Writable regions still need a write fault to record the first store.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn private_read_window(&self, page: u64) -> u64 {
+        let Some((access, end)) = self.access_span(page) else {
+            return 0;
+        };
+        if self.is_shared()
+            || self.backing().file_object().is_some()
+            || access == 0
+            || access & mnu_abi::MEMORY_ACCESS_EXECUTE != 0
+        {
+            return 0;
+        }
+        let window = if page - self.start < 8192 { 1 } else { 32 };
+        ((end - page) / 4096).min(512 - (page / 4096) % 512).min(window)
+    }
+
     /// Keep isolated writes sparse. After two adjacent writable pages, allow
     /// a bounded run within this exact protection interval and L1 table.
     #[cfg(target_arch = "x86_64")]

@@ -116,6 +116,7 @@ fn load_resident_value(key: AddressKey, value_size: u64) -> Result<u64, u64> {
         .physical_address
         .checked_add(physical_offset)
         .ok_or_else(|| Error::BackingFailure.into_raw())? as usize;
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     let value = unsafe {
         match value_size {

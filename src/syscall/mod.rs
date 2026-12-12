@@ -584,7 +584,7 @@ fn fault_in_user_range(
         // Provider fault preparation can do IPC. Drop PROC before it; the
         // final resident copy revalidates and locks the original root again.
         if !resident {
-            match process::handle_user_memory_fault(page, write, false) {
+            match process::handle_user_memory_fault(page, write, false, !write) {
                 Ok(()) => {}
                 Err(fault) if fault.is_retryable() => {
                     crate::task::yield_now();

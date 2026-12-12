@@ -392,7 +392,8 @@ pub fn translate_addr_in_table(
     table_phys: u64,
     addr: VirtAddr,
 ) -> Option<(PhysAddr, PageTableFlags)> {
-    // Ensure SMAP/SMEP disabled while dereferencing HHDM pointers
+    // The address supplies indices only. All tables use supervisor aliases.
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
     let phys_off = physical_memory_offset()?;
@@ -458,7 +459,7 @@ pub fn translate_addr_in_table(
 
 /// 指定したページテーブル上の仮想アドレスからu64値を読み出す
 pub fn read_u64_in_table(table_phys: u64, vaddr: u64) -> Option<u64> {
-    // Ensure SMAP/SMEP disabled while dereferencing HHDM pointer
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
     let phys_off = physical_memory_offset()?;
@@ -581,7 +582,7 @@ fn with_user_leaf_entry_mut<R>(
 enum LeafLookup {
     Existing,
     #[cfg(target_arch = "x86_64")]
-    PrivateWrite,
+    PrivateZero,
 }
 
 fn with_user_leaf_table<R>(
@@ -594,7 +595,7 @@ fn with_user_leaf_table<R>(
     let required = match lookup {
         LeafLookup::Existing => required,
         #[cfg(target_arch = "x86_64")]
-        LeafLookup::PrivateWrite => required | PageTableFlags::WRITABLE,
+        LeafLookup::PrivateZero => required | PageTableFlags::WRITABLE,
     };
     let phys_off = physical_memory_offset()?;
     let vaddr = VirtAddr::new(page_addr);
@@ -613,10 +614,10 @@ fn with_user_leaf_table<R>(
     }
     let l2 = unsafe { &mut *((l3e.addr().as_u64() + phys_off) as *mut PageTable) };
     let l2e = &mut l2[vaddr.p2_index()];
-    // At a 2 MiB boundary keep the whole admitted write window on the fast
+    // At a 2 MiB boundary keep the admitted zero-fill window on the fast
     // path. Never split a large mapping or change an existing ancestor here.
     #[cfg(target_arch = "x86_64")]
-    if l2e.is_unused() && matches!(lookup, LeafLookup::PrivateWrite) {
+    if l2e.is_unused() && matches!(lookup, LeafLookup::PrivateZero) {
         let table = match frame::allocate_zeroed_frame() {
             Ok(table) => table,
             Err(error) => return Some(Err(error)),
@@ -1202,7 +1203,8 @@ pub fn clone_user_page_table(
 
     let started = crate::performance::process_fork_start();
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Disable SMAP/SMEP while walking and copying user page tables
+    // The clone reads and writes frames through supervisor aliases.
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
     let dst_table_phys = create_user_page_table()?;
@@ -1605,8 +1607,9 @@ pub(crate) unsafe fn map_and_copy_segment_to(
     }
 
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Disable SMAP/SMEP while manipulating user page tables and copying segments.
-    // This guard restores the previous state on drop.
+    // The kernel source and the destination's direct-map alias are both
+    // supervisor addresses. Keep SMAP and SMEP enabled throughout on x86.
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     if memsz == 0 {
         return if filesz == 0 {
@@ -1634,16 +1637,11 @@ pub(crate) unsafe fn map_and_copy_segment_to(
         .checked_add(phys_off)
         .ok_or(Kernel::Memory(Memory::InvalidAddress))?;
 
-    // ヘルパー関数で必要なL3/L2/L1を事前作成
-    ensure_user_page_table_hierarchy(l4_virt, vaddr, phys_off)?;
-
-    // メモリ範囲全体をカバーするために、メモリの終了アドレスもカバー
-    ensure_user_page_table_hierarchy(l4_virt, mem_end - 1, phys_off)?;
-
-    crate::debug!("Page table hierarchy pre-created");
-
-    // ユーザーL4/L3/L2/L1テーブルは全て作成済み。ここからページをマップする。
-    // 物理メモリ直接マップ経由でページテーブルを操作
+    // Only enter a hierarchy once per leaf table. As in the protection
+    // pass, reject the null page before mutating the root.
+    if vaddr < 4096 {
+        return Err(Kernel::Memory(Memory::InvalidAddress));
+    }
 
     let mut final_flags = Flags::PRESENT | Flags::USER_ACCESSIBLE | RESIDENT_RAM;
     if writable {
@@ -1662,6 +1660,8 @@ pub(crate) unsafe fn map_and_copy_segment_to(
         .map(|v| v & !0xfffu64)
         .ok_or(Kernel::Memory(Memory::InvalidAddress))?;
 
+    let mut needs_protection_pass =
+        !cfg!(target_arch = "x86_64") || arch64::is_root_active(table_phys);
     let mut page_addr = start;
     while page_addr < end {
         let l4_index = ((page_addr >> 39) & 0x1ff) as usize;
@@ -1669,12 +1669,9 @@ pub(crate) unsafe fn map_and_copy_segment_to(
         let l2_index = ((page_addr >> 21) & 0x1ff) as usize;
         let l1_index = ((page_addr >> 12) & 0x1ff) as usize;
 
-        // 指定ページのためにページテーブル階層を確実に作成
-        //（セグメントが L2/L1 境界を跨ぐと中間の L1 が作成されていない可能性があるため）
-        ensure_user_page_table_hierarchy(l4_virt, page_addr, phys_off)?;
-
-        let frame = frame::allocate_zeroed_frame()?;
-        let mut phys_frame_addr = frame.start_address().as_u64();
+        if page_addr == start || l1_index == 0 {
+            ensure_user_page_table_hierarchy(l4_virt, page_addr, phys_off)?;
+        }
 
         // 直接ページテーブルにエントリを作成
 
@@ -1711,37 +1708,23 @@ pub(crate) unsafe fn map_and_copy_segment_to(
         let l1 = unsafe { &mut *((l1_phys + phys_off) as *mut PageTable) };
 
         let previous_flags = l1[l1_index].flags();
-        // L1 エントリをセット
-        if l1[l1_index].is_unused() {
-            l1[l1_index].set_addr(PhysAddr::new(phys_frame_addr), final_flags);
-        } else {
-            let existing_addr = l1[l1_index].addr().as_u64();
-            let existing_flags = l1[l1_index].flags();
-            if !existing_flags.contains(Flags::USER_ACCESSIBLE) {
-                // Admission allowed only a disposable identity placeholder.
-                // Its old executable bit grants no permission to the user page.
-                l1[l1_index].set_addr(PhysAddr::new(phys_frame_addr), final_flags);
-            } else {
-                let existing_exec = !existing_flags.contains(Flags::NO_EXECUTE);
-                let existing_write = existing_flags.contains(Flags::WRITABLE);
-                let new_exec = !final_flags.contains(Flags::NO_EXECUTE);
-                let new_write = final_flags.contains(Flags::WRITABLE);
-                if (existing_exec && new_write) || (existing_write && new_exec) {
-                    let _ = frame::deallocate_frame(frame);
-                    return Err(Kernel::Memory(Memory::PermissionDenied));
-                }
-                let merged = if !existing_flags.contains(Flags::NO_EXECUTE) {
-                    final_flags & !Flags::NO_EXECUTE
-                } else {
-                    final_flags
-                };
-                l1[l1_index].set_addr(PhysAddr::new(existing_addr), merged);
-                let _ = frame::deallocate_frame(frame);
-                phys_frame_addr = existing_addr;
+        let existing = !l1[l1_index].is_unused() && previous_flags.contains(Flags::USER_ACCESSIBLE);
+        let phys_frame_addr = if existing {
+            // LOAD segments can share a boundary page. Preserve the bytes
+            // outside the new segment and reject every W/X overlap.
+            if (!previous_flags.contains(Flags::NO_EXECUTE) && writable)
+                || (previous_flags.contains(Flags::WRITABLE) && executable)
+            {
+                return Err(Kernel::Memory(Memory::PermissionDenied));
             }
-        }
-
-        record_user_leaf_change(table_phys, previous_flags, l1[l1_index].flags());
+            needs_protection_pass = true;
+            l1[l1_index].addr().as_u64()
+        } else if page_addr >= vaddr && page_addr + 4096 <= file_end {
+            // The copy below overwrites every byte before PTE publication.
+            frame::allocate_frame()?.start_address().as_u64()
+        } else {
+            frame::allocate_zeroed_frame()?.start_address().as_u64()
+        };
 
         // ELFデータを物理フレームに直接書き込む
         let page_start = page_addr;
@@ -1761,11 +1744,17 @@ pub(crate) unsafe fn map_and_copy_segment_to(
             }
         }
 
+        l1[l1_index].set_addr(PhysAddr::new(phys_frame_addr), final_flags);
+        record_user_leaf_change(table_phys, previous_flags, final_flags);
         page_addr += 4096;
     }
 
-    // 最終的なleaf属性を明示的に再適用し、既存マッピングのNX継承を避ける。
-    protect_user_range_in_table(table_phys, start, end - start, true, writable, executable)?;
+    // Fresh leaves in an inactive x86 root already have final permissions.
+    // Keep the normal architecture-specific update and flush for live roots
+    // and for segments sharing an existing user page.
+    if needs_protection_pass {
+        protect_user_range_in_table(table_phys, start, end - start, true, writable, executable)?;
+    }
 
     Ok(())
 }
@@ -1800,7 +1789,7 @@ pub fn protect_user_range_in_table(
     }
 
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Ensure SMAP/SMEP disabled while dereferencing HHDM pointers
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     let start = addr & !0xfffu64;
     let end = end_inclusive
@@ -1874,7 +1863,7 @@ pub fn protect_range_in_table(
     }
 
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Ensure SMAP/SMEP disabled while dereferencing HHDM pointers
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     let start = addr & !0xfffu64;
     let end = addr
@@ -1954,7 +1943,7 @@ pub fn unmap_range_in_table(table_phys: u64, addr: u64, length: u64) -> Result<(
         return Ok(());
     }
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Ensure SMAP/SMEP disabled while dereferencing HHDM pointers
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     let end_raw = addr
         .checked_add(length)
@@ -1993,7 +1982,7 @@ pub fn unmap_range_in_table_preserve_frames(table_phys: u64, addr: u64, length: 
         return Ok(());
     }
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Ensure SMAP/SMEP disabled while dereferencing HHDM pointers
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     let end_raw = addr
         .checked_add(length)
@@ -2126,7 +2115,7 @@ fn destroy_user_page_table_inner(table_phys: u64, may_defer: bool) -> Result<()>
     if may_defer && super::root_lifetime::retire(table_phys) {
         return Ok(());
     }
-    // Ensure SMAP/SMEP disabled while dereferencing HHDM pointers
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     let l4 = unsafe { &mut *((table_phys + phys_off) as *mut PageTable) };
 
@@ -2190,7 +2179,7 @@ pub fn map_physical_range_to_user(
     use crate::result::{Kernel, Memory};
 
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Ensure SMAP/SMEP disabled while dereferencing HHDM pointers
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     if size == 0 {
         return Ok(());
@@ -2275,6 +2264,7 @@ pub fn map_shared_frame_to_user(
     }
     check_user_mapping_range(table_phys, virt_addr, 4096)?;
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     let l4 = unsafe { &mut *((table_phys + phys_off) as *mut PageTable) };
     let mut page_table = unsafe { OffsetPageTable::new(l4, VirtAddr::new(phys_off)) };
@@ -2385,7 +2375,7 @@ pub(crate) unsafe fn map_page_in_table(
     }
 
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Ensure SMAP/SMEP disabled while manipulating HHDM pointers
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
     // ページテーブルエントリを手動で歩いてマップ
@@ -2589,6 +2579,7 @@ pub fn unmap_private_page_in_table(
     }
 
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
+    #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     let table_at = |phys: u64| -> Result<&mut PageTable> {
         let virt = phys

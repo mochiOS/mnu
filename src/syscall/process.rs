@@ -467,6 +467,7 @@ pub(crate) fn handle_user_memory_fault(
     fault_addr: u64,
     is_write: bool,
     is_execute: bool,
+    was_not_present: bool,
 ) -> Result<(), MemoryFault> {
     use mnu_abi::status::Error;
     let tid = match current_thread_id() {
@@ -515,23 +516,34 @@ pub(crate) fn handle_user_memory_fault(
             return Err(MemoryFault::AccessDenied);
         }
         #[cfg(target_arch = "x86_64")]
-        if is_write && !is_execute {
-            let pages = region.private_write_window(page_addr);
+        if !is_execute {
+            let pages = if is_write {
+                region.private_write_window(page_addr)
+            } else {
+                region.private_read_window(page_addr)
+            };
             let installed = edit
-                .try_zeroed_write(page_addr, pages)
+                .try_zeroed_run(page_addr, pages, is_write)
                 .map_err(|_| Error::ResourceUnavailable)?;
             if installed != 0 {
-                // Writable leaves no longer trap on write. Conservatively
-                // include the entire installed private run in dirty tracking.
-                let first = (page_addr - region.start()) / 4096;
-                for i in 0..installed {
-                    region.mark_dirty_page(first + i);
+                if is_write {
+                    // Only writable leaves stop trapping on later writes.
+                    let first = (page_addr - region.start()) / 4096;
+                    for i in 0..installed {
+                        region.mark_dirty_page(first + i);
+                    }
                 }
                 return Ok(true);
             }
         }
         if crate::mem::paging::is_user_range_mapped_in_table(pt_phys, page_addr, 1) {
             if !is_write {
+                // Another CPU may have installed this readable leaf while
+                // a non-present read waited for VM exclusion. Never retry
+                // protection or instruction faults based on readability.
+                if was_not_present && !is_execute {
+                    return Ok(true);
+                }
                 crate::debug!("[MEMORY_FAULT] page already mapped {:#x}", page_addr);
                 return Err(MemoryFault::Operation(Error::InvalidArgument.into()));
             }
