@@ -18,6 +18,13 @@ pub struct SharedMemory {
 struct OwnedFrame(u64);
 
 impl OwnedFrame {
+    /// Private until the owner is inserted into SharedPages. The caller
+    /// must initialize the complete page before returning it for insertion.
+    fn allocate() -> Result<Self, NativeError> {
+        let frame = super::frame::allocate_frame().map_err(|_| NativeError::ResourceUnavailable)?;
+        Ok(Self(frame.start_address().as_u64()))
+    }
+
     fn address(&self, physical_offset: u64) -> Result<*mut u8, NativeError> {
         let start = physical_offset
             .checked_add(self.0)
@@ -147,9 +154,7 @@ impl SharedMemory {
         let mut initialized = false;
         let page = pages
             .page_or_try_insert(index, || {
-                let frame =
-                    super::frame::allocate_frame().map_err(|_| NativeError::ResourceUnavailable)?;
-                let page = OwnedFrame(frame.start_address().as_u64());
+                let page = OwnedFrame::allocate()?;
                 write(&page)?;
                 initialized = true;
                 Ok(page)
@@ -159,6 +164,40 @@ impl SharedMemory {
             write(&page)?;
         }
         Ok(())
+    }
+
+    /// Try a complete first write from a resident user range. The caller
+    /// holds process/root exclusion and has admitted the entire source.
+    /// Lock order is process then backing, as for resize. No fault handling
+    /// or IPC here. Existing pages (including aliases) use staged writes.
+    pub(crate) fn try_write_resident_page(
+        &self,
+        offset: u64,
+        table: u64,
+        source: u64,
+    ) -> Result<bool, NativeError> {
+        let mut pages = self.pages.lock();
+        if offset % PAGE_BYTES != 0 || !pages.contains_range(offset, PAGE_BYTES) {
+            return Ok(false);
+        }
+        let mut inserted = false;
+        let result = pages.page_or_try_insert(offset / PAGE_BYTES, || {
+            let direct = super::paging::physical_memory_offset().ok_or(None)?;
+            let page = OwnedFrame::allocate().map_err(Some)?;
+            let address = page.address(direct).map_err(Some)?;
+            // SAFETY: a newly allocated frame cannot be mapped by any user.
+            // Keep its old contents unobservable, including on partial failure.
+            let out =
+                unsafe { core::slice::from_raw_parts_mut(address.cast(), PAGE_BYTES as usize) };
+            super::paging::copy_from_user_uninit(table, source, out).map_err(|_| None)?;
+            inserted = true;
+            Ok(page)
+        });
+        match result {
+            Ok(_) => Ok(inserted),
+            Err(PageError::Allocation(Some(error))) => Err(error),
+            Err(PageError::Allocation(None) | PageError::OutOfBounds) => Ok(false),
+        }
     }
 
     /// Retains a frame for the caller; release it with `release_user_frame`.

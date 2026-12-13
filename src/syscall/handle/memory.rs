@@ -1,6 +1,24 @@
 //! RAM object Handle adapters.
 use super::*;
 
+/// Only a successful full-page copy can skip the ordinary usercopy path.
+/// On a missing translation or busy backing, release all locks before the
+/// caller retries through the usual fault, permission and audit handling.
+pub(super) fn try_write_page(
+    memory: &crate::mem::shared_memory::SharedMemory,
+    offset: u64,
+    address: u64,
+) -> Result<bool, mnu_abi::status::Error> {
+    let Some(table) = crate::syscall::current_user_page_table() else {
+        return Ok(false);
+    };
+    let length = crate::mem::vm_object::PAGE_BYTES as u64;
+    crate::syscall::with_readable_root(table, address, length, || {
+        Ok(memory.try_write_resident_page(offset, table, address))
+    })
+    .unwrap_or(Ok(false))
+}
+
 /// Creates backing owned by the caller, not a view into another process.
 /// Existing Handle duplication and IPC attachment paths enforce attenuation.
 pub fn memory_object_create(length: u64, options: u64) -> u64 {

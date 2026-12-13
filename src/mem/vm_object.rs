@@ -157,8 +157,12 @@ impl VmObject {
     }
 
     pub fn memory_length(&self) -> Option<u64> {
+        self.ram_backing().map(|memory| memory.length())
+    }
+
+    pub(crate) fn ram_backing(&self) -> Option<&super::shared_memory::SharedMemory> {
         match &self.source {
-            VmObjectSource::Memory(memory) => Some(memory.length()),
+            VmObjectSource::Memory(memory) => Some(memory),
             _ => None,
         }
     }

@@ -606,6 +606,19 @@ fn copy_out_of_current_root(
     address: u64,
     bytes: &mut [u8],
 ) -> crate::result::Result<()> {
+    with_readable_root(table, address, bytes.len() as u64, || {
+        crate::mem::paging::copy_from_user_in_table(table, address, bytes)
+    })
+}
+
+/// The operation must check the resident leaves in this same table. Never
+/// enter the fault resolver or contact a provider under process exclusion.
+fn with_readable_root<T>(
+    table: u64,
+    address: u64,
+    length: u64,
+    copy: impl FnOnce() -> crate::result::Result<T>,
+) -> crate::result::Result<T> {
     let pid = security::current_process_id()
         .ok_or(crate::Kernel::Memory(crate::result::Memory::InvalidAddress))?;
     crate::task::with_process(pid, |process| {
@@ -614,12 +627,8 @@ fn copy_out_of_current_root(
         }
         // Retain the root and exclude protection/unmap/resize until the last
         // translated byte has been copied into kernel-owned storage.
-        crate::mem::mapping_admission::check_access(
-            process.memory_regions(),
-            address,
-            bytes.len() as u64,
-        )?;
-        crate::mem::paging::copy_from_user_in_table(table, address, bytes)
+        crate::mem::mapping_admission::check_access(process.memory_regions(), address, length)?;
+        copy()
     })
     .unwrap_or(Err(crate::Kernel::Memory(
         crate::result::Memory::InvalidAddress,

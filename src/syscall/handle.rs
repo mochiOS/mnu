@@ -176,6 +176,7 @@ pub fn write_at(raw: u64, buffer: u64, length: u64, offset: u64) -> u64 {
 }
 
 fn positioned_io(raw: u64, buffer: u64, length: u64, offset: u64, write: bool) -> u64 {
+    use crate::mem::vm_object::PAGE_BYTES;
     use mnu_abi::status::Error;
 
     let required = if write {
@@ -217,10 +218,14 @@ fn positioned_io(raw: u64, buffer: u64, length: u64, offset: u64, write: bool) -
     }
     let capacity = (length as usize).min(mnu_abi::provider::MAX_DATA_LEN);
     let mut data = alloc::vec::Vec::new();
-    if data.try_reserve_exact(capacity).is_err() {
-        return Error::ResourceUnavailable.into_raw();
-    }
-    data.resize(capacity, 0);
+    let direct = match &object {
+        KernelObject::VmObject(object)
+            if write && offset % PAGE_BYTES as u64 == 0 && capacity == PAGE_BYTES =>
+        {
+            object.ram_backing()
+        }
+        _ => None,
+    };
     let mut done = 0usize;
     while done < length as usize {
         let chunk = (length as usize - done).min(capacity);
@@ -234,6 +239,35 @@ fn positioned_io(raw: u64, buffer: u64, length: u64, offset: u64, write: bool) -
                 };
             }
         };
+        let position = offset + done as u64;
+        if chunk == PAGE_BYTES {
+            if let Some(memory) = direct {
+                match memory::try_write_page(memory, position, address) {
+                    Ok(true) => {
+                        done += chunk;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        return if done == 0 {
+                            error.into_raw()
+                        } else {
+                            done as u64
+                        }
+                    }
+                }
+            }
+        }
+        if data.is_empty() {
+            if data.try_reserve_exact(capacity).is_err() {
+                return if done == 0 {
+                    Error::ResourceUnavailable.into_raw()
+                } else {
+                    done as u64
+                };
+            }
+            data.resize(capacity, 0);
+        }
         // A source/destination fault can load the same backing object. User
         // copies must never execute while its provider I/O guard is held.
         if write {
@@ -245,7 +279,6 @@ fn positioned_io(raw: u64, buffer: u64, length: u64, offset: u64, write: bool) -
                 };
             }
         }
-        let position = offset + done as u64;
         let result = match &object {
             KernelObject::Provider(provider) => {
                 let _guard = match identity

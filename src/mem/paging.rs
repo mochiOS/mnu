@@ -806,6 +806,19 @@ fn nospec_usercopy_barrier() {
 }
 
 pub fn copy_from_user_in_table(table_phys: u64, src_ptr: u64, dst: &mut [u8]) -> Result<()> {
+    // SAFETY: MaybeUninit<u8> has the same layout as u8. The copy below
+    // only writes initialized bytes, even if a later translation fails.
+    let out = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+    copy_from_user_uninit(table_phys, src_ptr, out)
+}
+
+/// Resident copy under the caller's root exclusion. Only success initializes
+/// the entire destination. A failed copy may have filled an arbitrary prefix.
+pub(crate) fn copy_from_user_uninit(
+    table_phys: u64,
+    src_ptr: u64,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+) -> Result<()> {
     use core::sync::atomic::{compiler_fence, Ordering};
 
     if dst.is_empty() {
@@ -842,7 +855,7 @@ pub fn copy_from_user_in_table(table_phys: u64, src_ptr: u64, dst: &mut [u8]) ->
             .checked_add(phys_off)
             .ok_or(Kernel::Memory(Memory::InvalidAddress))? as *const u8;
         unsafe {
-            core::ptr::copy_nonoverlapping(src, dst[copied..].as_mut_ptr(), chunk);
+            core::ptr::copy_nonoverlapping(src, dst[copied..].as_mut_ptr().cast(), chunk);
         }
         copied += chunk;
     }
