@@ -17,6 +17,33 @@ pub struct SharedMemory {
 
 struct OwnedFrame(u64);
 
+/// Transfer between a private buffer and a pinned, possibly user-mapped RAM
+/// page. Neither range may overlap and both must cover exactly `count` bytes.
+/// The page can change concurrently, so never borrow it as a Rust slice.
+/// Callers requiring a snapshot must validate the private copy.
+#[inline]
+unsafe fn transfer(source: *const u8, destination: *mut u8, count: usize) {
+    // Non-pure asm with memory effects keeps the accesses observable even
+    // when the compiler cannot see the mapping. DF is clear at Rust entry.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!(
+            "rep movsb",
+            inout("rsi") source => _,
+            inout("rdi") destination => _,
+            inout("rcx") count => _,
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for index in 0..count {
+        unsafe {
+            let byte = core::ptr::read_volatile(source.add(index));
+            core::ptr::write_volatile(destination.add(index), byte);
+        }
+    }
+}
+
 impl Drop for OwnedFrame {
     fn drop(&mut self) {
         super::paging::release_user_frame(self.0);
@@ -193,11 +220,9 @@ impl SharedMemory {
         }
         let length = output.len().min((backing_length - offset) as usize);
         Self::copy(&mut pages, offset, length, |pointer, done, count| {
-            for index in 0..count {
-                // Mapped users may modify the bytes; never form a Rust reference
-                // to storage owned concurrently by a different address space.
-                output[done + index] = unsafe { core::ptr::read_volatile(pointer.add(index)) };
-            }
+            let dst = &mut output[done..done + count];
+            // SAFETY: copy holds this page for the entire in-page chunk.
+            unsafe { transfer(pointer, dst.as_mut_ptr(), dst.len()) };
         })?;
         Ok(length)
     }
@@ -208,11 +233,9 @@ impl SharedMemory {
             return Err(NativeError::InvalidArgument);
         }
         Self::copy(&mut pages, offset, input.len(), |pointer, done, count| {
-            for index in 0..count {
-                unsafe {
-                    core::ptr::write_volatile(pointer.add(index), input[done + index]);
-                }
-            }
+            let src = &input[done..done + count];
+            // SAFETY: copy holds this page for the entire in-page chunk.
+            unsafe { transfer(src.as_ptr(), pointer, src.len()) };
         })?;
         Ok(input.len())
     }
