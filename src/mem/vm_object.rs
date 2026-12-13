@@ -481,12 +481,13 @@ impl VmObject {
                 cache.len() - 1
             };
             if cache[entry_index].frame_phys.is_none() {
-                let frame = crate::mem::frame::allocate_zeroed_frame()
+                // CachedPage owns exactly PAGE_BYTES, including initialized
+                // padding after EOF. Publish only after copying all of them.
+                let bytes: &[u8; PAGE_BYTES] = &cache[entry_index].bytes;
+                let frame = crate::mem::frame::allocate_frame()
                     .map_err(|_| Error::ResourceUnavailable.into_raw())?;
                 let frame_phys = frame.start_address().as_u64();
-                if let Err(errno) =
-                    copy_to_frame(frame_phys, 0, cache[entry_index].bytes.as_slice())
-                {
+                if let Err(errno) = copy_to_frame(frame_phys, 0, bytes) {
                     let _ = crate::mem::frame::deallocate_frame(frame);
                     return Err(VmPageError::Operation(
                         crate::result::OperationError::from_wire(errno),
@@ -852,12 +853,14 @@ fn copy_to_frame(frame_phys: u64, offset: usize, input: &[u8]) -> Result<(), u64
         .checked_add(input.len())
         .filter(|end| *end <= PAGE_BYTES)
         .ok_or(Error::InvalidArgument.into_raw())?;
-    let physical_offset =
-        crate::mem::paging::physical_memory_offset().ok_or(Error::BackingFailure.into_raw())?;
+    let base = crate::mem::paging::physical_memory_offset()
+        .and_then(|direct| direct.checked_add(frame_phys))
+        .filter(|base| base.checked_add(PAGE_BYTES as u64 - 1).is_some())
+        .ok_or(Error::BackingFailure.into_raw())?;
     unsafe {
         core::ptr::copy_nonoverlapping(
             input.as_ptr(),
-            (frame_phys + physical_offset + offset as u64) as *mut u8,
+            (base as *mut u8).wrapping_add(offset),
             end - offset,
         );
     }

@@ -17,6 +17,18 @@ pub struct SharedMemory {
 
 struct OwnedFrame(u64);
 
+impl OwnedFrame {
+    fn address(&self, physical_offset: u64) -> Result<*mut u8, NativeError> {
+        let start = physical_offset
+            .checked_add(self.0)
+            .ok_or(NativeError::BackingFailure)?;
+        start
+            .checked_add(PAGE_BYTES - 1)
+            .ok_or(NativeError::BackingFailure)?;
+        Ok(start as *mut u8)
+    }
+}
+
 /// Transfer between a private buffer and a pinned, possibly user-mapped RAM
 /// page. Neither range may overlap and both must cover exactly `count` bytes.
 /// The page can change concurrently, so never borrow it as a Rust slice.
@@ -107,10 +119,46 @@ impl SharedMemory {
                     .map(|frame| OwnedFrame(frame.start_address().as_u64()))
                     .map_err(|_| NativeError::ResourceUnavailable)
             })
-            .map_err(|error| match error {
-                PageError::OutOfBounds => NativeError::InvalidArgument,
-                PageError::Allocation(error) => error,
+            .map_err(Self::page_error)
+    }
+
+    fn page_error(error: PageError<NativeError>) -> NativeError {
+        match error {
+            PageError::OutOfBounds => NativeError::InvalidArgument,
+            PageError::Allocation(error) => error,
+        }
+    }
+
+    /// An existing page may have live aliases, so update it in place. For a
+    /// missing page, initialize the entire frame before publishing its owner.
+    fn write_full_page(
+        pages: &mut SharedPages<OwnedFrame>,
+        index: u64,
+        physical_offset: u64,
+        bytes: &[u8; PAGE_BYTES as usize],
+    ) -> Result<(), NativeError> {
+        let write = |page: &OwnedFrame| {
+            let address = page.address(physical_offset)?;
+            // SAFETY: the private source and pinned destination cover one
+            // whole page. No reference to the possibly mapped frame escapes.
+            unsafe { transfer(bytes.as_ptr(), address, bytes.len()) };
+            Ok::<(), NativeError>(())
+        };
+        let mut initialized = false;
+        let page = pages
+            .page_or_try_insert(index, || {
+                let frame =
+                    super::frame::allocate_frame().map_err(|_| NativeError::ResourceUnavailable)?;
+                let page = OwnedFrame(frame.start_address().as_u64());
+                write(&page)?;
+                initialized = true;
+                Ok(page)
             })
+            .map_err(Self::page_error)?;
+        if !initialized {
+            write(&page)?;
+        }
+        Ok(())
     }
 
     /// Retains a frame for the caller; release it with `release_user_frame`.
@@ -219,11 +267,7 @@ impl SharedMemory {
             return Err(NativeError::InvalidArgument);
         }
         let length = output.len().min((backing_length - offset) as usize);
-        Self::copy(&mut pages, offset, length, |pointer, done, count| {
-            let dst = &mut output[done..done + count];
-            // SAFETY: copy holds this page for the entire in-page chunk.
-            unsafe { transfer(pointer, dst.as_mut_ptr(), dst.len()) };
-        })?;
+        Self::copy(&mut pages, offset, Transfer::Read(&mut output[..length]))?;
         Ok(length)
     }
 
@@ -232,35 +276,54 @@ impl SharedMemory {
         if !pages.contains_range(offset, input.len() as u64) {
             return Err(NativeError::InvalidArgument);
         }
-        Self::copy(&mut pages, offset, input.len(), |pointer, done, count| {
-            let src = &input[done..done + count];
-            // SAFETY: copy holds this page for the entire in-page chunk.
-            unsafe { transfer(src.as_ptr(), pointer, src.len()) };
-        })?;
+        Self::copy(&mut pages, offset, Transfer::Write(input))?;
         Ok(input.len())
     }
 
     fn copy(
         pages: &mut SharedPages<OwnedFrame>,
         offset: u64,
-        length: usize,
-        mut copy: impl FnMut(*mut u8, usize, usize),
+        mut buffer: Transfer<'_>,
     ) -> Result<(), NativeError> {
         let physical_offset =
             super::paging::physical_memory_offset().ok_or(NativeError::BackingFailure)?;
+        let length = match &buffer {
+            Transfer::Read(output) => output.len(),
+            Transfer::Write(input) => input.len(),
+        };
         let mut done = 0;
         while done < length {
             let current = offset + done as u64;
-            let page = Self::populate(pages, current / PAGE_BYTES)?;
+            let index = current / PAGE_BYTES;
             let within = (current % PAGE_BYTES) as usize;
             let count = (length - done).min(PAGE_BYTES as usize - within);
-            let address = physical_offset
-                .checked_add(page.0)
-                .and_then(|address| address.checked_add(within as u64))
-                .ok_or(NativeError::BackingFailure)?;
-            copy(address as *mut u8, done, count);
+            let chunk = done..done + count;
+            match &mut buffer {
+                Transfer::Write(input) if count == PAGE_BYTES as usize => {
+                    let bytes = input[chunk]
+                        .try_into()
+                        .map_err(|_| NativeError::InvalidArgument)?;
+                    Self::write_full_page(pages, index, physical_offset, bytes)?;
+                }
+                operation => {
+                    let page = Self::populate(pages, index)?;
+                    let ptr = page.address(physical_offset)?.wrapping_add(within);
+                    // SAFETY: the owner pins the entire in-page chunk.
+                    unsafe {
+                        match operation {
+                            Transfer::Read(out) => transfer(ptr, out[chunk].as_mut_ptr(), count),
+                            Transfer::Write(src) => transfer(src[chunk].as_ptr(), ptr, count),
+                        }
+                    }
+                }
+            }
             done += count;
         }
         Ok(())
     }
+}
+
+enum Transfer<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
 }

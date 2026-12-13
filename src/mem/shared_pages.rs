@@ -216,7 +216,7 @@ impl<Page> SharedPages<Page> {
         Ok(())
     }
 
-    /// The allocator must return a newly zeroed, owned page. Allocation failure
+    /// The allocator must return a fully initialized, owned page. Failure
     /// leaves the page absent, so another fault can retry rather than observing
     /// partially initialized or recycled physical storage.
     pub(crate) fn page_or_try_insert<Error>(
@@ -228,11 +228,13 @@ impl<Page> SharedPages<Page> {
         if index >= count {
             return Err(PageError::OutOfBounds);
         }
-        if let Some(page) = self.pages.get(&index) {
-            return Ok(page.clone());
+        use alloc::collections::btree_map::Entry;
+        match self.pages.entry(index) {
+            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Vacant(entry) => {
+                let page = Arc::new(allocate().map_err(PageError::Allocation)?);
+                Ok(entry.insert(page).clone())
+            }
         }
-        let page = Arc::new(allocate().map_err(PageError::Allocation)?);
-        self.pages.insert(index, page.clone());
-        Ok(page)
     }
 }
