@@ -16,6 +16,13 @@ compile_error!("mnu does not yet provide CPU primitives for this architecture");
 pub use selected::cpu;
 #[cfg(any(target_arch = "aarch64", not(mnu_arch_probe)))]
 pub use selected::smp;
+#[cfg(all(target_arch = "x86_64", not(mnu_arch_probe)))]
+pub(crate) use selected::sha256::digest as accelerated_sha256;
+#[cfg(any(target_arch = "aarch64", mnu_arch_probe))]
+pub(crate) fn accelerated_sha256(_bytes: &[u8]) -> Option<[u8; 32]> {
+    None
+}
+
 pub use selected::context;
 pub use selected::exception;
 pub use selected::fp;
