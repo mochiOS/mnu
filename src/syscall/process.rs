@@ -517,13 +517,30 @@ pub(crate) fn handle_user_memory_fault(
         }
         #[cfg(target_arch = "x86_64")]
         if !is_execute {
-            let pages = if is_write {
-                region.private_write_window(page_addr)
+            // A RAM write has no provider callback. Its backing extent is
+            // checked by population and its dirty state belongs to this region.
+            let (pages, shared) = if region.is_shared() {
+                if !was_not_present || !is_write {
+                    (0, None)
+                } else {
+                    let pages = region.shared_write_window(page_addr);
+                    let backing = region.backing();
+                    match backing.file_object().and_then(|object| object.ram_backing()) {
+                        Some(memory) if pages > 0 => {
+                            let offset = backing.file_offset().checked_add(page_addr - region.start())
+                                .ok_or(Error::InvalidArgument)?;
+                            (pages, Some((memory, offset / 4096)))
+                        }
+                        _ => (0, None),
+                    }
+                }
+            } else if is_write {
+                (region.private_write_window(page_addr), None)
             } else {
-                region.private_read_window(page_addr)
+                (region.private_read_window(page_addr), None)
             };
             let installed = edit
-                .try_zeroed_run(page_addr, pages, is_write)
+                .try_ram_run(page_addr, pages, is_write, shared)
                 .map_err(|_| Error::ResourceUnavailable)?;
             if installed != 0 {
                 if is_write {

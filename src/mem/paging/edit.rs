@@ -28,11 +28,18 @@ impl<'owner> TableEdit<'owner> {
         self.table
     }
 
-    /// Fill unused leaves within one authorized private anonymous interval.
+    /// Fill unused leaves within one authorized RAM interval. Shared sources
+    /// are provided only by the VM fault handler under process exclusion.
     /// Missing upper levels, retained leaves and COW stay with the general
     /// resolver. Speculative allocation failures stop the run.
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn try_zeroed_run(&mut self, page: u64, pages: u64, write: bool) -> Result<u64> {
+    pub(crate) fn try_ram_run(
+        &mut self,
+        page: u64,
+        pages: u64,
+        write: bool,
+        shared: Option<(&crate::mem::shared_memory::SharedMemory, u64)>,
+    ) -> Result<u64> {
         use super::PageTableFlags as Flags;
         if pages == 0 {
             return Ok(0);
@@ -42,7 +49,7 @@ impl<'owner> TableEdit<'owner> {
             return Ok(0);
         }
         // Only supervisor direct-map addresses are accessed here. Publish
-        // the zeroed frame with its final permissions in a single PTE write.
+        // initialized frame with its final permissions in a single PTE write.
         let mut flags =
             Flags::PRESENT | Flags::USER_ACCESSIBLE | Flags::NO_EXECUTE | super::RESIDENT_RAM;
         if write {
@@ -51,10 +58,19 @@ impl<'owner> TableEdit<'owner> {
         let installed = super::with_user_leaf_table(
             self.table,
             page,
-            super::LeafLookup::PrivateZero,
+            super::LeafLookup::PopulateRam,
             |l1, first| {
                 // Never index the next table, even if a caller requests a longer run.
                 let mut count = pages.min((512 - first) as u64) as usize;
+                if let Some((memory, index)) = shared {
+                    if !write || !super::frame::has_fault_headroom() {
+                        return Ok(0);
+                    }
+                    let vacant = l1.iter_mut().skip(first).take(count).take_while(|e| e.is_unused());
+                    return Ok(memory.install_write_run(index, vacant, |entry, frame| {
+                        entry.set_addr(crate::arch::memory::PhysAddr::new(frame), flags);
+                    }));
+                }
                 // Isolated reads stay sparse. Require two preceding resident,
                 // read-only data leaves before allocating any extra frames.
                 if !write && count > 1 && (first < 2 || (first - 2..first).any(|i| {

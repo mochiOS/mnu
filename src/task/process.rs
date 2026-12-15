@@ -394,7 +394,6 @@ impl MemoryRegion {
     /// a bounded run within this exact protection interval and L1 table.
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn private_write_window(&mut self, page: u64) -> u64 {
-        const PAGE: u64 = 4096;
         let Some((access, end)) = self.access_span(page) else {
             return 0;
         };
@@ -405,7 +404,32 @@ impl MemoryRegion {
         {
             return 0;
         }
-        let available = ((end - page) / PAGE).min(512 - (page / PAGE) % 512);
+        self.write_window(page, end, 128)
+    }
+
+    /// Only prepopulate shared RAM on a sustained write stream. Isolated
+    /// stores and changes in protection stay on the ordinary fault path.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn shared_write_window(&mut self, page: u64) -> u64 {
+        let Some((access, end)) = self.access_span(page) else {
+            return 0;
+        };
+        if !self.is_shared()
+            || access & mnu_abi::MEMORY_ACCESS_WRITE == 0
+            || access & mnu_abi::MEMORY_ACCESS_EXECUTE != 0
+        {
+            return 0;
+        }
+        match self.write_window(page, end, 32) {
+            0 | 1 => 0,
+            n => n,
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn write_window(&mut self, page: u64, end: u64, limit: u64) -> u64 {
+        const PAGE: u64 = 4096;
+        let available = ((end - page) / PAGE).min(512 - (page / PAGE) % 512).min(limit);
         let index = (page - self.start) / PAGE;
         if available <= 1 || index < 2 {
             return available.min(1);
