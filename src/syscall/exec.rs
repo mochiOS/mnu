@@ -27,6 +27,18 @@ use mnu_abi::exec::{
     EXEC_AUTHORIZATION_KIND_SPAWN, EXEC_AUTHORIZATION_KIND_SPAWN_INHERIT,
 };
 use sha2::{Digest, Sha256};
+// Preserve the full digest comparison on every architecture. Only large
+// kernel-owned snapshots amortize the architecture-specific setup.
+#[inline(never)]
+fn snapshot_digest(bytes: &[u8]) -> [u8; 32] {
+    if bytes.len() >= 64 * 1024 {
+        if let Some(digest) = crate::arch::accelerated_sha256(bytes) {
+            return digest;
+        }
+    }
+    Sha256::digest(bytes).into()
+}
+
 static EXEC_ASLR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1482,7 +1494,7 @@ fn process_image_replace_impl(
         Ok(executable) => executable,
         Err(errno) => return errno,
     };
-    let digest: [u8; 32] = Sha256::digest(&executable).into();
+    let digest: [u8; 32] = snapshot_digest(&executable);
     if digest != authorization.executable_digest {
         return Error::AccessDenied.into_raw();
     }
@@ -1621,7 +1633,7 @@ pub fn process_create_syscall(image_handle: u64, request_ptr: u64, request_len: 
             return errno;
         }
     };
-    let digest: [u8; 32] = Sha256::digest(&executable).into();
+    let digest: [u8; 32] = snapshot_digest(&executable);
     if digest != authorization.executable_digest {
         return Error::AccessDenied.into_raw();
     }

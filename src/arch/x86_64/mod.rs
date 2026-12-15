@@ -4,6 +4,8 @@
 pub mod cpu;
 #[cfg(not(mnu_arch_probe))]
 pub mod smp;
+#[cfg(not(mnu_arch_probe))]
+pub(crate) mod sha256;
 pub mod context;
 pub mod counter;
 pub mod hypercall;

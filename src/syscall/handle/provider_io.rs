@@ -551,12 +551,7 @@ pub(crate) fn read_all(raw: u64, maximum_length: usize) -> Result<alloc::vec::Ve
 
     let readable = object_native(raw, HandleRights::READ).map_err(Error::into_raw)?;
     if let KernelObject::VmObject(memory) = &readable {
-        let length = memory
-            .memory_length()
-            .ok_or(Error::InvalidArgument.into_raw())?;
-        return crate::util::object_snapshot::read(length, maximum_length, |bytes| {
-            memory.read_at(0, bytes)
-        });
+        return memory.snapshot_memory(maximum_length);
     }
     let KernelObject::Provider(provider) = readable else {
         return Err(Error::InvalidArgument.into_raw());

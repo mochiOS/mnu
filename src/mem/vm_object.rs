@@ -160,6 +160,13 @@ impl VmObject {
         self.ram_backing().map(|memory| memory.length())
     }
 
+    pub(crate) fn snapshot_memory(&self, maximum: usize) -> Result<Vec<u8>, u64> {
+        self.ram_backing()
+            .ok_or(Error::InvalidArgument.into_raw())?
+            .snapshot(maximum)
+            .map_err(Error::into_raw)
+    }
+
     pub(crate) fn ram_backing(&self) -> Option<&super::shared_memory::SharedMemory> {
         match &self.source {
             VmObjectSource::Memory(memory) => Some(memory),

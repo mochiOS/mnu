@@ -98,6 +98,12 @@ impl<Page> SharedPages<Page> {
         self.length
     }
 
+    /// In increasing page order. The owner keeps the backing locked while
+    /// borrowing these entries, so a snapshot needs no additional page pins.
+    pub(crate) fn resident_pages(&self) -> impl Iterator<Item = (u64, &Page)> {
+        self.pages.iter().map(|(&index, page)| (index, page.as_ref()))
+    }
+
     /// Read-only population observation; never allocates or clones a page.
     pub(crate) fn is_resident(&self, index: u64) -> bool {
         self.pages.contains_key(&index)

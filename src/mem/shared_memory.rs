@@ -324,6 +324,45 @@ impl SharedMemory {
         Ok(())
     }
 
+    /// Take an owned snapshot without allocating RAM frames for holes or
+    /// clearing resident data twice. Mapped writers may still change the
+    /// source. Consumers must authenticate the private copy before using it.
+    pub(crate) fn snapshot(&self, maximum: usize) -> Result<alloc::vec::Vec<u8>, NativeError> {
+        let length = usize::try_from(self.length())
+            .ok()
+            .filter(|&n| n <= maximum)
+            .ok_or(NativeError::LimitExceeded)?;
+        let mut bytes = alloc::vec::Vec::<u8>::new();
+        bytes.try_reserve_exact(length).map_err(|_| NativeError::ResourceUnavailable)?;
+
+        let pages = self.pages.lock();
+        if pages.length() != length as u64 {
+            return Err(NativeError::BackingFailure);
+        }
+        let physical = super::paging::physical_memory_offset().ok_or(NativeError::BackingFailure)?;
+        for (index, page) in pages.resident_pages() {
+            let start = usize::try_from(index)
+                .ok()
+                .and_then(|i| i.checked_mul(PAGE_BYTES as usize))
+                .filter(|&at| at >= bytes.len() && at < length)
+                .ok_or(NativeError::BackingFailure)?;
+            // Only absent pages need explicit zeroes in the new allocation.
+            bytes.resize(start, 0);
+            let count = (length - start).min(PAGE_BYTES as usize);
+            let source = page.address(physical)?;
+            let target = &mut bytes.spare_capacity_mut()[..count];
+            // SAFETY: the page is held by the locked owner. The fresh, private
+            // destination cannot alias it. transfer writes every byte in the
+            // selected spare range before we expose the initialized prefix.
+            unsafe {
+                transfer(source, target.as_mut_ptr().cast(), count);
+                bytes.set_len(start + count);
+            }
+        }
+        bytes.resize(length, 0);
+        Ok(bytes)
+    }
+
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, NativeError> {
         let mut pages = self.pages.lock();
         let backing_length = pages.length();
