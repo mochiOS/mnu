@@ -582,7 +582,7 @@ fn with_user_leaf_entry_mut<R>(
 enum LeafLookup {
     Existing,
     #[cfg(target_arch = "x86_64")]
-    PrivateZero,
+    PopulateRam,
 }
 
 fn with_user_leaf_table<R>(
@@ -595,7 +595,7 @@ fn with_user_leaf_table<R>(
     let required = match lookup {
         LeafLookup::Existing => required,
         #[cfg(target_arch = "x86_64")]
-        LeafLookup::PrivateZero => required | PageTableFlags::WRITABLE,
+        LeafLookup::PopulateRam => required | PageTableFlags::WRITABLE,
     };
     let phys_off = physical_memory_offset()?;
     let vaddr = VirtAddr::new(page_addr);
@@ -614,10 +614,10 @@ fn with_user_leaf_table<R>(
     }
     let l2 = unsafe { &mut *((l3e.addr().as_u64() + phys_off) as *mut PageTable) };
     let l2e = &mut l2[vaddr.p2_index()];
-    // At a 2 MiB boundary keep the admitted zero-fill window on the fast
+    // At a 2 MiB boundary keep the admitted RAM window on the fast
     // path. Never split a large mapping or change an existing ancestor here.
     #[cfg(target_arch = "x86_64")]
-    if l2e.is_unused() && matches!(lookup, LeafLookup::PrivateZero) {
+    if l2e.is_unused() && matches!(lookup, LeafLookup::PopulateRam) {
         let table = match frame::allocate_zeroed_frame() {
             Ok(table) => table,
             Err(error) => return Some(Err(error)),

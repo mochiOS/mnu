@@ -205,6 +205,31 @@ impl SharedMemory {
         self.prepare_page(index).map(|(frame, _)| frame)
     }
 
+    /// Install a bounded prefix of consecutive RAM pages into vacant writable
+    /// leaves. The VM editor excludes resize. Keep the owner locked through
+    /// publication, transferring exactly one retained reference to each leaf.
+    /// A missing prefix falls back to the normal single-page fault.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn install_write_run<'a, T: 'a>(
+        &self,
+        first: u64,
+        vacant: impl Iterator<Item = &'a mut T>,
+        mut install: impl FnMut(&mut T, u64),
+    ) -> u64 {
+        let mut pages = self.pages.lock();
+        let mut installed = 0;
+        for leaf in vacant.take(32) {
+            let Some(index) = first.checked_add(installed) else { break };
+            let Ok(page) = Self::populate(&mut pages, index) else { break };
+            if super::paging::retain_shared_user_frame(page.0).is_err() {
+                break;
+            }
+            install(leaf, page.0);
+            installed += 1;
+        }
+        installed
+    }
+
     /// The retained frame and generation come from one serialized population.
     pub(crate) fn prepare_page(&self, index: u64) -> Result<(u64, u64), NativeError> {
         let (page, generation) = self.page(index)?;

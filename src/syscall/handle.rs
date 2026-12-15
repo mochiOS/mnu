@@ -242,18 +242,19 @@ fn positioned_io(raw: u64, buffer: u64, length: u64, offset: u64, write: bool) -
         let position = offset + done as u64;
         if chunk == PAGE_BYTES {
             if let Some(memory) = direct {
-                match memory::try_write_page(memory, position, address) {
-                    Ok(true) => {
-                        done += chunk;
+                match memory::try_write_pages(memory, position, address, length as usize - done) {
+                    Ok(0) => {}
+                    Ok(copied) => {
+                        done += copied;
                         continue;
                     }
-                    Ok(false) => {}
-                    Err(error) => {
+                    Err((copied, error)) => {
+                        done += copied;
                         return if done == 0 {
                             error.into_raw()
                         } else {
                             done as u64
-                        }
+                        };
                     }
                 }
             }
