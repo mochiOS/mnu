@@ -489,6 +489,28 @@ pub fn allocate_frame() -> Result<PhysFrame> {
         .ok_or(Kernel::Memory(Memory::OutOfMemory))
 }
 
+/// Fill empty slots from the ordinary allocator under one bounded lock.
+/// On error the caller still owns every populated slot, including the prefix
+/// allocated here. Pre-retained slots never consume the injection budget.
+pub(super) fn allocate_missing(frames: &mut [Option<u64>]) -> Result<()> {
+    let mut guard = lock_allocator();
+    let Some(allocator) = guard.as_mut() else {
+        performance::record_frame_failure(
+            performance::FrameAllocationFailure::AllocatorUnavailable,
+        );
+        return Err(Kernel::Memory(Memory::OutOfMemory));
+    };
+    for slot in frames.iter_mut().filter(|slot| slot.is_none()) {
+        #[cfg(feature = "frame-allocation-failure-injection")]
+        if take_injected_allocation_failure() {
+            return Err(Kernel::Memory(Memory::OutOfMemory));
+        }
+        let frame = allocator.allocate_frame().ok_or(Kernel::Memory(Memory::OutOfMemory))?;
+        *slot = Some(frame.start_address().as_u64());
+    }
+    Ok(())
+}
+
 /// Require a single unused extent beyond the bump cursor. Recycled pages
 /// can keep the cursor near a region boundary for many allocations, even
 /// with ample RAM in the next region. Never count recycled or quarantined RAM.

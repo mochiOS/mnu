@@ -8,6 +8,7 @@ mod x86_64;
 use x86_64::{is_preinstalled_user_mapping, required_kernel_ranges};
 
 mod edit;
+mod segment;
 mod protection;
 mod reserved;
 pub(crate) use edit::TableEdit;
@@ -1729,28 +1730,24 @@ pub(crate) unsafe fn map_and_copy_segment_to(
         // Each indexed leaf remains read-only, including after a fork. A
         // separately authorized writable mapping must first go through COW.
         let full_page = page_addr >= vaddr && page_addr + 4096 <= file_end;
-        let code = code_domain.and_then(|(signer, builtin)| {
-            if existing || !full_page {
-                return None;
-            }
-            let start = (page_addr - vaddr) as usize;
-            let bytes = src.get(start..start + 4096)?.try_into().ok()?;
-            Some(super::frame_refs::CodePage::new(bytes, signer, builtin))
-        });
-        let code_flags = final_flags | COPY_ON_WRITE | COW_WRITE_DISABLED;
-        if let Some(page) = &code {
-            let hit = SHARED_USER_FRAMES.lock().reuse_code(page, |phys, bytes| {
-                // SAFETY: Only initialized RX frames are indexed. The frame
-                // lock excludes their last release or in-place COW promotion.
-                let resident = unsafe { &*((phys_off + phys) as *const [u8; 4096]) };
-                resident == bytes
-            });
-            if let Some(phys) = hit {
-                l1[l1_index].set_addr(PhysAddr::new(phys), code_flags);
-                record_user_leaf_change(table_phys, previous_flags, code_flags);
-                page_addr += 4096;
-                continue;
-            }
+        if !active && full_page && !existing {
+            let src_off = (page_addr - vaddr) as usize;
+            // SAFETY: the caller holds exclusive access to this inactive
+            // table. Limit the run to this admitted segment's file bytes.
+            let installed = unsafe {
+                segment::install(
+                    l1,
+                    l1_index,
+                    &src[src_off..filesz as usize],
+                    phys_off,
+                    final_flags,
+                    code_domain,
+                )?
+            };
+            // All fresh leaves have the same resident state, including COW.
+            super::residency_native::transition_run(table_phys, 0, final_flags.bits(), installed as u64);
+            page_addr += installed as u64 * 4096;
+            continue;
         }
         let phys_frame_addr = if existing {
             // LOAD segments can share a boundary page. Preserve the bytes
@@ -1788,15 +1785,8 @@ pub(crate) unsafe fn map_and_copy_segment_to(
             }
         }
 
-        let flags = if code.as_ref().is_some_and(|page| {
-            SHARED_USER_FRAMES.lock().index_code(page, phys_frame_addr)
-        }) {
-            code_flags
-        } else {
-            final_flags
-        };
-        l1[l1_index].set_addr(PhysAddr::new(phys_frame_addr), flags);
-        record_user_leaf_change(table_phys, previous_flags, flags);
+        l1[l1_index].set_addr(PhysAddr::new(phys_frame_addr), final_flags);
+        record_user_leaf_change(table_phys, previous_flags, final_flags);
         page_addr += 4096;
     }
 
