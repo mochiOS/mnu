@@ -1,22 +1,44 @@
 //! RAM object Handle adapters.
 use super::*;
 
-/// Only a successful full-page copy can skip the ordinary usercopy path.
-/// On a missing translation or busy backing, release all locks before the
-/// caller retries through the usual fault, permission and audit handling.
-pub(super) fn try_write_page(
+/// Bound the time spent holding the process lock while amortizing the
+/// readable-range check. Each page still needs its own resident usercopy.
+/// Return the completed prefix even if backing allocation fails midway.
+pub(super) fn try_write_pages(
     memory: &crate::mem::shared_memory::SharedMemory,
     offset: u64,
     address: u64,
-) -> Result<bool, mnu_abi::status::Error> {
+    remaining: usize,
+) -> Result<usize, (usize, mnu_abi::status::Error)> {
+    use crate::mem::vm_object::PAGE_BYTES;
+    const MAX_PAGES: usize = 16;
+
     let Some(table) = crate::syscall::current_user_page_table() else {
-        return Ok(false);
+        return Ok(0);
     };
-    let length = crate::mem::vm_object::PAGE_BYTES as u64;
-    crate::syscall::with_readable_root(table, address, length, || {
-        Ok(memory.try_write_resident_page(offset, table, address))
-    })
-    .unwrap_or(Ok(false))
+    let attempt = |bytes: usize| {
+        crate::syscall::with_readable_root(table, address, bytes as u64, || {
+            let mut copied = 0;
+            while copied < bytes {
+                // The syscall checked the file extent, and the readable
+                // range check above covered the entire source interval.
+                let delta = copied as u64;
+                match memory.try_write_resident_page(offset + delta, table, address + delta) {
+                    Ok(true) => copied += PAGE_BYTES,
+                    Ok(false) => break,
+                    Err(error) => return Ok(Err((copied, error))),
+                }
+            }
+            Ok(Ok(copied))
+        })
+    };
+    let bytes = (remaining / PAGE_BYTES).min(MAX_PAGES) * PAGE_BYTES;
+    match attempt(bytes) {
+        Ok(result) => result,
+        // A later mapping can fail admission while this page is readable.
+        Err(_) if bytes > PAGE_BYTES => attempt(PAGE_BYTES).unwrap_or(Ok(0)),
+        Err(_) => Ok(0),
+    }
 }
 
 /// Creates backing owned by the caller, not a view into another process.
