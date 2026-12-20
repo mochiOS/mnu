@@ -12,6 +12,7 @@ pub const HYPERVISOR_BACKEND_ARM_EL2: u32 = 3;
 pub const DOMAIN_ROLE_SYSTEM: u32 = 1;
 pub const DOMAIN_ROLE_HARDWARE: u32 = 2;
 pub const DOMAIN_ROLE_APPLICATION: u32 = 3;
+pub const DOMAIN_ROLE_IPM: u32 = 4;
 
 pub const DOMAIN_FEATURE_CONSOLE_WRITE: u64 = 1 << 0;
 pub const DOMAIN_FEATURE_YIELD: u64 = 1 << 1;
@@ -307,7 +308,7 @@ impl DomainBootInfo {
         }
         if !matches!(
             self.domain_role,
-            DOMAIN_ROLE_SYSTEM | DOMAIN_ROLE_HARDWARE | DOMAIN_ROLE_APPLICATION
+            DOMAIN_ROLE_SYSTEM | DOMAIN_ROLE_HARDWARE | DOMAIN_ROLE_APPLICATION | DOMAIN_ROLE_IPM
         ) {
             return Err(DomainBootInfoError::InvalidRole);
         }
@@ -549,7 +550,7 @@ mod tests {
 
     #[test]
     fn valid_domain_boot_info_is_accepted() {
-        let info = DomainBootInfo::new(
+        let mut info = DomainBootInfo::new(
             1,
             0,
             HYPERVISOR_BACKEND_AMD_SVM,
@@ -565,6 +566,10 @@ mod tests {
             0,
         );
         assert_eq!(info.validate(), Ok(()));
+        info.domain_role = DOMAIN_ROLE_IPM;
+        assert_eq!(info.validate(), Ok(()));
+        info.domain_role = DOMAIN_ROLE_IPM + 1;
+        assert_eq!(info.validate(), Err(DomainBootInfoError::InvalidRole));
     }
 
     #[test]
