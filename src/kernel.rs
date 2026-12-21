@@ -24,6 +24,14 @@ static mut KERNEL_THREAD_STACK: KernelStack = KernelStack {
 #[cfg(target_arch = "x86_64")]
 fn ap_idle_loop() -> ! {
     crate::smp::mark_current_ap_boot_stack_released();
+    idle_loop()
+}
+
+fn idle_loop() -> ! {
+    if let Some(id) = task::current_thread_id() {
+        task::with_thread_mut(id, |thread| thread.mark_idle());
+    }
+
     loop {
         if !task::schedule_and_switch() {
             crate::arch::wait_for_interrupt();
@@ -157,11 +165,7 @@ fn kernel_main() -> ! {
     crate::util::log::release_boot_marker(format_args!(
         "Kernel initialization complete. Entering idle loop..."
     ));
-    loop {
-        if !task::schedule_and_switch() {
-            crate::arch::wait_for_interrupt();
-        }
-    }
+    idle_loop()
 }
 
 /// カーネルエントリポイント（kernel binary から呼ばれる）

@@ -236,6 +236,8 @@ pub struct Thread {
     scheduling_suspended: bool,
     /// Temporary VM-image capture hold, independent of lifecycle suspension.
     image_held: bool,
+    /// Only the per-CPU idle loop may run when no ordinary work is ready.
+    idle: bool,
     /// CPU that owns this thread after its first dispatch.
     cpu_affinity: Option<usize>,
     /// CPUコンテキスト
@@ -667,6 +669,7 @@ impl Thread {
             state: ThreadState::Ready,
             scheduling_suspended: false,
             image_held: false,
+            idle: false,
             cpu_affinity: None,
             context,
             kernel_stack,
@@ -792,6 +795,7 @@ impl Thread {
             state: ThreadState::Ready,
             scheduling_suspended: false,
             image_held: false,
+            idle: false,
             cpu_affinity: None,
             context,
             kernel_stack,
@@ -901,6 +905,7 @@ impl Thread {
             state: ThreadState::Ready,
             scheduling_suspended: false,
             image_held: false,
+            idle: false,
             cpu_affinity: None,
             context,
             kernel_stack,
@@ -1153,6 +1158,10 @@ impl Thread {
 
     pub fn is_scheduling_suspended(&self) -> bool {
         self.scheduling_suspended || self.image_held
+    }
+
+    pub(crate) fn mark_idle(&mut self) {
+        self.idle = true;
     }
 
     pub fn cpu_affinity(&self) -> Option<usize> {
@@ -1432,18 +1441,24 @@ impl ThreadQueue {
             .unwrap_or(self.rr_cursor);
         // Rotate once to retain round-robin order, skipping all empty slots.
         let mut ready = self.ready_bitmap.rotate_right(start as u32);
+        let mut idle = None;
         while ready != 0 {
             let slot = (start + ready.trailing_zeros() as usize) % Self::MAX_THREADS;
             ready &= ready - 1;
-            if self
-                .get_slot(slot)
-                .is_some_and(|thread| thread.cpu_affinity().is_none_or(|owner| owner == cpu))
-            {
-                self.rr_cursor = (slot + 1) % Self::MAX_THREADS;
-                return Some(slot);
+            let Some(thread) = self.get_slot(slot) else {
+                continue;
+            };
+            if thread.cpu_affinity().is_some_and(|owner| owner != cpu) {
+                continue;
             }
+            if thread.idle {
+                idle = Some(slot);
+                continue;
+            }
+            self.rr_cursor = (slot + 1) % Self::MAX_THREADS;
+            return Some(slot);
         }
-        None
+        idle
     }
 
     /// 指定スロットの状態を更新
