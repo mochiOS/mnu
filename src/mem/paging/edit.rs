@@ -128,11 +128,12 @@ impl<'owner> TableEdit<'owner> {
     }
 
     /// For disjoint RX segments of an authorized, measured ELF snapshot.
-    pub(crate) fn map_verified_code(
+    pub(crate) fn map_verified_readonly(
         &mut self,
         address: u64,
         memory_size: u64,
         source: &[u8],
+        executable: bool,
         signer: &[u8; 32],
         builtin: bool,
     ) -> Result<()> {
@@ -145,7 +146,7 @@ impl<'owner> TableEdit<'owner> {
                 memory_size,
                 source,
                 false,
-                true,
+                executable,
                 Some((signer, builtin)),
             )
         }

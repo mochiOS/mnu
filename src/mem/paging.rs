@@ -1677,7 +1677,7 @@ pub(crate) unsafe fn map_and_copy_segment_to(
         .ok_or(Kernel::Memory(Memory::InvalidAddress))?;
 
     let active = arch64::is_root_active(table_phys);
-    let code_domain = code_domain.filter(|_| executable && !writable && !active);
+    let code_domain = code_domain.filter(|_| !writable && !active);
     let mut needs_protection_pass = !cfg!(target_arch = "x86_64") || active;
     let mut page_addr = start;
     while page_addr < end {

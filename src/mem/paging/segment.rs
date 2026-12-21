@@ -34,7 +34,7 @@ pub(super) unsafe fn install(
         for (i, bytes) in pages.iter().enumerate() {
             let page = CodePage::new(bytes, key, builtin);
             frames[i] = owners.reuse_code(&page, |phys, expected| {
-                // SAFETY: keyed candidates are initialized immutable RX frames.
+                // SAFETY: keyed candidates are initialized immutable read-only frames.
                 // The owner lock excludes final release and COW promotion.
                 let resident = unsafe { &*((phys + offset) as *const [u8; PAGE]) };
                 resident == expected

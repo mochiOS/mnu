@@ -282,10 +282,10 @@ pub(super) fn map_elf_image(
         let eager_memory_size = deferred
             .map(|(start, _)| start - segment.p_vaddr)
             .unwrap_or(segment.p_memsz);
-        let shared_code = domain.filter(|_| {
+        let immutable = domain.filter(|_| {
             // Leave overlapping LOADs to the ordinary ordered copy path.
             segments.len() <= 1024
-                && segment.p_flags == (PF_READ | PF_EXECUTE)
+                && (segment.p_flags == PF_READ || segment.p_flags == (PF_READ | PF_EXECUTE))
                 && segment.p_filesz >= PAGE_SIZE
                 && segment_page_range(segment).is_some_and(|(start, end)| {
                     segments.iter().enumerate().all(|(i, other)| {
@@ -297,11 +297,12 @@ pub(super) fn map_elf_image(
                 })
         });
         let mapped = measurement.load(|| {
-            if let Some((signer, builtin)) = shared_code {
-                return edit.map_verified_code(
+            if let Some((signer, builtin)) = immutable {
+                return edit.map_verified_readonly(
                     segment.p_vaddr,
                     eager_memory_size,
                     &data[source_offset..source_end],
+                    segment.p_flags & PF_EXECUTE != 0,
                     signer,
                     builtin,
                 );
