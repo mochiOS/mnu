@@ -221,7 +221,8 @@ fn wait_for_stream(stream: usize, current: crate::task::ThreadId) -> Result<(), 
         remove_stream_waiter(stream, current);
         return Err(Error::NotReady);
     }
-    let _ = crate::task::sleep_thread_unless_woken(current);
-    crate::task::yield_now();
+    if crate::task::sleep_thread_unless_woken(current) {
+        crate::task::yield_now();
+    }
     Ok(())
 }

@@ -5,7 +5,7 @@ use super::context::switch_to_thread_with_slots;
 use super::ids::{SchedulingClass, ThreadId, ThreadState};
 use super::thread::{
     current_thread_id, current_thread_slot, remove_thread, set_current_thread, set_thread_state,
-    set_thread_state_at_slot, with_thread, with_thread_at_slot, with_thread_at_slot_mut,
+    set_thread_state_at_slot, with_thread, with_thread_at_slot_mut,
     with_thread_mut, THREAD_QUEUE,
 };
 
@@ -146,17 +146,19 @@ pub fn scheduler_tick(user_mode: bool) -> bool {
         crate::performance::AllocationSubsystem::Scheduler,
     );
     crate::task::reclaim_current_cpu_kernel_stack();
-    if let Some(slot) = current_thread_slot() {
-        let _ = with_thread_at_slot_mut(slot, |thread| thread.note_cpu_tick(user_mode));
-        if with_thread_at_slot(slot, |t| t.in_syscall()).unwrap_or(false) {
-            return false;
-        }
-    } else if let Some(tid) = current_thread_id() {
-        let _ = with_thread_mut(tid, |thread| thread.note_cpu_tick(user_mode));
-        if with_thread(tid, |t| t.in_syscall()).unwrap_or(false) {
-            return false;
-        }
+    let account_tick = |thread: &mut super::thread::Thread| {
+        thread.note_cpu_tick(user_mode);
+        thread.in_syscall()
+    };
+    let in_syscall = if let Some(slot) = current_thread_slot() {
+        with_thread_at_slot_mut(slot, account_tick)
+    } else {
+        current_thread_id().and_then(|id| with_thread_mut(id, account_tick))
+    };
+    if in_syscall == Some(true) {
+        return false;
     }
+
     let should_schedule = scheduler().lock().tick();
     if should_schedule {
         if let Some(slot) = current_thread_slot() {
@@ -182,11 +184,17 @@ fn schedule_with_slot() -> Option<(ThreadId, usize)> {
     selected
 }
 
+fn running_slot(queue: &super::thread::ThreadQueue, id: ThreadId) -> Option<usize> {
+    current_thread_slot()
+        .filter(|&slot| queue.get_slot(slot).is_some_and(|thread| thread.id() == id))
+        .or_else(|| queue.slot_index(id))
+}
+
 fn select_next_thread() -> Option<(ThreadId, usize)> {
     let mut queue = THREAD_QUEUE.lock();
 
     let current = current_thread_id();
-    let current_slot = current.and_then(|id| queue.slot_index(id));
+    let current_slot = current.and_then(|id| running_slot(&queue, id));
 
     // 現在のスレッドの状態を Running から Ready に戻す
     if let Some(slot) = current_slot {
@@ -381,34 +389,24 @@ fn wake_waiter(id: ThreadId, latch_running: bool) {
 ///
 /// pending_wakeup フラグが立っていれば眠らずに即座に返す（競合回避）。
 /// # Returns
-/// `true` なら実際に Sleeping 状態に遷移した。`false` なら眠らなかった。
+/// `true` なら実行を譲る。`false` なら通知済みなので待機条件を再確認する。
 pub fn sleep_thread_unless_woken(id: ThreadId) -> bool {
-    let mut should_sleep = true;
-    crate::task::with_thread_mut(id, |thread| {
-        if thread.take_pending_wakeup() {
-            should_sleep = false;
-        }
-    });
-
-    if should_sleep {
-        if Some(id) == current_thread_id() {
-            let _ = with_thread_mut(id, |thread| thread.note_voluntary_yield());
-        }
-        set_thread_state(id, ThreadState::Sleeping);
-        let mut woke_during_transition = false;
-        crate::task::with_thread_mut(id, |thread| {
-            if thread.take_pending_wakeup() {
-                woke_during_transition = true;
-            }
-        });
-        if woke_during_transition {
-            set_thread_state(id, ThreadState::Ready);
-            return false;
-        }
-        true
-    } else {
-        false
+    // Consume a wake or enter Sleeping under the same lock as wake_waiter.
+    let mut queue = THREAD_QUEUE.lock();
+    let Some(slot) = running_slot(&queue, id) else {
+        return true;
+    };
+    let Some(thread) = queue.get_slot_mut(slot) else {
+        return true;
+    };
+    if thread.take_pending_wakeup() {
+        return thread.is_scheduling_suspended() || thread.state() == ThreadState::Terminated;
     }
+    if Some(id) == current_thread_id() {
+        thread.note_voluntary_yield();
+    }
+    queue.set_state_at_slot(slot, ThreadState::Sleeping);
+    true
 }
 
 /// スレッドを終了させる

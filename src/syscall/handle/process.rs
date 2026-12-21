@@ -297,7 +297,8 @@ pub fn process_wait(raw: u64, deadline_nanoseconds: u64, output: u64) -> u64 {
         {
             return Error::ResourceUnavailable.into_raw();
         }
-        let _ = crate::task::sleep_thread_unless_woken(current);
-        crate::task::yield_now();
+        if crate::task::sleep_thread_unless_woken(current) {
+            crate::task::yield_now();
+        }
     }
 }

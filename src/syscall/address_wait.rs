@@ -327,8 +327,9 @@ fn wait_inner(
             crate::syscall::time::disarm_thread_deadline(thread);
             return result as u64;
         }
-        let _ = crate::task::sleep_thread_unless_woken(thread);
-        crate::task::yield_now();
+        if crate::task::sleep_thread_unless_woken(thread) {
+            crate::task::yield_now();
+        }
     }
 }
 

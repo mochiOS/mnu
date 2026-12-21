@@ -503,7 +503,8 @@ pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_pt
         if became_ready {
             continue;
         }
-        let _ = crate::task::sleep_thread_unless_woken(current);
-        crate::task::yield_now();
+        if crate::task::sleep_thread_unless_woken(current) {
+            crate::task::yield_now();
+        }
     }
 }
