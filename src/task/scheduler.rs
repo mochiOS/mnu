@@ -167,7 +167,9 @@ pub fn scheduler_tick(user_mode: bool) -> bool {
             let _ = with_thread_mut(tid, |thread| thread.note_slice_exhausted());
         }
     }
-    should_schedule
+    // A wake is not an exhausted slice. Only shorten user work, never a
+    // kernel critical section or a syscall interrupted by the timer.
+    should_schedule || (user_mode && wake_pending())
 }
 
 /// 次に実行すべきスレッドIDとスロットを取得
@@ -184,6 +186,15 @@ fn schedule_with_slot() -> Option<(ThreadId, usize)> {
     selected
 }
 
+// Set and cleared under THREAD_QUEUE. The timer only samples this hint;
+// a racing wake remains visible until the next selection on its owner CPU.
+static WAKE_PENDING: [core::sync::atomic::AtomicBool; crate::percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; crate::percpu::MAX_CPUS];
+
+fn wake_pending() -> bool {
+    WAKE_PENDING[crate::percpu::current_cpu_id()].load(core::sync::atomic::Ordering::Relaxed)
+}
+
 fn running_slot(queue: &super::thread::ThreadQueue, id: ThreadId) -> Option<usize> {
     current_thread_slot()
         .filter(|&slot| queue.get_slot(slot).is_some_and(|thread| thread.id() == id))
@@ -193,6 +204,8 @@ fn running_slot(queue: &super::thread::ThreadQueue, id: ThreadId) -> Option<usiz
 fn select_next_thread() -> Option<(ThreadId, usize)> {
     let mut queue = THREAD_QUEUE.lock();
 
+    let cpu = crate::percpu::current_cpu_id();
+    WAKE_PENDING[cpu].store(false, core::sync::atomic::Ordering::Relaxed);
     let current = current_thread_id();
     let current_slot = current.and_then(|id| running_slot(&queue, id));
 
@@ -207,9 +220,7 @@ fn select_next_thread() -> Option<(ThreadId, usize)> {
     }
 
     // 次の Ready スレッドを探す
-    let next_slot =
-        queue.next_ready_slot_for_cpu_after(current_slot, crate::percpu::current_cpu_id())?;
-    let cpu = crate::percpu::current_cpu_id();
+    let next_slot = queue.next_ready_slot_for_cpu_after(current_slot, cpu)?;
     #[cfg(feature = "performance-instrumentation")]
     let mut wakeup_started = None;
     let (next_id, next_pid, interactive_score, cpu_burst_score) =
@@ -362,6 +373,11 @@ fn wake_waiter(id: ThreadId, latch_running: bool) {
         ThreadState::Sleeping | ThreadState::Blocked => {
             thread.note_interactive_wakeup();
             let cpu = thread.cpu_affinity();
+            if let Some(owner) = cpu {
+                if !thread.is_scheduling_suspended() {
+                    WAKE_PENDING[owner].store(true, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
             queue.set_state_at_slot(slot, ThreadState::Ready);
             cpu
         }
