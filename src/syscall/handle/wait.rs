@@ -315,18 +315,8 @@ pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_pt
     let registered_endpoints = &mut registrations.endpoints;
     let registered_streams = &mut registrations.streams;
     let registered_providers = &mut registrations.providers;
-    // Each item contributes at most one target/subscription of each kind.
-    // Reserve before admitting any waiter; no push in the wait loop allocates.
-    if registered_endpoints.try_reserve_exact(count).is_err()
-        || registered_streams.try_reserve_exact(count).is_err()
-        || registered_providers.try_reserve_exact(count).is_err()
-        || endpoint_lifetimes.try_reserve_exact(count).is_err()
-        || admission_waiters.try_reserve_exact(count).is_err()
-        || completion_waiters.try_reserve_exact(count).is_err()
-        || sources.try_reserve_exact(count).is_err()
-        || targets.try_reserve_exact(count).is_err()
-    {
-        return mnu_abi::status::Error::ResourceUnavailable.into_raw();
+    if sources.try_reserve_exact(count).is_err() || targets.try_reserve_exact(count).is_err() {
+        return Error::ResourceUnavailable.into_raw();
     }
     for item in items.iter() {
         let source = match object_native(u64::from(item.handle), HandleRights::WAIT) {
@@ -429,6 +419,33 @@ pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_pt
                 Ok(()) => Error::NotReady.into_raw(),
                 Err(error) => error,
             };
+        }
+        // Polls and immediately ready waits need no subscription storage.
+        // Reserve the entire batch before registering the first object. A
+        // retry reuses capacity because the captured identities cannot change.
+        let mut endpoints = 0;
+        let mut streams = 0;
+        let mut providers = 0;
+        let mut admissions = 0;
+        let mut completions = 0;
+        for target in targets.iter() {
+            match target {
+                WaitTarget::Process(_) => {}
+                WaitTarget::IpcEndpoint(_) => endpoints += 1,
+                WaitTarget::Stream(_) => streams += 1,
+                WaitTarget::Provider(_) => providers += 1,
+                WaitTarget::MemoryAdmission(_) => admissions += 1,
+                WaitTarget::Completion(_) => completions += 1,
+            }
+        }
+        if registered_endpoints.try_reserve_exact(endpoints).is_err()
+            || registered_streams.try_reserve_exact(streams).is_err()
+            || registered_providers.try_reserve_exact(providers).is_err()
+            || endpoint_lifetimes.try_reserve_exact(providers + admissions).is_err()
+            || admission_waiters.try_reserve_exact(admissions).is_err()
+            || completion_waiters.try_reserve_exact(completions).is_err()
+        {
+            return Error::ResourceUnavailable.into_raw();
         }
         for target in targets.drain(..) {
             match target {
