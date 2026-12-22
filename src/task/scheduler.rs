@@ -216,13 +216,29 @@ fn schedule_with_slot() -> Option<(ThreadId, usize)> {
     selected
 }
 
-// Set and cleared under THREAD_QUEUE. The timer only samples this hint;
-// a racing wake remains visible until the next selection on its owner CPU.
-static WAKE_PENDING: [core::sync::atomic::AtomicBool; crate::percpu::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; crate::percpu::MAX_CPUS];
+// Set and cleared under THREAD_QUEUE. A local wake must not mask a
+// remote request before this CPU has made a scheduling decision.
+static WAKE_PENDING: [core::sync::atomic::AtomicU8; crate::percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; crate::percpu::MAX_CPUS];
+
+const LOCAL_WAKE: u8 = 1;
+const REMOTE_WAKE: u8 = 2;
 
 fn wake_pending() -> bool {
-    WAKE_PENDING[crate::percpu::current_cpu_id()].load(core::sync::atomic::Ordering::Relaxed)
+    WAKE_PENDING[crate::percpu::current_cpu_id()].load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
+pub(crate) fn remote_wake_pending() -> bool {
+    WAKE_PENDING[crate::percpu::current_cpu_id()].load(core::sync::atomic::Ordering::Relaxed) == REMOTE_WAKE
+}
+
+fn record_wake(owner: usize) {
+    let pending = &WAKE_PENDING[owner];
+    if owner != crate::percpu::current_cpu_id() {
+        pending.store(REMOTE_WAKE, core::sync::atomic::Ordering::Relaxed);
+    } else if pending.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        pending.store(LOCAL_WAKE, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 fn running_slot(queue: &super::thread::ThreadQueue, id: ThreadId) -> Option<usize> {
@@ -235,7 +251,7 @@ fn select_next_thread() -> Option<(ThreadId, usize)> {
     let mut queue = THREAD_QUEUE.lock();
 
     let cpu = crate::percpu::current_cpu_id();
-    WAKE_PENDING[cpu].store(false, core::sync::atomic::Ordering::Relaxed);
+    WAKE_PENDING[cpu].store(0, core::sync::atomic::Ordering::Relaxed);
     let current = current_thread_id();
     let current_slot = current.and_then(|id| running_slot(&queue, id));
 
@@ -403,7 +419,7 @@ fn wake_waiter(id: ThreadId, latch_running: bool) {
             let cpu = thread.cpu_affinity();
             if let Some(owner) = cpu {
                 if !thread.is_scheduling_suspended() {
-                    WAKE_PENDING[owner].store(true, core::sync::atomic::Ordering::Relaxed);
+                    record_wake(owner);
                 }
             }
             queue.set_state_at_slot(slot, ThreadState::Ready);
