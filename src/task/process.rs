@@ -1710,6 +1710,9 @@ static PROCESS_EXIT_WAITERS: SpinLock<[Option<ProcessExitWaiter>; MAX_PROCESS_EX
 static DEFERRED_PROCESS_RECLAIMS: SpinLock<[Option<ProcessId>; ProcessTable::MAX_PROCESSES]> =
     SpinLock::new([None; ProcessTable::MAX_PROCESSES]);
 
+// Update the empty-queue hint only while holding DEFERRED_PROCESS_RECLAIMS.
+static RECLAIM_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn defer_process_reclaim(process: ProcessId) {
     let mut deferred = DEFERRED_PROCESS_RECLAIMS.lock();
     if deferred
@@ -1721,6 +1724,7 @@ fn defer_process_reclaim(process: ProcessId) {
     }
     if let Some(slot) = deferred.iter_mut().find(|slot| slot.is_none()) {
         *slot = Some(process);
+        RECLAIM_PENDING.store(true, Ordering::Release);
     } else {
         crate::audit::log(
             crate::audit::AuditEventKind::Fault,
@@ -2016,11 +2020,21 @@ fn destroy_exited_process(process: Process) -> (ProcessId, u64) {
 /// not running on the reclaimed process's address space. ProcessHandle state
 /// remains available through its shared `ProcessObject`.
 pub fn flush_deferred_process_reclaims() {
+    if !RECLAIM_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    drain_process_reclaims();
+}
+
+// Keep the batch off the common syscall stack when the queue is empty.
+#[inline(never)]
+fn drain_process_reclaims() {
     let current = crate::syscall::security::current_process_id();
     let mut pending = [None; ProcessTable::MAX_PROCESSES];
     {
         let mut deferred = DEFERRED_PROCESS_RECLAIMS.lock();
         core::mem::swap(&mut *deferred, &mut pending);
+        RECLAIM_PENDING.store(false, Ordering::Release);
     }
     for process_id in pending.into_iter().flatten() {
         if current == Some(process_id) {

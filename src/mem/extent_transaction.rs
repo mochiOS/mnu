@@ -8,9 +8,8 @@ use super::{
     paging, tlb_shootdown,
     vm_object::{ObjectKey, PreparedExtent, PreparedRefresh, VmObject},
 };
-use crate::interrupt::spinlock::SpinLock;
 use crate::task::{
-    deferred::{Deferred, Pending, Ticket},
+    deferred::{Deferred, Queue, Ticket},
     process,
 };
 use alloc::{sync::Arc, vec::Vec};
@@ -89,7 +88,7 @@ enum Publication {
     Published,
 }
 
-static PENDING: SpinLock<Pending<Option<Work>>> = SpinLock::new(Pending::new());
+static PENDING: Queue<Option<Work>> = Queue::new();
 
 #[must_use = "drop schedules cancellation or completion without taking the VM lock"]
 pub(crate) struct ExtentTransaction {
@@ -497,11 +496,7 @@ impl Work {
 /// payloads. A busy VM lock or rejected PTE keeps its original reserved ticket
 /// for a later pass, including when called from an already-locked context.
 pub(crate) fn flush() {
-    let mut batch = {
-        let mut pending = PENDING.lock();
-        core::mem::take(&mut *pending)
-    }
-    .reversed();
+    let mut batch = PENDING.take();
     while let Some(mut ticket) = batch.pop() {
         let complete = match ticket.value_mut().as_mut() {
             None => true,
@@ -509,7 +504,7 @@ pub(crate) fn flush() {
                 .is_some_and(|result| result.is_ok()),
         };
         if !complete {
-            PENDING.lock().push(ticket);
+            PENDING.push(ticket);
         }
         // Complete ticket/payload drop occurs after the VM guard was released.
     }

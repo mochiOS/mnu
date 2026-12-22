@@ -58,17 +58,14 @@ pub(crate) struct ProviderRelease {
     pub object_id: u64,
 }
 
-static PENDING_PROVIDER_RELEASES: crate::interrupt::spinlock::SpinLock<
-    deferred::Pending<ProviderRelease>,
-> = crate::interrupt::spinlock::SpinLock::new(deferred::Pending::new());
+static PENDING_PROVIDER_RELEASES: deferred::Queue<ProviderRelease> = deferred::Queue::new();
 
 pub(crate) fn take_provider_releases() -> deferred::Pending<ProviderRelease> {
-    let pending = core::mem::take(&mut *PENDING_PROVIDER_RELEASES.lock());
-    pending.reversed()
+    PENDING_PROVIDER_RELEASES.take()
 }
 
 pub(crate) fn requeue_provider_release(ticket: deferred::Ticket<ProviderRelease>) {
-    PENDING_PROVIDER_RELEASES.lock().push(ticket);
+    PENDING_PROVIDER_RELEASES.push(ticket);
 }
 
 impl Drop for ProviderObject {

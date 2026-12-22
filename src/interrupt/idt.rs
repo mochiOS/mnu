@@ -196,6 +196,7 @@ extern "x86-interrupt" fn cpu_wake_handler(mut stack_frame: InterruptStackFrame)
     let entered_from_user = enter_from_user(&stack_frame);
     normalize_user_iret_frame(&mut stack_frame);
     crate::smp::local_apic_eoi();
+    crate::task::scheduler::reschedule_on_wake(stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3);
     leave_to_user(entered_from_user);
 }
 

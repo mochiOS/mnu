@@ -180,6 +180,28 @@ pub fn scheduler_tick(user_mode: bool) -> bool {
     true
 }
 
+/// A remote wake can shorten user work without advancing the clock or
+/// charging another tick. Kernel continuations keep the normal safe points.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn reschedule_on_wake(user_mode: bool) {
+    if !user_mode || !wake_pending() || !is_scheduler_enabled() {
+        return;
+    }
+    let Some(id) = current_thread_id() else {
+        return;
+    };
+    let preempt = with_thread_mut(id, |thread| {
+        if thread.in_syscall() || thread.state() != ThreadState::Running {
+            return false;
+        }
+        thread.note_timer_preemption(true);
+        true
+    });
+    if preempt == Some(true) {
+        schedule_and_switch();
+    }
+}
+
 /// 次に実行すべきスレッドIDとスロットを取得
 #[inline]
 fn schedule_with_slot() -> Option<(ThreadId, usize)> {

@@ -2,6 +2,7 @@
 //! Push/pop/reverse never allocate or run payload cleanup. Detach a batch
 //! before acquiring the resource's locks or dropping any queued payload.
 use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::interrupt::spinlock::SpinLock;
 
 struct Node<T> {
@@ -45,11 +46,44 @@ impl<T> Ticket<T> {
 
     /// Destruction of the returned owner only enqueues this reserved node.
     /// It does not drop the payload or acquire that payload's resource lock.
-    pub(crate) fn defer_on_drop(self, queue: &SpinLock<Pending<T>>) -> Deferred<'_, T> {
+    pub(crate) fn defer_on_drop(self, queue: &Queue<T>) -> Deferred<'_, T> {
         Deferred {
             ticket: Some(self),
             queue,
         }
+    }
+}
+
+/// Producers and consumers publish the hint under the same lock. A racing
+/// push either joins this batch or leaves the next drain marked as pending.
+pub(crate) struct Queue<T> {
+    pending: SpinLock<Pending<T>>,
+    ready: AtomicBool,
+}
+
+impl<T> Queue<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pending: SpinLock::new(Pending::new()),
+            ready: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn push(&self, ticket: Ticket<T>) {
+        let mut pending = self.pending.lock();
+        pending.push(ticket);
+        self.ready.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take(&self) -> Pending<T> {
+        if !self.ready.load(Ordering::Acquire) {
+            return Pending::new();
+        }
+        let mut pending = self.pending.lock();
+        let batch = core::mem::take(&mut *pending);
+        self.ready.store(false, Ordering::Release);
+        drop(pending);
+        batch.reversed()
     }
 }
 
@@ -101,7 +135,7 @@ impl<T> Drop for Pending<T> {
 #[must_use = "dropping transfers cleanup to the queue"]
 pub(crate) struct Deferred<'a, T> {
     ticket: Option<Ticket<T>>,
-    queue: &'a SpinLock<Pending<T>>,
+    queue: &'a Queue<T>,
 }
 
 impl<T> Deferred<'_, T> {
@@ -119,7 +153,7 @@ impl<T> Deferred<'_, T> {
 impl<T> Drop for Deferred<'_, T> {
     fn drop(&mut self) {
         if let Some(ticket) = self.ticket.take() {
-            self.queue.lock().push(ticket);
+            self.queue.push(ticket);
         }
     }
 }
