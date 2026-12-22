@@ -238,8 +238,10 @@ pub struct Thread {
     image_held: bool,
     /// Only the per-CPU idle loop may run when no ordinary work is ready.
     idle: bool,
-    /// CPU that owns this thread after its first dispatch.
+    /// Preferred CPU for dispatch and wakeups.
     cpu_affinity: Option<usize>,
+    cpu_pinned: bool,
+    user_preempted: bool,
     /// CPUコンテキスト
     context: Context,
     /// カーネルスタックの開始アドレス
@@ -671,6 +673,8 @@ impl Thread {
             image_held: false,
             idle: false,
             cpu_affinity: None,
+            cpu_pinned: false,
+            user_preempted: false,
             context,
             kernel_stack,
             kernel_stack_size,
@@ -797,6 +801,8 @@ impl Thread {
             image_held: false,
             idle: false,
             cpu_affinity: None,
+            cpu_pinned: false,
+            user_preempted: false,
             context,
             kernel_stack,
             kernel_stack_size,
@@ -907,6 +913,8 @@ impl Thread {
             image_held: false,
             idle: false,
             cpu_affinity: None,
+            cpu_pinned: false,
+            user_preempted: false,
             context,
             kernel_stack,
             kernel_stack_size,
@@ -1170,6 +1178,26 @@ impl Thread {
 
     pub fn set_cpu_affinity(&mut self, cpu: Option<usize>) {
         self.cpu_affinity = cpu;
+        self.cpu_pinned = cpu.is_some();
+    }
+
+    pub(super) fn note_dispatch(&mut self, cpu: usize) {
+        self.cpu_affinity = Some(cpu);
+        self.user_preempted = false;
+    }
+
+    pub(super) fn note_timer_preemption(&mut self, user_mode: bool) {
+        self.user_preempted = user_mode;
+    }
+
+    fn can_migrate(&self) -> bool {
+        self.user_preempted
+            && !self.cpu_pinned
+            && !self.idle
+            && self.user_entry != 0
+            && !self.in_syscall
+            && !self.is_scheduling_suspended()
+            && self.state == ThreadState::Ready
     }
 
     /// コンテキストへの可変参照を取得
@@ -1442,6 +1470,7 @@ impl ThreadQueue {
         // Rotate once to retain round-robin order, skipping all empty slots.
         let mut ready = self.ready_bitmap.rotate_right(start as u32);
         let mut idle = None;
+        let mut remote: ReadyBitmap = 0;
         while ready != 0 {
             let slot = (start + ready.trailing_zeros() as usize) % Self::MAX_THREADS;
             ready &= ready - 1;
@@ -1449,6 +1478,9 @@ impl ThreadQueue {
                 continue;
             };
             if thread.cpu_affinity().is_some_and(|owner| owner != cpu) {
+                if thread.can_migrate() {
+                    remote |= 1 << slot;
+                }
                 continue;
             }
             if thread.idle {
@@ -1457,6 +1489,19 @@ impl ThreadQueue {
             }
             self.rr_cursor = (slot + 1) % Self::MAX_THREADS;
             return Some(slot);
+        }
+
+        // Only look beyond the local queue when this CPU would go idle.
+        // Ready is published before the outgoing stack has been saved.
+        let mut remote = remote.rotate_right(start as u32);
+        while remote != 0 {
+            let slot = (start + remote.trailing_zeros() as usize) % Self::MAX_THREADS;
+            remote &= remote - 1;
+            let thread = self.get_slot(slot)?;
+            if !crate::percpu::thread_is_cpu_referenced(thread.id().as_u64()) {
+                self.rr_cursor = (slot + 1) % Self::MAX_THREADS;
+                return Some(slot);
+            }
         }
         idle
     }

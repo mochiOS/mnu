@@ -160,16 +160,24 @@ pub fn scheduler_tick(user_mode: bool) -> bool {
     }
 
     let should_schedule = scheduler().lock().tick();
-    if should_schedule {
-        if let Some(slot) = current_thread_slot() {
-            let _ = with_thread_at_slot_mut(slot, |thread| thread.note_slice_exhausted());
-        } else if let Some(tid) = current_thread_id() {
-            let _ = with_thread_mut(tid, |thread| thread.note_slice_exhausted());
-        }
-    }
     // A wake is not an exhausted slice. Only shorten user work, never a
     // kernel critical section or a syscall interrupted by the timer.
-    should_schedule || (user_mode && wake_pending())
+    if !should_schedule && !(user_mode && wake_pending()) {
+        return false;
+    }
+
+    let preempt = |thread: &mut super::thread::Thread| {
+        thread.note_timer_preemption(user_mode);
+        if should_schedule {
+            thread.note_slice_exhausted();
+        }
+    };
+    if let Some(slot) = current_thread_slot() {
+        let _ = with_thread_at_slot_mut(slot, preempt);
+    } else if let Some(tid) = current_thread_id() {
+        let _ = with_thread_mut(tid, preempt);
+    }
+    true
 }
 
 /// 次に実行すべきスレッドIDとスロットを取得
@@ -229,19 +237,17 @@ fn select_next_thread() -> Option<(ThreadId, usize)> {
             {
                 wakeup_started = thread.take_wakeup_started_cycles();
             }
-            if thread.cpu_affinity().is_none() {
-                thread.set_cpu_affinity(Some(cpu));
-                if cpu != 0 {
-                    crate::debug!(
-                        "SMP CPU {} claimed thread {:?} '{}' rsp={:#x} rip={:#x}",
-                        cpu,
-                        thread.id(),
-                        thread.name(),
-                        thread.context().stack_pointer(),
-                        thread.context().instruction_pointer(),
-                    );
-                }
+            if cpu != 0 && thread.cpu_affinity().is_none() {
+                crate::debug!(
+                    "SMP CPU {} claimed thread {:?} '{}' rsp={:#x} rip={:#x}",
+                    cpu,
+                    thread.id(),
+                    thread.name(),
+                    thread.context().stack_pointer(),
+                    thread.context().instruction_pointer(),
+                );
             }
+            thread.note_dispatch(cpu);
             (
                 thread.id(),
                 thread.process_id(),
