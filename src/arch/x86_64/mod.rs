@@ -48,6 +48,17 @@ pub mod interrupts {
             asm!("sti", options(nostack, preserves_flags));
         }
     }
+
+    /// Enter idle with local interrupts masked. STI delays maskable interrupt
+    /// delivery through the following HLT, so a pending wake ends the halt.
+    #[inline]
+    pub(crate) fn enable_and_wait() {
+        // SAFETY: The kernel idle loop owns IF. Keep both instructions in
+        // one block so the compiler cannot insert work between them.
+        unsafe {
+            asm!("sti", "hlt", options(nostack, preserves_flags));
+        }
+    }
 }
 
 /// Wait for a CPU interrupt. The caller owns the interrupt-mask policy.

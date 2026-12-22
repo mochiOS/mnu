@@ -33,9 +33,7 @@ fn idle_loop() -> ! {
     }
 
     loop {
-        if !task::schedule_and_switch() {
-            crate::arch::wait_for_interrupt();
-        }
+        crate::arch::interrupts::idle_once(task::schedule_and_switch);
     }
 }
 
