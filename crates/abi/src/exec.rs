@@ -29,6 +29,8 @@ pub const EXEC_AUTHORIZATION_KIND_IMAGE_REPLACE_INHERIT: &str = "image-replace-i
 /// The native layer captures the requester's measurement and ordinary grants;
 /// no caller-supplied digest, identity override or native authority is accepted.
 pub const EXEC_AUTHORIZATION_KIND_SPAWN_INHERIT: &str = "spawn-inherit";
+/// Measured new image with grants bounded by the requester's authority.
+pub const EXEC_AUTHORIZATION_KIND_SPAWN_IMAGE: &str = "spawn-image";
 pub const EXEC_AUTHORIZATION_KIND_SPAWN: &str = "spawn";
 
 /// Kernel privilege requested by a manifest-based exec syscall.

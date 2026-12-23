@@ -24,7 +24,8 @@ use mnu_abi::exec::{
     EXEC_AUTHORIZATION_CLASS_PREFIX, EXEC_AUTHORIZATION_IMAGE_REVISION_PREFIX,
     EXEC_AUTHORIZATION_KIND_IMAGE_INSTALL, EXEC_AUTHORIZATION_KIND_IMAGE_REPLACE,
     EXEC_AUTHORIZATION_KIND_IMAGE_REPLACE_INHERIT, EXEC_AUTHORIZATION_KIND_PREFIX,
-    EXEC_AUTHORIZATION_KIND_SPAWN, EXEC_AUTHORIZATION_KIND_SPAWN_INHERIT,
+    EXEC_AUTHORIZATION_KIND_SPAWN, EXEC_AUTHORIZATION_KIND_SPAWN_IMAGE,
+    EXEC_AUTHORIZATION_KIND_SPAWN_INHERIT,
 };
 use sha2::{Digest, Sha256};
 // Preserve the full digest comparison on every architecture. Only large
@@ -645,6 +646,12 @@ pub fn authorize_exec_syscall(
             crate::task::process::PendingExecKind::ImageInstall { image_revision } => {
                 process.image_digest().is_some()
                     && process.process_object().image_revision() == image_revision
+                    && kernel_authorities.is_empty()
+            }
+            crate::task::process::PendingExecKind::SpawnImage => {
+                execution_class == ExecutionClass::Unprivileged
+                    && process.capabilities().contains(Capability::ProcessSpawn)
+                    && capabilities.is_subset_of(process.capabilities())
                     && kernel_authorities.is_empty()
             }
             crate::task::process::PendingExecKind::SpawnInherit => false,
@@ -1557,16 +1564,15 @@ pub fn process_create_syscall(image_handle: u64, request_ptr: u64, request_len: 
         Some(None) => return Error::AccessDenied.into_raw(),
         None => return Error::NotReady.into_raw(),
     };
+    use crate::task::process::PendingExecKind;
+    use mnu_abi::process_create::InitialState;
+
     if !matches!(
-        authorization.kind,
-        crate::task::process::PendingExecKind::Spawn
-            | crate::task::process::PendingExecKind::SpawnInherit
-    ) || (authorization.kind == crate::task::process::PendingExecKind::SpawnInherit
-        && !matches!(
-            request.startup,
-            mnu_abi::process_create::InitialState::Context(_)
-        ))
-    {
+        (&authorization.kind, &request.startup),
+        (PendingExecKind::Spawn, _)
+            | (PendingExecKind::SpawnImage, InitialState::Image(_))
+            | (PendingExecKind::SpawnInherit, InitialState::Context(_))
+    ) {
         return Error::AccessDenied.into_raw();
     }
     let mut specs = Vec::new();

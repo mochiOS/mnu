@@ -758,6 +758,7 @@ pub enum PendingExecKind {
     ImageReplace,
     ImageInstall { image_revision: u64 },
     Spawn,
+    SpawnImage,
     SpawnInherit,
 }
 

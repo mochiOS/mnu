@@ -89,6 +89,9 @@ pub(super) fn parse(identity_items: &[String], caps_total_len: u64) -> Result<Re
                     inherit_security = true;
                     Some(crate::task::process::PendingExecKind::SpawnInherit)
                 }
+                EXEC_AUTHORIZATION_KIND_SPAWN_IMAGE => {
+                    Some(crate::task::process::PendingExecKind::SpawnImage)
+                }
                 EXEC_AUTHORIZATION_KIND_SPAWN => Some(crate::task::process::PendingExecKind::Spawn),
                 _ => None,
             };
