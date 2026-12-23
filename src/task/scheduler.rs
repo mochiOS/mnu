@@ -1,4 +1,5 @@
 use crate::interrupt::spinlock::SpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Once;
 
 use super::context::switch_to_thread_with_slots;
@@ -9,44 +10,32 @@ use super::thread::{
     with_thread_mut, THREAD_QUEUE,
 };
 
-/// スレッドのスケジューリング状態
+/// CPUごとのタイムスライス
 struct Scheduler {
-    enabled: bool,
-    time_slice: [u64; crate::percpu::MAX_CPUS],
-    current_slice: [u64; crate::percpu::MAX_CPUS],
+    time_slice: u64,
+    current_slice: u64,
 }
 
 impl Scheduler {
     fn new() -> Self {
-        let default_time_slice = crate::config::kernel().scheduler.default_time_slice_ticks();
         Self {
-            enabled: false,
-            time_slice: [default_time_slice; crate::percpu::MAX_CPUS],
-            current_slice: [0; crate::percpu::MAX_CPUS],
+            time_slice: crate::config::kernel().scheduler.default_time_slice_ticks(),
+            current_slice: 0,
         }
-    }
-
-    fn enable(&mut self) {
-        self.enabled = true;
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     fn set_time_slice(&mut self, slice: u64) {
-        self.time_slice[crate::percpu::current_cpu_id()] = slice.max(1);
+        self.time_slice = slice.max(1);
     }
 
     fn tick(&mut self) -> bool {
-        if !self.enabled {
+        if !is_scheduler_enabled() {
             return false;
         }
 
-        let cpu = crate::percpu::current_cpu_id();
-        self.current_slice[cpu] += 1;
-        if self.current_slice[cpu] >= self.time_slice[cpu] {
-            self.current_slice[cpu] = 0;
+        self.current_slice += 1;
+        if self.current_slice >= self.time_slice {
+            self.reset_slice();
             true
         } else {
             false
@@ -54,7 +43,7 @@ impl Scheduler {
     }
 
     fn reset_slice(&mut self) {
-        self.current_slice[crate::percpu::current_cpu_id()] = 0;
+        self.current_slice = 0;
     }
 }
 
@@ -120,20 +109,28 @@ fn time_slice_ticks_for_thread(
     class_time_slice_ticks(class, is_foreground, interactive_score, process_priority)
 }
 
-static SCHEDULER: Once<SpinLock<Scheduler>> = Once::new();
+// 他のCPUのタイマー割り込みと同じキャッシュラインを更新しない。
+#[repr(align(64))]
+struct CpuScheduler(Once<SpinLock<Scheduler>>);
+
+static SCHEDULERS: [CpuScheduler; crate::percpu::MAX_CPUS] =
+    [const { CpuScheduler(Once::new()) }; crate::percpu::MAX_CPUS];
+static SCHEDULER_ENABLED: AtomicBool = AtomicBool::new(false);
 
 fn scheduler() -> &'static SpinLock<Scheduler> {
-    SCHEDULER.call_once(|| SpinLock::new(Scheduler::new()))
+    SCHEDULERS[crate::percpu::current_cpu_id()]
+        .0
+        .call_once(|| SpinLock::new(Scheduler::new()))
 }
 
 /// スケジューラを初期化
 pub fn init_scheduler() {
-    scheduler().lock().enable();
+    SCHEDULER_ENABLED.store(true, Ordering::Release);
 }
 
 /// スケジューラが有効かどうか
 pub fn is_scheduler_enabled() -> bool {
-    scheduler().lock().is_enabled()
+    SCHEDULER_ENABLED.load(Ordering::Acquire)
 }
 
 /// タイマー割り込み時に呼ばれる（タイマー割り込みハンドラから呼び出す）
