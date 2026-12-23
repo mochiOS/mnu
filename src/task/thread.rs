@@ -1592,6 +1592,40 @@ impl ThreadQueue {
         }
     }
 
+    // An unassigned thread can run on any CPU. Only interrupt an idle
+    // peer if another runnable thread would compete for this CPU.
+    fn idle_cpu_for_resume(&self, previous: ReadyBitmap, cpu: usize) -> Option<usize> {
+        let mut ready = self.ready_bitmap;
+        if ready & !previous == 0 {
+            return None;
+        }
+
+        let mut local = 0;
+        let mut unassigned = false;
+        while ready != 0 {
+            let slot = ready.trailing_zeros() as usize;
+            ready &= ready - 1;
+            let thread = self.get_slot(slot)?;
+            if thread.idle || thread.cpu_affinity().is_some_and(|owner| owner != cpu) {
+                continue;
+            }
+            local += 1;
+            if previous & (1 << slot) == 0 && thread.cpu_affinity().is_none() {
+                unassigned = true;
+            }
+            if unassigned && local > 1 {
+                return self.iter().find_map(|thread| {
+                    if thread.idle && thread.state() == ThreadState::Running {
+                        thread.cpu_affinity().filter(|&owner| owner != cpu)
+                    } else {
+                        None
+                    }
+                });
+            }
+        }
+        None
+    }
+
     pub fn resume_process(&mut self, process_id: ProcessId) -> Option<usize> {
         let mut found = false;
         let mut resumed = 0;
@@ -1766,7 +1800,18 @@ pub fn suspend_process_threads(process_id: ProcessId) -> usize {
 }
 
 pub fn resume_process_threads(process_id: ProcessId) -> Option<usize> {
-    THREAD_QUEUE.lock().resume_process(process_id)
+    let mut queue = THREAD_QUEUE.lock();
+    let previous = queue.ready_bitmap;
+    let resumed = queue.resume_process(process_id)?;
+    let idle = queue.idle_cpu_for_resume(previous, crate::percpu::current_cpu_id());
+    drop(queue);
+
+    // This is only a hint. Selection still goes through the ready queue
+    // even when another CPU claims the thread before the IPI arrives.
+    if let Some(cpu) = idle {
+        let _ = crate::smp::send_fixed_ipi(cpu as u32, super::scheduler::WAKE_VECTOR);
+    }
+    Some(resumed)
 }
 
 /// すべてのスレッドに対して操作を実行
