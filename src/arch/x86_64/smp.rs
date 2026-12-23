@@ -494,13 +494,8 @@ pub fn enable_hypervisor_scheduler_timer() -> bool {
     }
 
     init_local_apic();
-    local_apic_write(X2APIC_TIMER_DIVIDE_MSR, 0x3e0, APIC_TIMER_DIVIDE_BY_16)
-        && local_apic_write(
-            X2APIC_LVT_TIMER_MSR,
-            0x320,
-            APIC_TIMER_PERIODIC | u32::from(APIC_TIMER_VECTOR),
-        )
-        && local_apic_write(X2APIC_TIMER_INITIAL_COUNT_MSR, 0x380, initial_count)
+    APIC_TIMER_INITIAL_COUNT.store(u64::from(initial_count), Ordering::Release);
+    enable_local_scheduler_timer()
 }
 
 #[inline]
@@ -747,13 +742,12 @@ pub fn start_secondary_cpus() {
         return;
     }
 
-    prepare_secondary_timer();
-    crate::mem::tlb_shootdown::mark_current_cpu_online();
-    if enable_local_scheduler_timer() {
-        crate::info!("Bootstrap CPU scheduler timer initialized");
-    } else {
-        crate::warn!("Bootstrap CPU scheduler timer unavailable");
+    // The bootstrap CPU already ticks via the PIT on native boots or
+    // the virtual APIC under mBoot. Only native APs need PIT calibration.
+    if !crate::hypervisor_guest::is_active() {
+        prepare_secondary_timer();
     }
+    crate::mem::tlb_shootdown::mark_current_cpu_online();
 
     if unsafe { install_trampoline(boot_info) }.is_none() {
         crate::warn!("AP trampoline installation failed; skipping AP startup");
