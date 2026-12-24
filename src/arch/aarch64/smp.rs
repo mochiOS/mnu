@@ -1,5 +1,4 @@
-//! Initial native CPU admission. Secondary-vCPU startup requires a native EL1
-//! bootstrap and an EL2 CPU-start transport; neither is advertised as ready.
+//! 初期 CPU の受け入れ。副 vCPU 起動に必要な EL1 初期化と EL2 の起動経路は未対応。
 use crate::BootInfo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,8 +7,7 @@ pub enum Error {
     UnsupportedTopology,
 }
 
-/// A single assigned vCPU can boot without inventing x86 CR3/APIC handoff
-/// fields. Reject a larger topology until its native startup is implemented.
+/// 割り当て済みの単一 vCPU は x86 の CR3/APIC 引き継ぎ情報なしで起動する。複数 CPU は起動対応まで拒否する。
 pub fn admit_boot_cpu(info: &BootInfo) -> Result<(), Error> {
     info.validate().map_err(|_| Error::InvalidBootInfo)?;
     if info.cpu_enabled != 1
@@ -30,25 +28,23 @@ pub fn start_secondary_cpus() {
         crate::error!("Native CPU startup unavailable: {:?}", error);
         crate::arch::halt();
     }
-    // This records the actually running CPU, never every firmware entry.
+    // 実際に稼働している CPU だけを記録する。
     crate::mem::tlb_shootdown::mark_current_cpu_online();
 }
 
 #[cfg(not(mnu_arch_probe))]
 pub(crate) fn send_fixed_ipi(cpu: u32, vector: u8) -> bool {
     if cpu as usize != crate::percpu::current_cpu_id() {
-        // Remote notification cannot be claimed before native CPU startup and
-        // assigned SGI delivery exist. VM revocation propagates this failure.
+        // CPU 起動と SGI 配送が使えるまで遠隔通知は失敗し、VM の権限取り消しにも伝播する。
         return false;
     }
-    // The callers avoid self-IPIs. A local request can be fulfilled directly
-    // without fabricating a GIC Distributor or sending an arbitrary device IRQ.
+    // 自 CPU への IPI は不要。GIC Distributor や任意のデバイス IRQ に頼らずローカル要求を処理する。
     match vector {
         crate::mem::tlb_shootdown::VECTOR => {
             crate::mem::tlb_shootdown::service_pending();
             true
         }
-        crate::task::scheduler::WAKE_VECTOR => true, // This CPU is executing.
+        crate::task::scheduler::WAKE_VECTOR => true, // この CPU は実行中。
         _ => false,
     }
 }

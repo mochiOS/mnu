@@ -1,5 +1,4 @@
-//! Banked architected virtual timer. EL2 assigns its PPI and counter offset;
-//! GIC discovery/routing and shared scheduler time are separate responsibilities.
+//! CPU 別の仮想タイマー。EL2 が PPI とオフセットを割り当てる。GIC の探索・経路と共有時刻は別に扱う。
 use core::{arch::asm, marker::PhantomData};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,8 +9,7 @@ pub enum Error {
     NotPending,
 }
 
-/// Counter arithmetic shared by every vCPU. It measures time from one retained
-/// origin, so adding CPUs or missing interrupts does not change the clock rate.
+/// 全 vCPU が同じ起点から測るため、CPU の追加や割り込みの欠落で時計の進み方は変わらない。
 #[derive(Clone, Copy)]
 pub struct Clock {
     origin: u64,
@@ -32,7 +30,7 @@ impl Clock {
     }
 
     pub fn ticks(self, now: u64) -> u64 {
-        // A counter reset/backwards jump is outside the admitted clock epoch.
+        // リセットや逆行は現在の計測期間外として扱う。
         let elapsed = now.wrapping_sub(self.origin);
         if elapsed > i64::MAX as u64 {
             return 0;
@@ -42,7 +40,7 @@ impl Clock {
     }
 }
 
-/// A register access token for this admitted CPU, never transferable to another.
+/// 許可済みの現 CPU 専用のレジスタアクセス権。他 CPU に移譲できない。
 pub struct LocalTimer {
     period: u64,
     owner: u64,
@@ -76,8 +74,7 @@ impl LocalTimer {
     pub fn start(&mut self) -> Result<(), Error> {
         self.check_cpu()?;
         let deadline = super::counter::timestamp().wrapping_add(self.period);
-        // SAFETY: EL1 owns this banked virtual timer and runs under the EL2
-        // contract that permits counter/timer access. IRQ routing is external.
+        // EL1 がこのタイマーを所有し、EL2 がカウンターとタイマーへのアクセスを許可している。IRQ 経路は別途設定する。
         unsafe {
             asm!("msr cntv_ctl_el0, xzr", "isb", "msr cntv_cval_el0, {}",
                 "msr cntv_ctl_el0, {}", "isb",
@@ -86,8 +83,7 @@ impl LocalTimer {
         Ok(())
     }
 
-    /// Clear the pending level and rearm from the previous deadline. Delayed
-    /// service skips whole periods; handler latency does not accumulate drift.
+    /// 保留を解除し、前回期限を基準に再設定する。遅延時は周期単位で飛ばし、誤差の累積を防ぐ。
     pub fn handle(&mut self) -> Result<u64, Error> {
         self.check_cpu()?;
         let control: u64;

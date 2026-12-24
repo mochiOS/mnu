@@ -1,4 +1,4 @@
-//! Process observation and lifecycle Handle adapters.
+//! ハンドルによるプロセスの観測とライフサイクル管理。
 use super::*;
 
 const PROCESS_HANDLE_RIGHTS: HandleRights = HandleRights::WAIT
@@ -7,8 +7,8 @@ const PROCESS_HANDLE_RIGHTS: HandleRights = HandleRights::WAIT
 
 const PROCESS_ADMIN_HANDLE_RIGHTS: HandleRights = PROCESS_HANDLE_RIGHTS.union(HandleRights::SIGNAL);
 
-/// Retain an object created by this caller before its first thread is published.
-/// This is not a lookup API: only the authorized creation path calls it.
+/// 最初のスレッドを公開する前に呼び出し元が作成したオブジェクトを保持する。
+/// 認可済みの作成経路に限定し、検索には使わない。
 pub(crate) fn retain_created_process(
     target: &crate::task::Process,
 ) -> Result<u64, mnu_abi::status::Error> {
@@ -50,8 +50,8 @@ pub(super) fn insert_process_handle(target: crate::task::ProcessId, rights: Hand
     .unwrap_or_else(|| Error::NotReady.into_raw())
 }
 
-/// Creates a process handle for the process owning an authenticated IPC
-/// endpoint. No caller-supplied process identifier is accepted.
+/// 認証済み IPC エンドポイントの所有プロセスに対するハンドルを作成する。
+/// 呼び出し元が指定するプロセス識別子は受け付けない。
 pub fn process_open(endpoint: u64, requested_rights: u64) -> u64 {
     use mnu_abi::status::Error;
     if !crate::syscall::security::caller_has_any_capability(&[
@@ -79,8 +79,8 @@ pub fn process_open(endpoint: u64, requested_rights: u64) -> u64 {
     insert_process_handle(target, rights)
 }
 
-/// Creates a native handle for a process identifier. Process identifiers are
-/// generic kernel identities; requested control rights are capability-gated.
+/// プロセス識別子からハンドルを作成する。識別子はカーネルの汎用識別子であり、
+/// 要求された制御権限にはケーパビリティが必要。
 pub fn process_open_by_id(process_id: u64, requested_rights: u64) -> u64 {
     use mnu_abi::status::Error;
     if process_id == 0 {
@@ -138,10 +138,9 @@ pub(super) fn process_status_for(raw: u64) -> Result<mnu_abi::ProcessStatus, u64
     let KernelObject::Process(process) = object else {
         return Err(Error::InvalidArgument.into_raw());
     };
-    // Image replacement may release old Handles before publishing its final
-    // revision. Serialize live metadata with that existing commit lock so an
-    // observer woken by those releases cannot read a partial transition.
-    // A reclaimed process remains observable through its retained object.
+    // イメージ置換では最終リビジョンの公開前に古いハンドルが解放され得る。
+    // その解放で起床した観測者が途中状態を読まないよう、確定時と同じロックを使う。
+    // 回収済みのプロセスも保持したオブジェクト経由で観測できる。
     Ok(
         crate::task::with_process(process.id(), |_| process_status_of(&process))
             .unwrap_or_else(|| process_status_of(&process)),
@@ -226,12 +225,11 @@ pub fn process_execution_read(raw: u64, output: u64, length: u64) -> u64 {
         .unwrap_or_else(Error::into_raw)
 }
 
-/// Waits until the process exits. `deadline_nanoseconds` is an absolute
-/// monotonic-clock value; zero polls and `u64::MAX` waits indefinitely.
+/// プロセス終了まで待つ。`deadline_nanoseconds` は単調時計の絶対期限で、
+/// 0 はポーリング、`u64::MAX` は無期限待機を表す。
 pub fn process_wait(raw: u64, deadline_nanoseconds: u64, output: u64) -> u64 {
     use mnu_abi::status::Error;
-    // Retain the target once: concurrent close/reuse of the caller's selector
-    // must not redirect a pending wait to a different lifecycle object.
+    // 対象は一度だけ取得して保持し、並行するクローズやセレクタ再利用で待機先が変わるのを防ぐ。
     let process = match object_native(raw, HandleRights::WAIT) {
         Ok(KernelObject::Process(process)) => process,
         Ok(_) => return Error::InvalidArgument.into_raw(),
@@ -284,8 +282,7 @@ pub fn process_wait(raw: u64, deadline_nanoseconds: u64, output: u64) -> u64 {
             return Error::ResourceUnavailable.into_raw();
         }
 
-        // Recheck after registration so an exit racing with registration
-        // cannot be missed.
+        // 登録と同時に起きた終了を見逃さないよう、登録後に再確認する。
         let status = process_status_of(&process);
         if status.state == mnu_abi::PROCESS_STATE_EXITED {
             drop(registration);

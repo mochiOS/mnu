@@ -1,4 +1,4 @@
-//! Caller-local metadata observation, not object capture or inheritance policy.
+//! 呼び出し元のメタデータだけを観測する。オブジェクトの取得や継承の判断は行わない。
 use alloc::vec::Vec;
 use mnu_abi::status::Error;
 
@@ -15,8 +15,7 @@ pub fn table_read(output: u64, capacity: u64) -> u64 {
         Some(owner) => owner,
         None => return Error::NotReady.into_raw(),
     };
-    // Allocate before locking the table. The bounded capacity covers every
-    // serialized record; the count-only query never allocates.
+    // 全レコードが収まる上限分を表のロック前に確保する。件数だけの照会では確保しない。
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(capacity as usize * 16).is_err() {
         return Error::ResourceUnavailable.into_raw();
@@ -41,8 +40,8 @@ pub fn table_read(output: u64, capacity: u64) -> u64 {
         Some(Err(error)) => return error.into_raw(),
         None => return Error::NotReady.into_raw(),
     };
-    // Usercopy may fault or invoke a pager. Never hold the process-table lock
-    // while copying; this snapshot carries no references or reservation.
+    // コピー時にフォルトやページャ呼び出しが起こり得るため、プロセス表のロックを解放しておく。
+    // このスナップショットは参照も予約も保持しない。
     if capacity != 0 {
         if let Err(error) = crate::syscall::copy_to_user_native(output, &bytes) {
             return error.into_raw();

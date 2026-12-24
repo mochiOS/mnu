@@ -1,5 +1,6 @@
-//! Native object waits and owned subscriptions.
+//! ネイティブオブジェクトの待機と購読の所有。
 use super::*;
+use mnu_abi::status::Error;
 
 #[derive(Clone)]
 enum WaitTarget {
@@ -11,8 +12,8 @@ enum WaitTarget {
     MemoryAdmission(Arc<crate::mem::vm_object::ProviderAdmission>),
 }
 
-// Retain ordinary object identity across retries. Admission ownership is the
-// queue position itself, so retain only its identity, never its owning Arc.
+// 再試行中も通常のオブジェクトの同一性を保持する。
+// 受け入れ要求では所有権自体がキュー位置を表すため、所有する Arc は保持せず同一性だけを記録する。
 enum WaitSource {
     Object(KernelObject),
     MemoryAdmission(Weak<crate::mem::vm_object::ProviderAdmission>),
@@ -39,18 +40,29 @@ impl WaitSource {
     }
 }
 
+fn check_interests(interests: u64, supported: u64) -> Result<(), u64> {
+    if interests & !supported != 0 {
+        return Err(mnu_abi::status::Error::InvalidArgument.into_raw());
+    }
+
+    Ok(())
+}
+
 pub(super) fn wait_item_signal(
     item: &mut mnu_abi::HandleWaitItem,
     source: &WaitSource,
 ) -> Result<(WaitTarget, bool), u64> {
     use mnu_abi::status::Error;
+
     if item.interests == 0 {
         return Err(Error::InvalidArgument.into_raw());
     }
+
     let object =
         object_native(u64::from(item.handle), HandleRights::WAIT).map_err(Error::into_raw)?;
-    // Revalidate authority, but never retarget a pending wait after Handle
-    // close/reuse. Admission identity stays weak so close can cancel its ticket.
+
+    // 権限は再検証するが、ハンドルのクローズや再利用で待機先は変更しない。
+    // 受け入れ要求には弱参照を使い、クローズでチケットを取り消せるようにする。
     if !source.matches(&object) {
         return Err(Error::InvalidArgument.into_raw());
     }
@@ -60,11 +72,10 @@ pub(super) fn wait_item_signal(
     {
         return Err(Error::InvalidArgument.into_raw());
     }
+
     match object {
         KernelObject::Process(process) => {
-            if item.interests & !mnu_abi::HANDLE_SIGNAL_TERMINATED != 0 {
-                return Err(Error::InvalidArgument.into_raw());
-            }
+            check_interests(item.interests, mnu_abi::HANDLE_SIGNAL_TERMINATED)?;
             let process_id = process.id();
             let exited = process.is_exited();
             item.observed = if exited {
@@ -74,10 +85,9 @@ pub(super) fn wait_item_signal(
             };
             Ok((WaitTarget::Process(process_id), exited))
         }
+
         KernelObject::Completion(receipt) => {
-            if item.interests & !mnu_abi::HANDLE_SIGNAL_READABLE != 0 {
-                return Err(Error::InvalidArgument.into_raw());
-            }
+            check_interests(item.interests, mnu_abi::HANDLE_SIGNAL_READABLE)?;
             let ready = receipt.result().is_some();
             item.observed = if ready {
                 mnu_abi::HANDLE_SIGNAL_READABLE
@@ -86,14 +96,13 @@ pub(super) fn wait_item_signal(
             };
             Ok((WaitTarget::Completion(receipt), ready))
         }
+
         KernelObject::IpcEndpoint {
             thread_id,
             slot,
             generation,
         } => {
-            if item.interests & !mnu_abi::HANDLE_SIGNAL_READABLE != 0 {
-                return Err(Error::InvalidArgument.into_raw());
-            }
+            check_interests(item.interests, mnu_abi::HANDLE_SIGNAL_READABLE)?;
             let endpoint = crate::ipc::IpcEndpoint {
                 thread_id,
                 slot,
@@ -107,37 +116,34 @@ pub(super) fn wait_item_signal(
             };
             Ok((WaitTarget::IpcEndpoint(endpoint), readable))
         }
+
         KernelObject::MemoryAdmission(admission) => {
             let supported = mnu_abi::HANDLE_SIGNAL_READABLE | mnu_abi::HANDLE_SIGNAL_PEER_CLOSED;
-            if item.interests & !supported != 0 {
-                return Err(Error::InvalidArgument.into_raw());
-            }
+            check_interests(item.interests, supported)?;
             if !crate::ipc::endpoint_is_valid(memory_update::admission_endpoint(&admission)) {
                 return Err(Error::NotFound.into_raw());
             }
             item.observed = admission.signals() & item.interests;
             Ok((WaitTarget::MemoryAdmission(admission), item.observed != 0))
         }
+
         KernelObject::File(file) => {
             let supported = mnu_abi::HANDLE_SIGNAL_READABLE
                 | mnu_abi::HANDLE_SIGNAL_WRITABLE
                 | mnu_abi::HANDLE_SIGNAL_PEER_CLOSED;
-            if item.interests & !supported != 0 {
-                return Err(Error::InvalidArgument.into_raw());
-            }
+            check_interests(item.interests, supported)?;
             let signals =
                 crate::syscall::fs::stream_signals_for_capacity(&file, item.minimum_write_bytes)?;
             item.observed = signals & item.interests;
             Ok((WaitTarget::Stream(file), item.observed != 0))
         }
+
         KernelObject::Provider(provider) => {
             let supported = mnu_abi::HANDLE_SIGNAL_READABLE
                 | mnu_abi::HANDLE_SIGNAL_WRITABLE
                 | mnu_abi::HANDLE_SIGNAL_PEER_CLOSED
                 | mnu_abi::HANDLE_SIGNAL_IDLE;
-            if item.interests & !supported != 0 {
-                return Err(Error::InvalidArgument.into_raw());
-            }
+            check_interests(item.interests, supported)?;
             if !crate::ipc::endpoint_is_valid(provider_endpoint(&provider)) {
                 return Err(Error::NotFound.into_raw());
             }
@@ -172,8 +178,8 @@ pub(super) fn remove_provider_waiters(
     }
 }
 
-/// Own every explicit subscription until the object wait leaves kernel mode.
-/// Cleanup is idempotent, including after partial deadline admission.
+/// カーネルモードを抜けるまで各購読を所有する。
+/// 期限登録が部分的に成功した場合も解除処理は冪等。
 struct ObjectWaitRegistrations {
     thread: crate::task::ThreadId,
     endpoints: alloc::vec::Vec<crate::ipc::IpcEndpoint>,
@@ -191,7 +197,7 @@ impl Drop for ObjectWaitRegistrations {
     }
 }
 
-/// All allocations, retained objects and subscriptions survive stack discard.
+/// スタックが破棄されても確保した領域、保持したオブジェクト、購読を維持する。
 struct ObjectWaitState {
     registrations: ObjectWaitRegistrations,
     endpoint_lifetimes: alloc::vec::Vec<crate::ipc::lifetime::Observation>,
@@ -224,62 +230,22 @@ pub(super) fn copy_wait_items_to_user(
         .map_err(mnu_abi::status::Error::into_raw)
 }
 
-/// Waits until one of the supplied process-local object handles observes an
-/// interested native signal. The return value is the ready item's index.
-/// `deadline_nanoseconds` is an absolute monotonic-clock value; zero polls and
-/// `u64::MAX` waits indefinitely.
-/// Wait-local storage is reserved before subscription; allocation failure is
-/// native ResourceUnavailable. All return paths remove subscriptions/deadlines.
-/// Array-size validation and usercopy preserve native status::Error categories;
-/// the optional guard descriptor is copied once, before checking its predicate.
-/// Poll/deadline expiry and pending upcalls return NotReady; exhausted local
-/// process/provider subscription slots or deadline storage are ResourceUnavailable.
+/// プロセス内のハンドルが指定シグナルを観測するまで待ち、準備ができた項目の添字を返す。
+/// `deadline_nanoseconds` は単調時計の絶対期限で、0 はポーリング、`u64::MAX` は無期限待機。
+/// 購読前に待機用領域を確保し、失敗時は ResourceUnavailable を返す。全復帰経路で購読と期限を解除する。
+/// 配列サイズ検証とユーザーコピーでは status::Error の分類を保つ。任意のガード記述子は条件判定前に一度だけコピーする。
+/// ポーリング不成立、期限切れ、保留中のアップコールには NotReady を返す。
+/// プロセス・プロバイダの購読枠や期限の記録領域が尽きた場合は ResourceUnavailable を返す。
 pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_ptr: u64) -> u64 {
-    use mnu_abi::status::Error;
-    let guard = if guard_ptr == 0 {
-        None
-    } else {
-        let mut bytes = [0u8; 16];
-        if let Err(error) = crate::syscall::copy_from_user_native(guard_ptr, &mut bytes) {
-            return error.into_raw();
-        }
-        let address = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-        let expected = u64::from_ne_bytes(bytes[8..].try_into().unwrap());
-        if let Err(error) = crate::syscall::address_wait::read_guard_value(address) {
-            return error;
-        }
-        Some(mnu_abi::HandleWaitGuard { address, expected })
+    let guard = match read_guard(guard_ptr) {
+        Ok(guard) => guard,
+        Err(error) => return error,
     };
-    let count = match usize::try_from(count) {
-        Ok(count) if count <= mnu_abi::HANDLE_WAIT_MANY_MAX_ITEMS => count,
-        _ => return Error::InvalidArgument.into_raw(),
+    let items = match read_items(items_ptr, count) {
+        Ok(items) => items,
+        Err(error) => return error,
     };
-    let byte_len = match count.checked_mul(core::mem::size_of::<mnu_abi::HandleWaitItem>()) {
-        Some(length) => length,
-        None => return Error::InvalidArgument.into_raw(),
-    };
-    let mut items = alloc::vec::Vec::new();
-    if items.try_reserve_exact(count).is_err() {
-        return mnu_abi::status::Error::ResourceUnavailable.into_raw();
-    }
-    items.resize(count, mnu_abi::HandleWaitItem::default());
-    if byte_len != 0 {
-        let mut bytes =
-            [0; mnu_abi::HandleWaitItem::ENCODED_LEN * mnu_abi::HANDLE_WAIT_MANY_MAX_ITEMS];
-        if let Err(error) = crate::syscall::copy_from_user_native(items_ptr, &mut bytes[..byte_len])
-        {
-            return error.into_raw();
-        }
-        for (item, input) in items
-            .iter_mut()
-            .zip(bytes[..byte_len].chunks_exact(mnu_abi::HandleWaitItem::ENCODED_LEN))
-        {
-            let Some(decoded) = mnu_abi::HandleWaitItem::decode(input) else {
-                return Error::InvalidArgument.into_raw();
-            };
-            *item = decoded;
-        }
-    }
+    let count = items.len();
     let current = match crate::task::current_thread_id() {
         Some(thread) => thread,
         None => return Error::NotReady.into_raw(),
@@ -303,18 +269,11 @@ pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_pt
         Err(error) => return error.into_raw(),
     };
     let ObjectWaitState {
-        registrations,
-        endpoint_lifetimes,
-        admission_waiters,
-        completion_waiters,
         sources,
         targets,
         items,
-        guard_waiter,
+        ..
     } = &mut *state;
-    let registered_endpoints = &mut registrations.endpoints;
-    let registered_streams = &mut registrations.streams;
-    let registered_providers = &mut registrations.providers;
     if sources.try_reserve_exact(count).is_err() || targets.try_reserve_exact(count).is_err() {
         return Error::ResourceUnavailable.into_raw();
     }
@@ -335,176 +294,40 @@ pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_pt
     };
 
     loop {
-        *guard_waiter = None;
-        crate::task::remove_process_exit_waiters(current);
-        remove_endpoint_waiters(current, &registered_endpoints);
-        remove_stream_waiters(current, &registered_streams);
-        remove_provider_waiters(current, &registered_providers);
-        registered_endpoints.clear();
-        registered_streams.clear();
-        registered_providers.clear();
-        endpoint_lifetimes.clear();
-        admission_waiters.clear();
-        completion_waiters.clear();
-        crate::syscall::time::disarm_thread_deadline(current);
-        targets.clear();
-        let mut ready = None;
-        for (index, item) in items.iter_mut().enumerate() {
-            match wait_item_signal(item, &sources[index]) {
-                Ok((_, true)) if ready.is_none() => ready = Some(index),
-                Ok((target, _)) => {
-                    targets.push(target);
-                }
-                Err(error) => return error,
-            }
-        }
-        // Guarded waits also subscribe to address wakeups. Registration checks
-        // the predicate under the same lock as WakeAddress, so notifications
-        // racing with admission cannot strand an otherwise idle object wait.
-        *guard_waiter = match guard {
-            Some(guard) => {
-                match crate::syscall::address_wait::register_guard(
-                    current,
-                    guard.address,
-                    guard.expected,
-                ) {
-                    Ok(waiter) => Some(waiter),
-                    Err(error) if error == mnu_abi::status::Error::NotReady.into_raw() => {
-                        return match copy_wait_items_to_user(items_ptr, &items) {
-                            Ok(()) => error,
-                            Err(error) => error,
-                        };
-                    }
-                    Err(error) => return error,
-                }
-            }
-            None => None,
+        reset_wait(&mut state);
+        let ready = match scan_wait(&mut state) {
+            Ok(ready) => ready,
+            Err(error) => return error,
         };
-        if let Some(guard) = guard {
-            match crate::syscall::address_wait::read_guard_value(guard.address) {
-                Ok(value) if value != guard.expected => {
-                    return match copy_wait_items_to_user(items_ptr, &items) {
-                        Ok(()) => mnu_abi::status::Error::NotReady.into_raw(),
-                        Err(error) => error,
-                    };
-                }
-                Ok(_) => {}
-                Err(error) => return error,
-            }
+        let valid = match check_guard(&mut state, guard) {
+            Ok(valid) => valid,
+            Err(error) => return error,
+        };
+
+        let items = &state.items;
+        if !valid {
+            return finish_wait(items_ptr, items, Error::NotReady.into_raw());
         }
         if let Some(index) = ready {
-            return match copy_wait_items_to_user(items_ptr, &items) {
-                Ok(()) => index as u64,
-                Err(error) => error,
-            };
+            return finish_wait(items_ptr, items, index as u64);
         }
-        // A queued generic upcall cannot run while this syscall keeps waiting
-        // in kernel mode. Registrations and deadlines were cleared above;
-        // report no ready object and return so user-mode delivery can proceed.
-        // The caller decides whether that notification requires another wait.
+
+        // 保留中のアップコールを配送できるよう、再待機を呼び出し元に委ねる。
         if crate::syscall::upcall::current_has_deliverable_upcall() {
-            return match copy_wait_items_to_user(items_ptr, &items) {
-                Ok(()) => Error::NotReady.into_raw(),
-                Err(error) => error,
-            };
+            return finish_wait(items_ptr, items, Error::NotReady.into_raw());
         }
         if deadline_nanoseconds == mnu_abi::HANDLE_WAIT_POLL
             || (deadline_nanoseconds != mnu_abi::HANDLE_WAIT_INFINITE
                 && crate::syscall::time::monotonic_nanoseconds() >= deadline_nanoseconds)
         {
-            if items.is_empty() {
-                return Error::NotReady.into_raw();
-            }
-            return match copy_wait_items_to_user(items_ptr, &items) {
-                Ok(()) => Error::NotReady.into_raw(),
-                Err(error) => error,
-            };
+            return expired_wait(items_ptr, items);
         }
-        // Polls and immediately ready waits need no subscription storage.
-        // Reserve the entire batch before registering the first object. A
-        // retry reuses capacity because the captured identities cannot change.
-        let mut processes = 0;
-        let mut endpoints = 0;
-        let mut streams = 0;
-        let mut providers = 0;
-        let mut admissions = 0;
-        let mut completions = 0;
-        for target in targets.iter() {
-            match target {
-                WaitTarget::Process(_) => processes += 1,
-                WaitTarget::IpcEndpoint(_) => endpoints += 1,
-                WaitTarget::Stream(_) => streams += 1,
-                WaitTarget::Provider(_) => providers += 1,
-                WaitTarget::MemoryAdmission(_) => admissions += 1,
-                WaitTarget::Completion(_) => completions += 1,
-            }
+
+        if let Err(error) = reserve_subscriptions(&mut state) {
+            return error;
         }
-        if registered_endpoints.try_reserve_exact(endpoints).is_err()
-            || registered_streams.try_reserve_exact(streams).is_err()
-            || registered_providers.try_reserve_exact(providers).is_err()
-            || endpoint_lifetimes.try_reserve_exact(providers + admissions).is_err()
-            || admission_waiters.try_reserve_exact(admissions).is_err()
-            || completion_waiters.try_reserve_exact(completions).is_err()
-        {
-            return Error::ResourceUnavailable.into_raw();
-        }
-        if processes != 0 {
-            let ids = targets.iter().filter_map(|target| match target {
-                WaitTarget::Process(id) => Some(*id),
-                _ => None,
-            });
-            if !crate::task::process::register_process_exit_waiters(current, processes, ids) {
-                return Error::ResourceUnavailable.into_raw();
-            }
-        }
-        for target in targets.drain(..) {
-            match target {
-                WaitTarget::Completion(receipt) => match receipt.subscribe(current.as_u64()) {
-                    Ok(Some(subscription)) => completion_waiters.push(subscription),
-                    Ok(None) => {}
-                    Err(error) => return error.into_raw(),
-                },
-                WaitTarget::MemoryAdmission(admission) => {
-                    let registered = (|| {
-                        let endpoint = memory_update::admission_endpoint(&admission);
-                        let observation = crate::ipc::lifetime::observe(endpoint, current)?;
-                        let waiter = memory_update::AdmissionWaiter::register(admission, current)?;
-                        admission_waiters.push(waiter);
-                        endpoint_lifetimes.push(observation);
-                        Ok::<(), u64>(())
-                    })();
-                    if let Err(error) = registered {
-                        return error;
-                    }
-                }
-                WaitTarget::Process(_) => {}
-                WaitTarget::IpcEndpoint(endpoint) => {
-                    if let Err(error) = crate::ipc::register_endpoint_waiter(endpoint, current) {
-                        return error;
-                    }
-                    registered_endpoints.push(endpoint);
-                }
-                WaitTarget::Stream(stream) => {
-                    match crate::syscall::fs::register_stream_waiter(&stream, current) {
-                        Ok(stream_id) => registered_streams.push(stream_id),
-                        Err(error) => {
-                            return error;
-                        }
-                    }
-                }
-                WaitTarget::Provider(provider) => {
-                    match crate::ipc::lifetime::observe(provider_endpoint(&provider), current) {
-                        Ok(observation) => endpoint_lifetimes.push(observation),
-                        Err(error) => {
-                            return error;
-                        }
-                    }
-                    if !provider.register_waiter(current) {
-                        return Error::ResourceUnavailable.into_raw();
-                    }
-                    registered_providers.push(provider);
-                }
-            }
+        if let Err(error) = subscribe_targets(&mut state) {
+            return error;
         }
         if deadline_nanoseconds != mnu_abi::HANDLE_WAIT_INFINITE
             && !crate::syscall::time::arm_thread_deadline(current, deadline_tick)
@@ -512,22 +335,245 @@ pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_pt
             return Error::ResourceUnavailable.into_raw();
         }
 
-        // Recheck after waiter registration so exits racing with registration
-        // cannot be missed. A pending wakeup prevents sleeping in that case.
-        let mut became_ready = false;
-        for (index, item) in items.iter_mut().enumerate() {
-            match wait_item_signal(item, &sources[index]) {
-                Ok((_, is_ready)) => became_ready |= is_ready,
-                Err(error) => {
-                    return error;
-                }
-            }
-        }
-        if became_ready {
-            continue;
+        // 登録と競合した終了を見逃さないよう、登録後に再確認する。
+        // 起床要求が保留中なら休眠しない。
+        match recheck(&mut state) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => return error,
         }
         if crate::task::sleep_thread_unless_woken(current) {
             crate::task::yield_now();
         }
     }
+}
+
+fn read_guard(guard_ptr: u64) -> Result<Option<mnu_abi::HandleWaitGuard>, u64> {
+    if guard_ptr == 0 {
+        return Ok(None);
+    }
+    let mut bytes = [0u8; 16];
+    crate::syscall::copy_from_user_native(guard_ptr, &mut bytes).map_err(Error::into_raw)?;
+    let address = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+    let expected = u64::from_ne_bytes(bytes[8..].try_into().unwrap());
+    crate::syscall::address_wait::read_guard_value(address)?;
+    Ok(Some(mnu_abi::HandleWaitGuard { address, expected }))
+}
+
+fn read_items(items_ptr: u64, count: u64) -> Result<alloc::vec::Vec<mnu_abi::HandleWaitItem>, u64> {
+    let count = match usize::try_from(count) {
+        Ok(count) if count <= mnu_abi::HANDLE_WAIT_MANY_MAX_ITEMS => count,
+        _ => return Err(Error::InvalidArgument.into_raw()),
+    };
+    let byte_len = match count.checked_mul(core::mem::size_of::<mnu_abi::HandleWaitItem>()) {
+        Some(length) => length,
+        None => return Err(Error::InvalidArgument.into_raw()),
+    };
+    let mut items = alloc::vec::Vec::new();
+    if items.try_reserve_exact(count).is_err() {
+        return Err(Error::ResourceUnavailable.into_raw());
+    }
+    items.resize(count, mnu_abi::HandleWaitItem::default());
+
+    if byte_len == 0 {
+        return Ok(items);
+    }
+
+    let mut bytes = [0; mnu_abi::HandleWaitItem::ENCODED_LEN * mnu_abi::HANDLE_WAIT_MANY_MAX_ITEMS];
+    crate::syscall::copy_from_user_native(items_ptr, &mut bytes[..byte_len])
+        .map_err(Error::into_raw)?;
+    for (item, input) in items
+        .iter_mut()
+        .zip(bytes[..byte_len].chunks_exact(mnu_abi::HandleWaitItem::ENCODED_LEN))
+    {
+        *item = mnu_abi::HandleWaitItem::decode(input).ok_or(Error::InvalidArgument.into_raw())?;
+    }
+    Ok(items)
+}
+
+fn finish_wait(items_ptr: u64, items: &[mnu_abi::HandleWaitItem], result: u64) -> u64 {
+    match copy_wait_items_to_user(items_ptr, items) {
+        Ok(()) => result,
+        Err(error) => error,
+    }
+}
+
+fn expired_wait(items_ptr: u64, items: &[mnu_abi::HandleWaitItem]) -> u64 {
+    if items.is_empty() {
+        return Error::NotReady.into_raw();
+    }
+    finish_wait(items_ptr, items, Error::NotReady.into_raw())
+}
+
+fn reset_wait(state: &mut ObjectWaitState) {
+    let current = state.registrations.thread;
+    let ObjectWaitState {
+        registrations,
+        endpoint_lifetimes,
+        admission_waiters,
+        completion_waiters,
+        targets,
+        guard_waiter,
+        ..
+    } = state;
+    let registered_endpoints = &mut registrations.endpoints;
+    let registered_streams = &mut registrations.streams;
+    let registered_providers = &mut registrations.providers;
+    *guard_waiter = None;
+    crate::task::remove_process_exit_waiters(current);
+    remove_endpoint_waiters(current, &registered_endpoints);
+    remove_stream_waiters(current, &registered_streams);
+    remove_provider_waiters(current, &registered_providers);
+    registered_endpoints.clear();
+    registered_streams.clear();
+    registered_providers.clear();
+    endpoint_lifetimes.clear();
+    admission_waiters.clear();
+    completion_waiters.clear();
+    crate::syscall::time::disarm_thread_deadline(current);
+    targets.clear();
+}
+
+fn scan_wait(state: &mut ObjectWaitState) -> Result<Option<usize>, u64> {
+    let ObjectWaitState {
+        items,
+        sources,
+        targets,
+        ..
+    } = state;
+    let mut ready = None;
+    for (index, item) in items.iter_mut().enumerate() {
+        let (target, signalled) = wait_item_signal(item, &sources[index])?;
+        if signalled && ready.is_none() {
+            ready = Some(index);
+        } else {
+            targets.push(target);
+        }
+    }
+    Ok(ready)
+}
+
+// 条件の不一致だけは観測値を書き戻す。読み取り自体の失敗はそのまま返す。
+fn check_guard(
+    state: &mut ObjectWaitState,
+    guard: Option<mnu_abi::HandleWaitGuard>,
+) -> Result<bool, u64> {
+    let Some(guard) = guard else { return Ok(true) };
+    let current = state.registrations.thread;
+    // WakeAddress と同じロック下で条件を確認して登録し、並行する通知を取りこぼさない。
+    match crate::syscall::address_wait::register_guard(current, guard.address, guard.expected) {
+        Ok(waiter) => state.guard_waiter = Some(waiter),
+        Err(error) if error == Error::NotReady.into_raw() => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let value = crate::syscall::address_wait::read_guard_value(guard.address)?;
+    if value != guard.expected {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn reserve_subscriptions(state: &mut ObjectWaitState) -> Result<(), u64> {
+    let current = state.registrations.thread;
+    let ObjectWaitState {
+        registrations,
+        endpoint_lifetimes,
+        admission_waiters,
+        completion_waiters,
+        targets,
+        ..
+    } = state;
+    let registered_endpoints = &mut registrations.endpoints;
+    let registered_streams = &mut registrations.streams;
+    let registered_providers = &mut registrations.providers;
+    // ポーリングや即時完了時には購読用の領域が不要。最初の登録前に全件分を確保する。
+    // 取得した識別情報は変わらないため、再試行時には領域を再利用できる。
+    let mut processes = 0;
+    let mut endpoints = 0;
+    let mut streams = 0;
+    let mut providers = 0;
+    let mut admissions = 0;
+    let mut completions = 0;
+    for target in targets.iter() {
+        match target {
+            WaitTarget::Process(_) => processes += 1,
+            WaitTarget::IpcEndpoint(_) => endpoints += 1,
+            WaitTarget::Stream(_) => streams += 1,
+            WaitTarget::Provider(_) => providers += 1,
+            WaitTarget::MemoryAdmission(_) => admissions += 1,
+            WaitTarget::Completion(_) => completions += 1,
+        }
+    }
+    if registered_endpoints.try_reserve_exact(endpoints).is_err()
+        || registered_streams.try_reserve_exact(streams).is_err()
+        || registered_providers.try_reserve_exact(providers).is_err()
+        || endpoint_lifetimes
+            .try_reserve_exact(providers + admissions)
+            .is_err()
+        || admission_waiters.try_reserve_exact(admissions).is_err()
+        || completion_waiters.try_reserve_exact(completions).is_err()
+    {
+        return Err(Error::ResourceUnavailable.into_raw());
+    }
+    if processes != 0 {
+        let ids = targets.iter().filter_map(|target| match target {
+            WaitTarget::Process(id) => Some(*id),
+            _ => None,
+        });
+        if !crate::task::process::register_process_exit_waiters(current, processes, ids) {
+            return Err(Error::ResourceUnavailable.into_raw());
+        }
+    }
+
+    Ok(())
+}
+
+fn subscribe_targets(state: &mut ObjectWaitState) -> Result<(), u64> {
+    let current = state.registrations.thread;
+    for target in state.targets.drain(..) {
+        match target {
+            WaitTarget::Completion(receipt) => {
+                let subscription = receipt
+                    .subscribe(current.as_u64())
+                    .map_err(Error::into_raw)?;
+                state.completion_waiters.extend(subscription);
+            }
+            WaitTarget::MemoryAdmission(admission) => {
+                let endpoint = memory_update::admission_endpoint(&admission);
+                let observation = crate::ipc::lifetime::observe(endpoint, current)?;
+                let waiter = memory_update::AdmissionWaiter::register(admission, current)?;
+                state.admission_waiters.push(waiter);
+                state.endpoint_lifetimes.push(observation);
+            }
+            WaitTarget::Process(_) => {}
+            WaitTarget::IpcEndpoint(endpoint) => {
+                crate::ipc::register_endpoint_waiter(endpoint, current)?;
+                state.registrations.endpoints.push(endpoint);
+            }
+            WaitTarget::Stream(stream) => {
+                let id = crate::syscall::fs::register_stream_waiter(&stream, current)?;
+                state.registrations.streams.push(id);
+            }
+            WaitTarget::Provider(provider) => {
+                let observation =
+                    crate::ipc::lifetime::observe(provider_endpoint(&provider), current)?;
+                state.endpoint_lifetimes.push(observation);
+                provider
+                    .register_waiter(current)
+                    .then_some(())
+                    .ok_or(Error::ResourceUnavailable.into_raw())?;
+                state.registrations.providers.push(provider);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recheck(state: &mut ObjectWaitState) -> Result<bool, u64> {
+    let mut became_ready = false;
+    for (index, item) in state.items.iter_mut().enumerate() {
+        let (_, ready) = wait_item_signal(item, &state.sources[index])?;
+        became_ready |= ready;
+    }
+    Ok(became_ready)
 }

@@ -1,9 +1,8 @@
-//! RAM object Handle adapters.
+//! RAM オブジェクトのハンドル操作。
 use super::*;
 
-/// Bound the time spent holding the process lock while amortizing the
-/// readable-range check. Each page still needs its own resident usercopy.
-/// Return the completed prefix even if backing allocation fails midway.
+/// 読み取り範囲の検証をまとめつつ、プロセスロックの保持時間を制限する。
+/// 常駐ページごとにコピーし、途中で裏付けの確保に失敗しても完了分を返す。
 pub(super) fn try_write_pages(
     memory: &crate::mem::shared_memory::SharedMemory,
     offset: u64,
@@ -16,33 +15,42 @@ pub(super) fn try_write_pages(
     let Some(table) = crate::syscall::current_user_page_table() else {
         return Ok(0);
     };
+    fn copy_pages(
+        memory: &crate::mem::shared_memory::SharedMemory,
+        table: u64,
+        offset: u64,
+        address: u64,
+        bytes: usize,
+    ) -> Result<usize, (usize, mnu_abi::status::Error)> {
+        let mut copied = 0;
+        while copied < bytes {
+            // ファイル範囲はシステムコール側で、コピー元全体の読み取り権限は上で検証済み。
+            let delta = copied as u64;
+            match memory.try_write_resident_page(offset + delta, table, address + delta) {
+                Ok(true) => copied += PAGE_BYTES,
+                Ok(false) => break,
+                Err(error) => return Err((copied, error)),
+            }
+        }
+        Ok(copied)
+    }
+
     let attempt = |bytes: usize| {
         crate::syscall::with_readable_root(table, address, bytes as u64, || {
-            let mut copied = 0;
-            while copied < bytes {
-                // The syscall checked the file extent, and the readable
-                // range check above covered the entire source interval.
-                let delta = copied as u64;
-                match memory.try_write_resident_page(offset + delta, table, address + delta) {
-                    Ok(true) => copied += PAGE_BYTES,
-                    Ok(false) => break,
-                    Err(error) => return Ok(Err((copied, error))),
-                }
-            }
-            Ok(Ok(copied))
+            Ok(copy_pages(memory, table, offset, address, bytes))
         })
     };
     let bytes = (remaining / PAGE_BYTES).min(MAX_PAGES) * PAGE_BYTES;
     match attempt(bytes) {
         Ok(result) => result,
-        // A later mapping can fail admission while this page is readable.
+        // このページを読み取れても、後続のマッピングが拒否される場合がある。
         Err(_) if bytes > PAGE_BYTES => attempt(PAGE_BYTES).unwrap_or(Ok(0)),
         Err(_) => Ok(0),
     }
 }
 
-/// Creates backing owned by the caller, not a view into another process.
-/// Existing Handle duplication and IPC attachment paths enforce attenuation.
+/// 呼び出し元自身が所有する裏付けを作成する。
+/// ハンドル複製と IPC 添付時には既存の処理で権限の拡大を防ぐ。
 pub fn memory_object_create(length: u64, options: u64) -> u64 {
     use mnu_abi::status::Error;
     if options & !mnu_abi::MEMORY_OBJECT_RESIZABLE != 0 {
@@ -85,8 +93,7 @@ pub fn memory_object_create(length: u64, options: u64) -> u64 {
 
 pub fn memory_object_length(raw: u64) -> u64 {
     use mnu_abi::status::Error;
-    // A reader may inspect the extent without receiving mapping authority.
-    // Retain the object and its rights together, before inspecting its backing.
+    // 読み取り権限だけで範囲を確認できる。裏付けを調べる前にオブジェクトと権限を一緒に保持する。
     let (object, rights) = match object_with_rights_native(raw, HandleRights::empty()) {
         Ok(reference) => reference,
         Err(error) => return error.into_raw(),
@@ -104,8 +111,8 @@ pub fn memory_object_length(raw: u64) -> u64 {
 
 pub fn memory_object_resize(raw: u64, length: u64) -> u64 {
     use mnu_abi::status::Error;
-    // Resolve and retain the resource before acquiring the mapping lock. Never
-    // use a foreign PID/FD or hold a caller-table guard across global resize.
+    // マッピングをロックする前に資源を特定し保持する。
+    // 他プロセスの PID/FD は使わず、全体のサイズ変更中に呼び出し元の表をロックしない。
     match object_native(raw, HandleRights::CONTROL) {
         Ok(KernelObject::VmObject(object)) => object
             .resize_memory(length)

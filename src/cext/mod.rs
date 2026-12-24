@@ -12,7 +12,6 @@ use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::convert::TryFrom;
-use core::convert::TryInto;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
@@ -20,11 +19,14 @@ use crate::task::ResourceLimits;
 
 pub mod disk;
 mod package;
+mod sections;
+
+use sections::{apply_relocations, find_symbol_runtime_addr};
 mod provider;
 
 use package::parse_cext;
-pub use provider::CextKind;
 use provider::provider_kind;
+pub use provider::CextKind;
 
 const MCX_CEXT_ABI: u16 = 4;
 const MCX_LOG_ERROR: u32 = 0;
@@ -238,7 +240,8 @@ fn register_provider(kind: CextKind, init_addr: u64, version: u16) -> bool {
 }
 
 fn load_boot_modules() -> bool {
-    let Ok(module) = mnu_abi::boot_module::decode(crate::init::boot_data::boot_module_bytes()) else {
+    let Ok(module) = mnu_abi::boot_module::decode(crate::init::boot_data::boot_module_bytes())
+    else {
         crate::util::log::release_boot_marker(format_args!("cext: invalid boot module"));
         return false;
     };
@@ -246,51 +249,48 @@ fn load_boot_modules() -> bool {
         crate::util::log::release_boot_marker(format_args!("cext: invalid native module index"));
         return false;
     };
+
     let mut loaded = false;
     for index in 0..entries.len() {
         let entry = entries.get(index).unwrap();
         let Some(kind) = provider_kind(entry.adapter) else {
             return false;
         };
-        let Some(meta) = parse_cext(entry.bytes) else {
-            crate::warn!("cext: invalid selected module {}", index);
-            if entry.required {
-                return false;
-            }
-            continue;
-        };
-        let Some(mut module) = load_elf_symbol(&meta.elf, "mnu_module_init") else {
-            crate::warn!("cext: init symbol not found in selected module {}", index);
-            crate::util::log::release_boot_marker(format_args!(
-                "cext: init symbol missing {}",
-                index
-            ));
-            if entry.required {
-                return false;
-            }
-            continue;
-        };
-        if register_provider(kind, module.address, meta.module_version) {
-            loaded = true;
-            module.keep_mapped();
-            load_cext(&meta.name, kind, None);
-            crate::info!("cext: loaded module {} v{}", meta.name, meta.module_version);
-            crate::util::log::release_boot_marker(format_args!(
-                "cext: loaded bundle {}",
-                meta.name
-            ));
-        } else {
-            crate::warn!("cext: module init failed for {}", meta.name);
-            crate::util::log::release_boot_marker(format_args!(
-                "cext: module init failed {}",
-                meta.name
-            ));
-            if entry.required {
-                return false;
-            }
+
+        let success = load_boot_module(index, kind, entry.bytes);
+        if !success && entry.required {
+            return false;
         }
+        loaded |= success;
     }
     loaded
+}
+
+fn load_boot_module(index: usize, kind: CextKind, bytes: &[u8]) -> bool {
+    let Some(meta) = parse_cext(bytes) else {
+        crate::warn!("cext: invalid selected module {}", index);
+        return false;
+    };
+    let Some(mut module) = load_elf_symbol(&meta.elf, "mnu_module_init") else {
+        crate::warn!("cext: init symbol not found in selected module {}", index);
+        crate::util::log::release_boot_marker(format_args!("cext: init symbol missing {}", index));
+        return false;
+    };
+
+    if !register_provider(kind, module.address, meta.module_version) {
+        crate::warn!("cext: module init failed for {}", meta.name);
+        crate::util::log::release_boot_marker(format_args!(
+            "cext: module init failed {}",
+            meta.name
+        ));
+        return false;
+    }
+
+    module.keep_mapped();
+    load_cext(&meta.name, kind, None);
+    crate::info!("cext: loaded module {} v{}", meta.name, meta.module_version);
+    crate::util::log::release_boot_marker(format_args!("cext: loaded bundle {}", meta.name));
+    true
 }
 
 #[inline]
@@ -389,11 +389,6 @@ fn load_elf_symbol(elf: &[u8], symbol_name: &str) -> Option<LoadedSymbol> {
 }
 
 const PT_LOAD: u32 = 1;
-const SHT_SYMTAB: u32 = 2;
-const SHT_DYNSYM: u32 = 11;
-const SHF_ALLOC: u64 = 0x2;
-const SHT_RELA: u32 = 4;
-const R_X86_64_RELATIVE: u32 = 8;
 const ET_DYN: u16 = 3;
 const CEXT_LOAD_VADDR_MIN: u64 = 0x0000_6000_0000_0000;
 const CEXT_LOAD_VADDR_MAX: u64 = 0x0000_7FFF_FFFF_FFFF;
@@ -504,133 +499,6 @@ fn finalize_loaded_elf(loaded: &LoadedElf) -> Option<()> {
         .ok()?;
     }
     Some(())
-}
-
-fn apply_relocations(
-    elf: &[u8],
-    eh: &crate::elf::Elf64Ehdr,
-    base: u64,
-    min_vaddr: u64,
-    max_vaddr: u64,
-) -> Option<()> {
-    let shoff = eh.e_shoff as usize;
-    let shentsz = eh.e_shentsize as usize;
-    let shnum = eh.e_shnum as usize;
-    if shoff == 0 || shentsz == 0 || shnum == 0 {
-        return Some(());
-    }
-    if shoff.checked_add(shentsz.checked_mul(shnum)?)? > elf.len() {
-        return None;
-    }
-
-    for i in 0..shnum {
-        let sh_off = shoff + i * shentsz;
-        let sh_type = read_u32(elf, sh_off + 4)?;
-        let sh_flags = read_u64(elf, sh_off + 8)?;
-        if sh_type != SHT_RELA || (sh_flags & SHF_ALLOC) == 0 {
-            continue;
-        }
-        let rela_off = usize::try_from(read_u64(elf, sh_off + 24)?).ok()?;
-        let rela_size = usize::try_from(read_u64(elf, sh_off + 32)?).ok()?;
-        let rela_entsize = usize::try_from(read_u64(elf, sh_off + 56)?).ok()?;
-        if rela_entsize == 0 || rela_entsize < 24 || rela_size % rela_entsize != 0 {
-            return None;
-        }
-        let rela_end = rela_off.checked_add(rela_size)?;
-        if rela_end > elf.len() {
-            return None;
-        }
-        let count = rela_size / rela_entsize;
-        for r in 0..count {
-            let ent = rela_off + r * rela_entsize;
-            let r_offset = read_u64(elf, ent)?;
-            let r_info = read_u64(elf, ent + 8)?;
-            let r_addend = i64::from_le_bytes(elf.get(ent + 16..ent + 24)?.try_into().ok()?);
-            let r_type = (r_info & 0xffff_ffff) as u32;
-            if r_type != R_X86_64_RELATIVE {
-                continue;
-            }
-            let reloc_vaddr = r_offset;
-            let reloc_end = reloc_vaddr.checked_add(8)?;
-            if reloc_vaddr < min_vaddr || reloc_end > max_vaddr {
-                return None;
-            }
-            let dst = base.checked_add(reloc_vaddr.checked_sub(min_vaddr)?)? as *mut u64;
-            let value_i128 = base as i128 + r_addend as i128 - min_vaddr as i128;
-            if value_i128 < 0 || value_i128 > u64::MAX as i128 {
-                return None;
-            }
-            let value = value_i128 as u64;
-            unsafe {
-                core::ptr::write_unaligned(dst, value);
-            }
-        }
-    }
-
-    Some(())
-}
-
-fn find_symbol_runtime_addr(
-    elf: &[u8],
-    eh: &crate::elf::Elf64Ehdr,
-    symbol_name: &str,
-    base: u64,
-    min_vaddr: u64,
-) -> Option<u64> {
-    let shoff = eh.e_shoff as usize;
-    let shentsz = eh.e_shentsize as usize;
-    let shnum = eh.e_shnum as usize;
-    if shoff == 0 || shentsz == 0 || shnum == 0 {
-        return None;
-    }
-
-    for si in 0..shnum {
-        let sh_off = shoff + si * shentsz;
-        let sh_type = read_u32(elf, sh_off + 4)?;
-        if sh_type != SHT_SYMTAB && sh_type != SHT_DYNSYM {
-            continue;
-        }
-        let symtab_offset = usize::try_from(read_u64(elf, sh_off + 24)?).ok()?;
-        let symtab_size = usize::try_from(read_u64(elf, sh_off + 32)?).ok()?;
-        let sh_link = read_u32(elf, sh_off + 40)? as usize;
-        let symtab_entsize = usize::try_from(read_u64(elf, sh_off + 56)?).ok()?;
-        if symtab_entsize < 24 || symtab_size == 0 {
-            continue;
-        }
-        if sh_link >= shnum {
-            continue;
-        }
-        let link_sh_off = shoff + sh_link * shentsz;
-        let strtab_offset = usize::try_from(read_u64(elf, link_sh_off + 24)?).ok()?;
-        let strtab_size = usize::try_from(read_u64(elf, link_sh_off + 32)?).ok()?;
-        let nsyms = symtab_size / symtab_entsize;
-        for i_sym in 0..nsyms {
-            let sym_off = symtab_offset + i_sym * symtab_entsize;
-            let st_name = read_u32(elf, sym_off)? as usize;
-            let st_value = read_u64(elf, sym_off + 8)?;
-            if st_name >= strtab_size {
-                continue;
-            }
-            let name_off = strtab_offset + st_name;
-            if name_off >= elf.len() {
-                continue;
-            }
-            let mut end = name_off;
-            while end < elf.len() && elf[end] != 0 {
-                end += 1;
-            }
-            let Ok(name_str) = core::str::from_utf8(&elf[name_off..end]) else {
-                continue;
-            };
-            if name_str == symbol_name {
-                if base == 0 {
-                    return Some(st_value);
-                }
-                return base.checked_add(st_value.checked_sub(min_vaddr)?);
-            }
-        }
-    }
-    None
 }
 
 #[inline]

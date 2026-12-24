@@ -1,4 +1,4 @@
-//! x86 SYSCALL and int 0x80 adapters to the shared native dispatcher.
+//! x86 の SYSCALL と int 0x80 を共通ディスパッチャーに接続する。
 use crate::syscall::{syscall_entry, upcall};
 
 pub use crate::cpu::context::SavedSyscallFrame;
@@ -26,23 +26,23 @@ pub extern "sysv64" fn save_user_context_for_fork(frame: *const SavedSyscallFram
 
 /// システムコール割り込みハンドラ (int 0x80) - アセンブリラッパー
 ///
-/// # Safety
+/// # 安全条件
 /// CPU が int 0x80 入口規約どおりのスタック/レジスタ状態でこの関数へ入ることを前提とする。
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall_interrupt_handler() {
     core::arch::naked_asm!(
         // すべてのレジスタを保存（システムコール引数を含む）
-        "push rax",      // syscall number
+        "push rax",      // システムコール番号
         "push rcx",
-        "push rdx",      // arg2
+        "push rdx",      // 引数 2
         "push rbx",
         "push rbp",
-        "push rsi",      // arg1
-        "push rdi",      // arg0
-        "push r8",       // arg4
+        "push rsi",      // 引数 1
+        "push rdi",      // 引数 0
+        "push r8",       // 引数 4
         "push r9",
-        "push r10",      // arg3
+        "push r10",      // 引数 3
         "push r11",
         "push r12",
         "push r13",
@@ -119,8 +119,7 @@ extern "sysv64" fn syscall_interrupt_handler_rust(kstack: *mut u64) -> u64 {
         ],
     );
 
-    // The assembly owns 15 saved GPRs followed by the five-word user IRET
-    // frame. Publish dispatch's result before upcall delivery/restoration.
+    // アセンブリが保存した汎用レジスタ 15 個の後にユーザー IRET の 5 ワードが続く。アップコール配送・復元の前に処理結果を公開する。
     frame.gprs.rax = ret;
     upcall::prepare_interrupt_return(frame);
     let ret = frame.gprs.rax;
@@ -136,7 +135,7 @@ extern "sysv64" fn syscall_interrupt_handler_rust(kstack: *mut u64) -> u64 {
     ret
 }
 
-/// x86 entry has selected the privileged root before common dispatch.
+/// x86 入口では共通処理の前に特権ルートを選択済み。
 extern "C" fn syscall_handler_rust(
     num: u64,
     arg0: u64,

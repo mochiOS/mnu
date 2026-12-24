@@ -1,5 +1,5 @@
-//! Full-register page-fault entry. The CPU error word is kept separate from
-//! the 15 saved GPRs and five-word IRET frame; no user pointer is dereferenced.
+//! 全レジスタを保存するページフォルト入口。CPU のエラー値は汎用レジスタ 15 個と IRET の 5 ワードから分離する。
+//! ユーザーポインタは参照しない。
 
 #[unsafe(naked)]
 pub(super) unsafe extern "C" fn entry() {
@@ -16,14 +16,14 @@ pub(super) unsafe extern "C" fn entry() {
         "pop r15", "pop r14", "pop r13", "pop r12", "pop r11",
         "pop r10", "pop r9", "pop r8", "pop rdi", "pop rsi",
         "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax",
-        "add rsp, 8", // CPU error word, not part of IRET's frame.
+        "add rsp, 8", // IRET フレームに含まれない CPU エラー値を飛ばす。
         "iretq",
         handle = sym handle,
     );
 }
 
 extern "sysv64" fn handle(raw: *mut crate::cpu::context::PageFaultFrame) {
-    // This pointer comes only from the assembly entry's current kernel stack.
+    // アセンブリ入口が現在のカーネルスタック上のポインタだけを渡す。
     let raw = unsafe { &mut *raw };
     let entered = crate::syscall::syscall_entry::kpti_enter_for_trap(raw.iret.cs & 3 == 3);
     let stack = x86_64::structures::idt::InterruptStackFrame::new(

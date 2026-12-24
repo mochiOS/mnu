@@ -1,6 +1,6 @@
-//! Shared ELF64 parsing used by executable and CExt loading.
+//! 実行ファイルと CExt の読み込みで共有する ELF64 解析処理。
 //!
-//! User image construction and relocation live in `syscall::exec::image`.
+//! ユーザーイメージの構築と再配置は syscall::exec::image が担う。
 
 pub mod loader;
 

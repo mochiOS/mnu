@@ -1,5 +1,5 @@
-//! Permission-only journals: allocate and validate before touching any PTE.
-//! COW storage is materialized by its eventual write fault, never by mprotect.
+//! 権限変更に必要な確保と検査をページ表の編集前に済ませる。
+//! 共有中の専用ページは権限変更時には複製せず、実際の書き込み例外で複製する。
 use super::{PageTableEntry, PageTableFlags as Flags, Result, TableEdit};
 use core::{marker::PhantomData, ptr::NonNull};
 
@@ -29,47 +29,62 @@ impl<'owner> TableEdit<'owner> {
         let _smap = crate::cpu::SmapSmepGuard::new();
         Ok(
             super::with_user_leaf_entry_mut(self.table(), address, |entry| {
-                let before = entry.flags();
-                if entry.is_unused() || !before.contains(Flags::USER_ACCESSIBLE) {
-                    return None;
-                }
-                let mut after = before;
-                after.remove(Flags::PRESENT | Flags::WRITABLE | Flags::NO_EXECUTE);
-                if present {
-                    after.insert(Flags::PRESENT);
-                    // Write permission authorizes a future COW fault. Publishing
-                    // RW on the shared frame would bypass private-copy isolation.
-                    if writable && !before.contains(super::COPY_ON_WRITE) {
-                        after.insert(Flags::WRITABLE);
-                    }
-                }
-                if !present || !executable {
-                    after.insert(Flags::NO_EXECUTE);
-                }
-                after = Flags::from_bits_retain(super::super::cow_access::with_write_access(
-                    after.bits(),
-                    writable,
-                ));
-                Some(PreparedProtection {
-                    entry: NonNull::from(entry),
-                    table: self.table(),
-                    address,
-                    before,
-                    after,
-                    applied: false,
-                    _owner: PhantomData,
-                })
+                self.prepare_entry(entry, address, present, writable, executable)
             })
             .flatten(),
         )
     }
 }
+
+fn protection_flags(before: Flags, present: bool, writable: bool, executable: bool) -> Flags {
+    let mut after = before;
+    after.remove(Flags::PRESENT | Flags::WRITABLE | Flags::NO_EXECUTE);
+    if present {
+        after.insert(Flags::PRESENT);
+    }
+    // 共有フレームには直接書き込ませず、次の書き込み時に複製する。
+    if present && writable && !before.contains(super::COPY_ON_WRITE) {
+        after.insert(Flags::WRITABLE);
+    }
+    if !present || !executable {
+        after.insert(Flags::NO_EXECUTE);
+    }
+    Flags::from_bits_retain(super::super::cow_access::with_write_access(
+        after.bits(),
+        writable,
+    ))
+}
+
+impl<'owner> TableEdit<'owner> {
+    fn prepare_entry(
+        &self,
+        entry: &mut PageTableEntry,
+        address: u64,
+        present: bool,
+        writable: bool,
+        executable: bool,
+    ) -> Option<PreparedProtection<'owner>> {
+        let before = entry.flags();
+        if entry.is_unused() || !before.contains(Flags::USER_ACCESSIBLE) {
+            return None;
+        }
+        Some(PreparedProtection {
+            entry: NonNull::from(entry),
+            table: self.table(),
+            address,
+            before,
+            after: protection_flags(before, present, writable, executable),
+            applied: false,
+            _owner: PhantomData,
+        })
+    }
+}
+
 impl PreparedProtection<'_> {
     fn write(&mut self, flags: Flags) {
         #[cfg(not(target_arch = "x86_64"))]
         let _smap = crate::cpu::SmapSmepGuard::new();
-        // SAFETY: TableEdit tied this journal to root retention and VM writer
-        // exclusion. No leaf pointer outlives that scope; no frame is replaced.
+        // 編集中はルートを保持し他の変更を排除する。末端へのポインターはその範囲だけで使い、フレームを置換しない。
         let entry = unsafe { self.entry.as_mut() };
         let old = entry.flags();
         let hardware = old & (Flags::ACCESSED | Flags::DIRTY);

@@ -1,8 +1,6 @@
-//! Same-size slots backed by aligned blocks from the existing heap. Metadata
-//! lives outside the allocation, including the list of non-full slabs. Each
-//! list link is an index plus one, so the empty table is all zeroes.
-//! One descriptor per bucket bounds the footprint. Colliding addresses go
-//! through first-fit, with the full base offset checked again on release.
+//! ヒープ上で境界を揃えた領域を同じ大きさの枠に分割する。
+//! 空きのあるスラブの一覧を含む管理情報は領域外に置く。リンクは添字に 1 を加え、0 を空とする。
+//! 各バケットに管理情報を一つだけ置く。衝突時は通常の割り当てを使い、解放時にも先頭位置を照合する。
 use core::alloc::Layout;
 
 pub(super) const BYTES: usize = 16 * 1024;
@@ -83,7 +81,7 @@ impl<const N: usize> Slabs<N> {
         self.table[i].prev = 0;
     }
 
-    // Offsets are relative to the aligned beginning of the kernel heap.
+    // 位置は境界を揃えたカーネルヒープの先頭から数える。
     pub(super) fn take(&mut self, layout: Layout) -> Option<usize> {
         if !eligible(layout) {
             return None;
@@ -102,8 +100,7 @@ impl<const N: usize> Slabs<N> {
         Some(base + slot * layout.size())
     }
 
-    /// Transfer ownership only on success. Assign slot zero to this caller
-    /// even if another CPU populated the class while we acquired the slab.
+    /// 成功時だけ所有権を移す。他の CPU が同じサイズのスラブを追加していても先頭の枠を呼び出し元に割り当てる。
     pub(super) fn register(&mut self, offset: usize, layout: Layout) -> bool {
         let i = (offset / BYTES) % N;
         if !eligible(layout) || offset % BYTES != 0 || self.table[i].class != 0 {
@@ -113,16 +110,14 @@ impl<const N: usize> Slabs<N> {
         slab.class = (layout.size() / ALIGN) as u16;
         slab.base = offset;
         slab.used = 1;
-        // Lowest free bit first. Tail bits past the final whole slot are
-        // unreachable because the slab is unlinked as soon as it is full.
+        // 下位の空きビットから使う。満杯の時点で一覧から外すため末尾の余りは割り当てない。
         slab.free = [u64::MAX; 4];
         slab.free[0] &= !1;
         self.link(i);
         true
     }
 
-    /// Only post-quarantine blocks can be released. Empty slabs immediately
-    /// return to the coalescing heap as one allocation.
+    /// 隔離を終えた枠だけを解放する。空のスラブは直ちに一つの領域としてヒープに返す。
     pub(super) fn release(&mut self, offset: usize, layout: Layout) -> Release {
         let i = (offset / BYTES) % N;
         let slab = &mut self.table[i];
@@ -198,34 +193,47 @@ mod tests {
     #[test]
     fn only_return_the_last_slot_to_first_fit() {
         for size in (64..=1152).step_by(16) {
-            let mut slabs = Slabs::<4>::new();
-            let key = layout(size);
-            // Fill completely, then free in a different order to exercise
-            // unlinking the tail, the middle, and the head.
-            for i in 0..4 {
-                let base = BYTES * i;
-                assert!(slabs.register(base, key));
-                for n in 1..BYTES / size {
-                    assert_eq!(slabs.take(key), Some(base + n * size));
-                }
-                assert_eq!(slabs.take(key), None);
-            }
-            for i in 0..4 {
-                let base = BYTES * i;
-                assert_eq!(slabs.release(base, key), Release::Occupied);
-                assert_eq!(slabs.take(key), Some(base));
-                assert_eq!(slabs.release(base, key), Release::Occupied);
-            }
-            for i in [1, 0, 3, 2] {
-                let base = BYTES * i;
-                for n in 1..BYTES / size - 1 {
-                    assert_eq!(slabs.release(base + n * size, key), Release::Occupied);
-                }
-                let last = base + (BYTES / size - 1) * size;
-                assert_eq!(slabs.release(last, key), Release::Empty(base));
-            }
-            assert_eq!(slabs.take(key), None);
+            exercise_slab(size);
         }
+    }
+
+    fn exercise_slab(size: usize) {
+        let mut slabs = Slabs::<4>::new();
+        let key = layout(size);
+        // 全枠を埋めてから順序を変えて解放し、末尾、中間、先頭の取り外しを検査する。
+        for i in 0..4 {
+            fill_slab(&mut slabs, i, size);
+        }
+        for i in 0..4 {
+            let base = BYTES * i;
+            assert_eq!(slabs.release(base, key), Release::Occupied);
+            assert_eq!(slabs.take(key), Some(base));
+            assert_eq!(slabs.release(base, key), Release::Occupied);
+        }
+        for i in [1, 0, 3, 2] {
+            release_slab(&mut slabs, i, size);
+        }
+        assert_eq!(slabs.take(key), None);
+    }
+
+    fn fill_slab(slabs: &mut Slabs<4>, i: usize, size: usize) {
+        let key = layout(size);
+        let base = BYTES * i;
+        assert!(slabs.register(base, key));
+        for n in 1..BYTES / size {
+            assert_eq!(slabs.take(key), Some(base + n * size));
+        }
+        assert_eq!(slabs.take(key), None);
+    }
+
+    fn release_slab(slabs: &mut Slabs<4>, i: usize, size: usize) {
+        let key = layout(size);
+        let base = BYTES * i;
+        for n in 1..BYTES / size - 1 {
+            assert_eq!(slabs.release(base + n * size, key), Release::Occupied);
+        }
+        let last = base + (BYTES / size - 1) * size;
+        assert_eq!(slabs.release(last, key), Release::Empty(base));
     }
 
     #[test]
@@ -243,40 +251,58 @@ mod tests {
             } else {
                 round - 100_000
             };
-            if let Some((offset, size)) = slots[idx].take() {
-                let first: usize = offset / ALIGN;
-                let range = &mut live[first..first + size / ALIGN];
-                assert!(range.iter().all(|&b| b));
-                range.fill(false);
-                let i = offset / BYTES;
-                owners[i] -= 1;
-                let expected = if owners[i] == 0 {
-                    Release::Empty(i * BYTES)
-                } else {
-                    Release::Occupied
-                };
-                assert_eq!(slabs.release(offset, layout(size)), expected);
-            } else if round < 100_000 {
-                let size = [80, 96, 112, 176, 272, 592, 1104][(state >> 15) as usize % 7];
-                let key = layout(size);
-                let offset = if let Some(offset) = slabs.take(key) {
-                    offset
-                } else if let Some(i) = owners.iter().position(|&n| n == 0) {
-                    assert!(slabs.register(i * BYTES, key));
-                    i * BYTES
-                } else {
-                    continue;
-                };
-                assert!(offset % BYTES + size <= BYTES);
-                let first = offset / ALIGN;
-                let range = &mut live[first..first + size / ALIGN];
-                assert!(range.iter().all(|&b| !b));
-                range.fill(true);
-                owners[offset / BYTES] += 1;
-                slots[idx] = Some((offset, size));
-            }
+            churn_slot(
+                &mut slabs,
+                &mut owners,
+                &mut live,
+                &mut slots[idx],
+                round,
+                state,
+            );
         }
         assert!(owners.iter().all(|&n| n == 0));
         assert!(slabs.heads.iter().all(|&head| head == 0));
+    }
+
+    fn churn_slot<const N: usize>(
+        slabs: &mut Slabs<N>,
+        owners: &mut [usize; N],
+        live: &mut [bool],
+        slot: &mut Option<(usize, usize)>,
+        round: usize,
+        state: u32,
+    ) {
+        if let Some((offset, size)) = slot.take() {
+            let first: usize = offset / ALIGN;
+            let range = &mut live[first..first + size / ALIGN];
+            assert!(range.iter().all(|&b| b));
+            range.fill(false);
+            let i = offset / BYTES;
+            owners[i] -= 1;
+            let expected = if owners[i] == 0 {
+                Release::Empty(i * BYTES)
+            } else {
+                Release::Occupied
+            };
+            assert_eq!(slabs.release(offset, layout(size)), expected);
+        } else if round < 100_000 {
+            let size = [80, 96, 112, 176, 272, 592, 1104][(state >> 15) as usize % 7];
+            let key = layout(size);
+            let offset = if let Some(offset) = slabs.take(key) {
+                offset
+            } else if let Some(i) = owners.iter().position(|&n| n == 0) {
+                assert!(slabs.register(i * BYTES, key));
+                i * BYTES
+            } else {
+                return;
+            };
+            assert!(offset % BYTES + size <= BYTES);
+            let first = offset / ALIGN;
+            let range = &mut live[first..first + size / ALIGN];
+            assert!(range.iter().all(|&b| !b));
+            range.fill(true);
+            owners[offset / BYTES] += 1;
+            *slot = Some((offset, size));
+        }
     }
 }

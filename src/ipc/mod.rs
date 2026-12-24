@@ -13,7 +13,7 @@ pub(crate) use message_cache::{allocate_message, release_message};
 pub(crate) mod lifetime;
 pub(crate) mod provider;
 
-use crate::task::{HandleRights, KernelObject, ObjectHandle, ObjectHandleEntry};
+use crate::task::{HandleRights, ObjectHandle, ObjectHandleEntry};
 
 pub(crate) const MAX_THREADS: usize = crate::task::ThreadQueue::MAX_THREADS;
 pub(crate) const MAILBOX_CAP: usize = 64;
@@ -150,22 +150,21 @@ pub(crate) fn endpoint_rights_for_thread(thread_id: u64) -> EndpointRights {
 
 pub(crate) fn endpoint_handle_for_thread(thread_id: u64) -> Option<u64> {
     let endpoint = endpoint_for_thread(thread_id)?;
-    let handle = with_default_endpoints_mut(|defaults| defaults.get(&endpoint.generation).copied());
-    let Some(handle) = handle else {
-        return None;
-    };
+    let handle =
+        with_default_endpoints_mut(|defaults| defaults.get(&endpoint.generation).copied())?;
     if endpoint_record_from_handle(handle)
         .is_some_and(|record| record_matches_endpoint(&record, endpoint))
     {
-        Some(handle)
-    } else {
-        with_default_endpoints_mut(|defaults| {
-            if defaults.get(&endpoint.generation).copied() == Some(handle) {
-                defaults.remove(&endpoint.generation);
-            }
-        });
-        None
+        return Some(handle);
     }
+
+    // 再取得したロックの下で、並行して登録された新しいハンドルを消さないよう照合する。
+    with_default_endpoints_mut(|defaults| {
+        if defaults.get(&endpoint.generation).copied() == Some(handle) {
+            defaults.remove(&endpoint.generation);
+        }
+    });
+    None
 }
 
 pub(crate) fn ensure_endpoint_for_thread(thread_id: u64) -> Option<u64> {
@@ -177,13 +176,14 @@ pub(crate) fn ensure_endpoint_for_thread(thread_id: u64) -> Option<u64> {
         if !endpoint_is_valid(endpoint) {
             return None;
         }
-        if let Some(handle) = defaults.get(&endpoint.generation).copied() {
-            if endpoint_record_from_handle(handle)
+        let existing = defaults.get(&endpoint.generation).copied();
+        if let Some(handle) = existing.filter(|handle| {
+            endpoint_record_from_handle(*handle)
                 .is_some_and(|record| record_matches_endpoint(&record, endpoint))
-            {
-                return Some(handle);
-            }
+        }) {
+            return Some(handle);
         }
+
         let handle = NEXT_ENDPOINT_HANDLE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 (next <= ENDPOINT_HANDLE_LIMIT).then(|| next + 1)
@@ -274,10 +274,11 @@ pub(crate) fn remove_endpoint_waiter(endpoint: IpcEndpoint, waiter: crate::task:
         return;
     }
     let mut mailboxes = lock_mailboxes();
-    if let Some(mailbox) = mailboxes.get_mut(endpoint.slot as usize) {
-        if mailbox.waiter == waiter.as_u64() {
-            mailbox.waiter = 0;
-        }
+    let Some(mailbox) = mailboxes.get_mut(endpoint.slot as usize) else {
+        return;
+    };
+    if mailbox.waiter == waiter.as_u64() {
+        mailbox.waiter = 0;
     }
 }
 
@@ -561,11 +562,9 @@ impl Mailbox {
             self.quarantine("ipc mailbox free list corrupted: free_count overflow");
             return None;
         }
-        for i in 0..self.free_count {
-            if self.free[i] as usize == idx {
-                self.quarantine("ipc mailbox free list corrupted: double free");
-                return None;
-            }
+        if self.free[..self.free_count].contains(&(idx as u8)) {
+            self.quarantine("ipc mailbox free list corrupted: double free");
+            return None;
         }
 
         let Some(message) = self.slots[idx].take() else {
@@ -620,33 +619,39 @@ impl Mailbox {
             self.quarantine("ipc mailbox count exceeds capacity during retirement");
             return retired;
         }
-        let count = self.count;
-        for output in retired.iter_mut().take(count) {
-            let Some(slot) = self.dequeue_slot() else {
+        for output in retired.iter_mut().take(self.count) {
+            let Ok(message) = self.retire_next_message(endpoint) else {
                 break;
             };
-            let Some(message) = self.slots.get(slot).and_then(Option::as_ref) else {
-                self.quarantine("ipc mailbox retirement points to an empty slot");
-                break;
-            };
-            if message.to == endpoint.thread_id
-                && message.to_slot == endpoint.slot
-                && message.to_generation == endpoint.generation
-            {
-                *output = self.take_slot(slot);
-                if output.is_none() {
-                    break;
-                }
-            } else if self.enqueue_slot(slot).is_err() {
-                self.quarantine("ipc mailbox retirement could not preserve queue");
-                break;
-            }
+            *output = message;
         }
+
         if self.reply_owner == Some((endpoint.thread_id, endpoint.generation)) {
             self.reply_targets.clear();
             self.reply_owner = None;
         }
         retired
+    }
+
+    /// 対象外ならキューの末尾に戻す。キューの破損時は走査を打ち切る。
+    fn retire_next_message(&mut self, endpoint: IpcEndpoint) -> Result<Option<Box<Message>>, ()> {
+        let slot = self.dequeue_slot().ok_or(())?;
+        let Some(message) = self.slots.get(slot).and_then(Option::as_ref) else {
+            self.quarantine("ipc mailbox retirement points to an empty slot");
+            return Err(());
+        };
+        if message.to == endpoint.thread_id
+            && message.to_slot == endpoint.slot
+            && message.to_generation == endpoint.generation
+        {
+            return self.take_slot(slot).map(Some).ok_or(());
+        }
+
+        if self.enqueue_slot(slot).is_err() {
+            self.quarantine("ipc mailbox retirement could not preserve queue");
+            return Err(());
+        }
+        Ok(None)
     }
 
     pub(crate) fn push_message(
@@ -724,25 +729,28 @@ impl Mailbox {
             let copy_len = core::cmp::min(msg.len, output.len());
             output[..copy_len].copy_from_slice(&msg.data[..copy_len]);
             let from = msg.from;
-            // 指定された応答だけを取り出す。走査中に先頭部分を末尾に回すと通知の順序が崩れる。
-            if offset == 0 {
-                self.dequeue_slot()?;
-            } else {
-                for position in offset..self.count - 1 {
-                    let index = (self.head + position) % MAILBOX_CAP;
-                    let next = (index + 1) % MAILBOX_CAP;
-                    self.queue[index] = self.queue[next];
-                }
-                self.tail = (self.tail + MAILBOX_CAP - 1) % MAILBOX_CAP;
-                self.count -= 1;
-            }
-            if !self.free_slot(slot_idx) {
-                return None;
-            }
+            self.remove_reply_slot(offset, slot_idx)?;
             record_ipc_copy(copy_len);
             return Some((from, copy_len));
         }
         None
+    }
+
+    /// 指定された応答だけを取り出す。先頭部分を末尾に回すと通知の順序が崩れる。
+    fn remove_reply_slot(&mut self, offset: usize, slot_idx: usize) -> Option<()> {
+        if offset == 0 {
+            self.dequeue_slot()?;
+            return self.free_slot(slot_idx).then_some(());
+        }
+
+        for position in offset..self.count - 1 {
+            let index = (self.head + position) % MAILBOX_CAP;
+            let next = (index + 1) % MAILBOX_CAP;
+            self.queue[index] = self.queue[next];
+        }
+        self.tail = (self.tail + MAILBOX_CAP - 1) % MAILBOX_CAP;
+        self.count -= 1;
+        self.free_slot(slot_idx).then_some(())
     }
 
     /// メッセージを積んだ後、待機中スレッドがいれば返して登録を消す
@@ -779,12 +787,12 @@ pub(crate) fn replace_thread_image_endpoint(
     {
         // 現在のスレッドはイメージ置換中なので、新しい受信待ちをまだ登録していない。
         // 遅れて実行される一般の破棄処理では、変化しないスレッド ID だけからこの状態を判断できない。
-        {
-            let mut boxes = lock_mailboxes();
-            if boxes[slot].waiter == thread.as_u64() {
-                boxes[slot].waiter = 0;
-            }
+        let mut boxes = lock_mailboxes();
+        if boxes[slot].waiter == thread.as_u64() {
+            boxes[slot].waiter = 0;
         }
+        drop(boxes);
+
         retire_endpoint(IpcEndpoint {
             thread_id: thread.as_u64(),
             slot: slot as u16,
@@ -797,30 +805,32 @@ pub(crate) fn replace_thread_image_endpoint(
 /// 呼び出し元は終了を公開し、スレッドキューのロックを解放済み。
 /// 宛先を厳密に照合するため、スロットの再利用後でも旧世代だけを破棄できる。
 pub(crate) fn retire_endpoint(endpoint: IpcEndpoint) {
-    if (endpoint.slot as usize) < MAX_THREADS {
-        let retired = {
-            let mut boxes = lock_mailboxes();
-            for mailbox in boxes.iter_mut() {
-                mailbox
-                    .reply_targets
-                    .retain(|target| target.source != endpoint);
-            }
-            let mailbox = &mut boxes[endpoint.slot as usize];
-            let retired = mailbox.retire_destination(endpoint);
-            let current = crate::task::ipc_slot_index_and_generation_by_u64(endpoint.thread_id);
-            if mailbox.waiter == endpoint.thread_id
-                && current.is_none_or(|(slot, generation)| {
-                    slot == endpoint.slot as usize && generation == endpoint.generation
-                })
-            {
-                mailbox.waiter = 0;
-            }
-            retired
-        };
-        retire_endpoint_records(endpoint);
-        for message in retired.into_iter().flatten() {
-            release_message(message);
-        }
+    if endpoint.slot as usize >= MAX_THREADS {
+        lifetime::retire(endpoint);
+        return;
+    }
+
+    let mut boxes = lock_mailboxes();
+    for mailbox in boxes.iter_mut() {
+        mailbox
+            .reply_targets
+            .retain(|target| target.source != endpoint);
+    }
+    let mailbox = &mut boxes[endpoint.slot as usize];
+    let retired = mailbox.retire_destination(endpoint);
+    let current = crate::task::ipc_slot_index_and_generation_by_u64(endpoint.thread_id);
+    if mailbox.waiter == endpoint.thread_id
+        && current.is_none_or(|(slot, generation)| {
+            slot == endpoint.slot as usize && generation == endpoint.generation
+        })
+    {
+        mailbox.waiter = 0;
+    }
+    drop(boxes);
+
+    retire_endpoint_records(endpoint);
+    for message in retired.into_iter().flatten() {
+        release_message(message);
     }
     lifetime::retire(endpoint);
 }
@@ -842,37 +852,40 @@ pub fn send_from_kernel(dest_thread_id: u64, data: &[u8]) -> bool {
     let sender = crate::task::current_thread_id()
         .and_then(|t| ensure_endpoint_for_thread(t.as_u64()))
         .unwrap_or(0);
-    lock_mailboxes().get_mut(idx).map_or(false, |mb| {
-        if !endpoint_is_valid(IpcEndpoint {
-            thread_id: dest_thread_id,
-            slot: idx as u16,
-            generation: dest_generation,
-        }) {
-            return false;
-        }
-        if mb
-            .push_message(
-                sender,
-                dest_thread_id,
-                idx as u16,
-                dest_generation,
-                data,
-                false,
-                false,
-                0,
-                0,
-            )
-            .is_ok()
-        {
-            let waiter = mb.take_waiter();
-            if waiter != 0 {
-                crate::task::wake_registered_waiter(crate::task::ThreadId::from_u64(waiter));
-            }
-            true
-        } else {
-            false
-        }
-    })
+    let mut boxes = lock_mailboxes();
+    let Some(mailbox) = boxes.get_mut(idx) else {
+        return false;
+    };
+    let endpoint = IpcEndpoint {
+        thread_id: dest_thread_id,
+        slot: idx as u16,
+        generation: dest_generation,
+    };
+    if !endpoint_is_valid(endpoint) {
+        return false;
+    }
+    if mailbox
+        .push_message(
+            sender,
+            dest_thread_id,
+            idx as u16,
+            dest_generation,
+            data,
+            false,
+            false,
+            0,
+            0,
+        )
+        .is_err()
+    {
+        return false;
+    }
+
+    let waiter = mailbox.take_waiter();
+    if waiter != 0 {
+        crate::task::wake_registered_waiter(crate::task::ThreadId::from_u64(waiter));
+    }
+    true
 }
 
 /// 指定されたプロバイダーのエンドポイントに、待機せず一件送信する。
@@ -880,6 +893,7 @@ pub(crate) fn send_provider_from_kernel(endpoint: IpcEndpoint, data: &[u8]) -> b
     if data.len() > ipc_max_msg_size() || !endpoint_is_valid(endpoint) {
         return false;
     }
+
     // 解放通知には応答が不要なので、既存の送信元かカーネル用の送信元なしの値を使う。
     // メモリ不足で参照を回収する際にエンドポイント表を新たに確保しない。
     let sender = crate::task::current_thread_id()
@@ -999,7 +1013,9 @@ pub(crate) fn call_endpoint_with_attachments_from_kernel(
     let (caller_slot, caller_generation) =
         crate::task::ipc_slot_index_and_generation_by_u64(caller)
             .ok_or_else(|| Error::NotReady.into_raw())?;
-    loop {
+
+    // 一回の送信をロック内で完結させる。再試行時には添付資源を呼び出し元に残す。
+    let try_send = |attachments: &mut ObjectHandleAttachments| -> Result<Option<u64>, u64> {
         if !endpoint_is_valid(endpoint) {
             return Err(Error::NotFound.into_raw());
         }
@@ -1010,85 +1026,90 @@ pub(crate) fn call_endpoint_with_attachments_from_kernel(
         let mailbox = mailboxes
             .get_mut(dest_slot)
             .ok_or_else(|| Error::BackingFailure.into_raw())?;
-        if let Some(slot) = mailbox.alloc_slot() {
-            let Some(message) = mailbox.slots[slot].as_deref_mut() else {
-                mailbox.quarantine("ipc mailbox allocated slot is missing");
-                return Err(Error::BackingFailure.into_raw());
-            };
-            message.from = sender;
-            message.to = endpoint.thread_id;
-            message.to_slot = dest_slot as u16;
-            message.to_generation = dest_generation;
-            message.is_reply = false;
-            message.expects_reply = true;
-            message.call_id = call_id;
-            message.len = request.len();
-            message.data[..request.len()].copy_from_slice(request);
-            record_ipc_copy(request.len());
-            message.object_handles = attachments;
-            if mailbox.enqueue_slot(slot).is_err() {
-                // 再試行中はハンドルを破棄せず、所有権を保持する。
-                let message = mailbox.slots[slot]
-                    .as_deref_mut()
-                    .ok_or_else(|| Error::BackingFailure.into_raw())?;
-                attachments = core::mem::replace(
-                    &mut message.object_handles,
-                    ObjectHandleAttachments::empty(),
-                );
-                mailbox.free_slot(slot);
-            } else {
-                let waiter = mailbox.take_waiter();
-                drop(mailboxes);
-                if waiter != 0 {
-                    crate::task::wake_registered_waiter(crate::task::ThreadId::from_u64(waiter));
-                }
-                break;
-            }
-        }
-        drop(mailboxes);
-        crate::task::yield_now();
-    }
-    loop {
-        let received = {
-            let mut mailboxes = lock_mailboxes();
-            let mailbox = mailboxes
-                .get_mut(caller_slot)
-                .ok_or_else(|| Error::BackingFailure.into_raw())?;
-            let received = mailbox.pop_reply_copy(
-                expected_sender,
-                call_id,
-                caller,
-                caller_slot as u16,
-                caller_generation,
-                reply,
-            );
-            if received.is_none() {
-                mailbox.waiter = caller;
-            }
-            received
+        let Some(slot) = mailbox.alloc_slot() else {
+            return Ok(None);
         };
-        if let Some((_, length)) = received {
+        let Some(message) = mailbox.slots[slot].as_deref_mut() else {
+            mailbox.quarantine("ipc mailbox allocated slot is missing");
+            return Err(Error::BackingFailure.into_raw());
+        };
+
+        message.from = sender;
+        message.to = endpoint.thread_id;
+        message.to_slot = dest_slot as u16;
+        message.to_generation = dest_generation;
+        message.is_reply = false;
+        message.expects_reply = true;
+        message.call_id = call_id;
+        message.len = request.len();
+        message.data[..request.len()].copy_from_slice(request);
+        record_ipc_copy(request.len());
+        message.object_handles = core::mem::replace(attachments, ObjectHandleAttachments::empty());
+        if mailbox.enqueue_slot(slot).is_ok() {
+            return Ok(Some(mailbox.take_waiter()));
+        }
+
+        let message = mailbox.slots[slot]
+            .as_deref_mut()
+            .ok_or_else(|| Error::BackingFailure.into_raw())?;
+        core::mem::swap(attachments, &mut message.object_handles);
+        mailbox.free_slot(slot);
+        Ok(None)
+    };
+
+    let waiter = loop {
+        if let Some(waiter) = try_send(&mut attachments)? {
+            break waiter;
+        }
+        crate::task::yield_now();
+    };
+    if waiter != 0 {
+        crate::task::wake_registered_waiter(crate::task::ThreadId::from_u64(waiter));
+    }
+
+    // 応答の確認と待機登録を同じロックで保護する。
+    let mut poll_reply = || -> Result<Option<usize>, u64> {
+        let mut mailboxes = lock_mailboxes();
+        let mailbox = mailboxes
+            .get_mut(caller_slot)
+            .ok_or_else(|| Error::BackingFailure.into_raw())?;
+        let received = mailbox.pop_reply_copy(
+            expected_sender,
+            call_id,
+            caller,
+            caller_slot as u16,
+            caller_generation,
+            reply,
+        );
+        if received.is_none() {
+            mailbox.waiter = caller;
+        }
+        Ok(received.map(|(_, length)| length))
+    };
+
+    let cancel_wait = || -> Result<(), u64> {
+        let mut mailboxes = lock_mailboxes();
+        let mailbox = mailboxes
+            .get_mut(caller_slot)
+            .ok_or_else(|| Error::BackingFailure.into_raw())?;
+        if mailbox.waiter == caller {
+            mailbox.waiter = 0;
+        }
+        Ok(())
+    };
+
+    loop {
+        if let Some(length) = poll_reply()? {
             return Ok(length);
         }
         if !endpoint_is_valid(endpoint) {
-            let mut mailboxes = lock_mailboxes();
-            if let Some(mailbox) = mailboxes.get_mut(caller_slot) {
-                if mailbox.waiter == caller {
-                    mailbox.waiter = 0;
-                }
-            }
+            let _ = cancel_wait();
             return Err(Error::NotFound.into_raw());
         }
         if crate::task::sleep_thread_unless_woken(crate::task::ThreadId::from_u64(caller)) {
             crate::task::yield_now();
         } else {
-            let mut mailboxes = lock_mailboxes();
-            let mailbox = mailboxes
-                .get_mut(caller_slot)
-                .ok_or_else(|| Error::BackingFailure.into_raw())?;
-            if mailbox.waiter == caller {
-                mailbox.waiter = 0;
-            }
+            cancel_wait()?;
         }
     }
 }

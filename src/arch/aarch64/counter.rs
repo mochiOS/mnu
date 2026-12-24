@@ -1,11 +1,10 @@
-//! ARM architected virtual counter. EL2 supplies its offset and EL1 access;
-//! wall-clock origin and timer interrupt routing remain separate mechanisms.
+//! ARM 仮想カウンター。EL2 がオフセットと EL1 のアクセスを提供する。実時刻の起点とタイマー IRQ 経路は別に扱う。
 use crate::arch::counter::{ClockInfo, ClockSource};
 use core::arch::asm;
 
 pub fn frequency_hz() -> u64 {
     let value;
-    // SAFETY: CNTFRQ_EL0 is readable at EL1 under the boot counter contract.
+    // 起動時の取り決めにより EL1 から CNTFRQ_EL0 を読める。
     unsafe {
         asm!("mrs {}, cntfrq_el0", out(reg) value, options(nomem, nostack, preserves_flags));
     }
@@ -17,7 +16,7 @@ pub fn initialize() -> ClockInfo {
         .ok()
         .filter(|value| *value != 0);
     ClockInfo {
-        // These legacy metadata flags describe x86 instructions only.
+        // 旧フラグは x86 命令専用。
         invariant_tsc: false,
         rdtscp: false,
         frequency_khz: frequency_khz.unwrap_or(0),
@@ -32,8 +31,7 @@ pub fn initialize() -> ClockInfo {
 #[inline]
 pub fn timestamp() -> u64 {
     let value;
-    // SAFETY: Read-only EL1 counter access. ISB orders the sample with respect
-    // to instruction execution; no wall-clock value or fallback is invented.
+    // EL1 で読み取りのみを行い、ISB で命令実行との順序を保証する。代替の時計や時刻は仮定しない。
     unsafe {
         asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nostack, preserves_flags));
     }

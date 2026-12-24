@@ -1,4 +1,4 @@
-//! Transferable queue ownership, without authority to modify backing data.
+//! キューの所有権だけを移譲し、共有元の変更権限は与えない。
 use super::super::object_io::{IntentError, IoIntent};
 use super::*;
 use mnu_abi::status::Error;
@@ -47,8 +47,7 @@ impl ProviderAdmission {
         (endpoint_thread_id, endpoint_slot, endpoint_generation)
     }
 
-    /// Only an authenticated endpoint owner can reach this native consumption
-    /// path. Matching the full key prevents use with another resource/endpoint.
+    /// 認証済みの通信先の所有者だけが使用できる。キー全体を照合し別の資源や通信先への流用を防ぐ。
     pub(crate) fn acquire(&self, key: ObjectKey) -> Result<ProviderIoGuard, Error> {
         if self.key != key {
             return Err(Error::AccessDenied);

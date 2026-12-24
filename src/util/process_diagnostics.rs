@@ -1,5 +1,4 @@
-//! Fixed native termination history. Readers own their cursor; persistence,
-//! names, files and reporting policy are entirely outside this mechanism.
+//! 固定長の終了履歴。カーソルは読み手が管理し、永続化、命名、ファイル、報告方針は外部に任せる。
 use super::diagnostic_buffer::{ByteRing, CursorError, ReadResult};
 use crate::interrupt::spinlock::SpinLock;
 use mnu_abi::diagnostic::{ExitRecord, EXIT_RECORD_LEN};

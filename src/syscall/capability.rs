@@ -52,19 +52,11 @@ pub fn check_thread_capability(thread_id: u64, cap_ptr: u64, cap_len: u64) -> u6
     };
     match parse_capability_token(&name) {
         Some(CapabilityToken::Plain(cap)) => {
-            if crate::task::process::process_has_capability(pid, cap) {
-                1
-            } else {
-                0
-            }
+            u64::from(crate::task::process::process_has_capability(pid, cap))
         }
-        Some(CapabilityToken::Authority(authority)) => {
-            if crate::task::process::process_has_kernel_authority(pid, &authority) {
-                1
-            } else {
-                0
-            }
-        }
+        Some(CapabilityToken::Authority(authority)) => u64::from(
+            crate::task::process::process_has_kernel_authority(pid, &authority),
+        ),
         None if Capability::valid_name(&name) => 0,
         None => Error::InvalidArgument.into_raw(),
     }
@@ -83,26 +75,17 @@ pub fn query(cap_ptr: u64, cap_len: u64) -> u64 {
         return Error::NotReady.into_raw();
     };
     match parse_capability_token(&name) {
-        Some(CapabilityToken::Plain(cap)) => {
-            if crate::task::process::process_has_capability(pid, cap)
+        Some(CapabilityToken::Plain(cap)) => u64::from(
+            crate::task::process::process_has_capability(pid, cap)
                 || (matches!(cap, Capability::MemoryPhysMap)
                     && crate::task::process::process_has_kernel_capability_authority(
                         pid,
                         KernelCapability::PhysMap,
-                    ))
-            {
-                1
-            } else {
-                0
-            }
-        }
-        Some(CapabilityToken::Authority(authority)) => {
-            if crate::task::process::process_has_kernel_authority(pid, &authority) {
-                1
-            } else {
-                0
-            }
-        }
+                    )),
+        ),
+        Some(CapabilityToken::Authority(authority)) => u64::from(
+            crate::task::process::process_has_kernel_authority(pid, &authority),
+        ),
         None if Capability::valid_name(&name) => 0,
         None => Error::InvalidArgument.into_raw(),
     }
@@ -117,21 +100,16 @@ pub fn clone_capability(_cap_ptr: u64, _cap_len: u64) -> u64 {
         Ok(cap) => cap,
         Err(e) => return e,
     };
-    match cap {
-        CapabilityToken::Plain(cap) => {
-            if crate::task::process::process_has_capability(current, cap) {
-                SUCCESS
-            } else {
-                Error::AccessDenied.into_raw()
-            }
-        }
+    let allowed = match cap {
+        CapabilityToken::Plain(cap) => crate::task::process::process_has_capability(current, cap),
         CapabilityToken::Authority(authority) => {
-            if crate::task::process::process_has_kernel_authority(current, &authority) {
-                SUCCESS
-            } else {
-                Error::AccessDenied.into_raw()
-            }
+            crate::task::process::process_has_kernel_authority(current, &authority)
         }
+    };
+    if allowed {
+        SUCCESS
+    } else {
+        Error::AccessDenied.into_raw()
     }
 }
 
@@ -200,45 +178,46 @@ pub fn transfer_capability(_dest: u64, _cap_ptr: u64, _cap_len: u64) -> u64 {
             Some(cap) => cap,
             None => return Error::InvalidArgument.into_raw(),
         };
-        match cap {
-            CapabilityToken::Plain(capability) => {
-                if !capability.is_delegable() {
-                    return Error::AccessDenied.into_raw();
-                }
-                // The earlier role check only selects this request format.
-                // Revalidate live authority with the destination update under
-                // one table lock, including grants back to the caller itself.
-                let inserted = if dest_process == current {
-                    crate::task::with_process_mut(current, |proc| {
-                        if !proc.capabilities().contains(Capability::CapabilitiesManage)
-                            || proc.exe_path() != claimed_exe_path
-                        {
-                            return Err(Error::AccessDenied);
-                        }
-                        proc.capabilities_mut().try_insert(capability)
-                    })
-                } else {
-                    crate::task::process::with_process_pair_mut(
-                        current,
-                        dest_process,
-                        |source, destination| {
-                            if !source.capabilities().contains(Capability::CapabilitiesManage)
-                                || destination.exe_path() != claimed_exe_path
-                            {
-                                return Err(Error::AccessDenied);
-                            }
-                            destination.capabilities_mut().try_insert(capability)
-                        },
-                    )
-                };
-                return match inserted {
-                    Some(Ok(())) => SUCCESS,
-                    Some(Err(error)) => error.into_raw(),
-                    None => Error::NotFound.into_raw(),
-                };
-            }
-            CapabilityToken::Authority(_) => return Error::AccessDenied.into_raw(),
+        let CapabilityToken::Plain(capability) = cap else {
+            return Error::AccessDenied.into_raw();
+        };
+        if !capability.is_delegable() {
+            return Error::AccessDenied.into_raw();
         }
+        // 先の役割確認は要求形式の選択に限る。自分自身への付与も含め、
+        // 付与先を更新するロックの下で現在の権限を再検証する。
+        let grant = |allowed: bool, destination: &mut crate::task::process::Process| {
+            if !allowed || destination.exe_path() != claimed_exe_path {
+                return Err(Error::AccessDenied);
+            }
+            destination.capabilities_mut().try_insert(capability)
+        };
+        let inserted = if dest_process == current {
+            crate::task::with_process_mut(current, |proc| {
+                grant(
+                    proc.capabilities().contains(Capability::CapabilitiesManage),
+                    proc,
+                )
+            })
+        } else {
+            crate::task::process::with_process_pair_mut(
+                current,
+                dest_process,
+                |source, destination| {
+                    grant(
+                        source
+                            .capabilities()
+                            .contains(Capability::CapabilitiesManage),
+                        destination,
+                    )
+                },
+            )
+        };
+        return match inserted {
+            Some(Ok(())) => SUCCESS,
+            Some(Err(error)) => error.into_raw(),
+            None => Error::NotFound.into_raw(),
+        };
     }
 
     let cap = match parse_capability_token(spec.as_str()) {
@@ -246,55 +225,58 @@ pub fn transfer_capability(_dest: u64, _cap_ptr: u64, _cap_len: u64) -> u64 {
         None => return Error::InvalidArgument.into_raw(),
     };
 
-    match cap {
+    let allowed = match cap {
         CapabilityToken::Plain(capability) => {
-            if !crate::task::process::process_has_capability(current, capability) {
-                return Error::AccessDenied.into_raw();
-            }
-            if !capability.is_delegable() {
-                return Error::AccessDenied.into_raw();
-            }
+            crate::task::process::process_has_capability(current, capability)
+                && capability.is_delegable()
         }
         CapabilityToken::Authority(authority) => {
-            if !crate::task::process::process_has_kernel_authority(current, &authority) {
-                return Error::AccessDenied.into_raw();
-            }
+            crate::task::process::process_has_kernel_authority(current, &authority)
         }
+    };
+    if !allowed {
+        return Error::AccessDenied.into_raw();
     }
     if dest_process == current {
         return SUCCESS;
     }
 
-    // Validate exact ownership and reserve the receiver's storage before
-    // removing the sender's grant. Both processes remain live under one lock.
+    // 同じロックで両プロセスの生存を保証し、正確な所有権の検証と
+    // 受信側の領域確保を済ませてから送信側の権限を取り除く。
     let moved = crate::task::process::with_process_pair_mut(
         current,
         dest_process,
-        |source, destination| {
-            match cap {
-                CapabilityToken::Plain(capability) => {
-                    if !source.capabilities().contains_exact(capability) {
-                        return Err(Error::AccessDenied);
-                    }
-                    destination.capabilities_mut().try_insert(capability)?;
-                    source.capabilities_mut().remove(capability);
-                }
-                CapabilityToken::Authority(authority) => {
-                    if !source.kernel_authorities().contains_exact(&authority) {
-                        return Err(Error::AccessDenied);
-                    }
-                    destination.kernel_authorities_mut().try_insert(authority)?;
-                    source.kernel_authorities_mut().remove_exact(&authority);
-                }
-            }
-            Ok(())
-        },
+        |source, destination| move_capability(source, destination, cap),
     );
     match moved {
         Some(Ok(())) => SUCCESS,
         Some(Err(error)) => error.into_raw(),
         None => Error::NotFound.into_raw(),
     }
+}
+
+fn move_capability(
+    source: &mut crate::task::process::Process,
+    destination: &mut crate::task::process::Process,
+    cap: CapabilityToken,
+) -> Result<(), Error> {
+    match cap {
+        CapabilityToken::Plain(capability) => {
+            if !source.capabilities().contains_exact(capability) {
+                return Err(Error::AccessDenied);
+            }
+            destination.capabilities_mut().try_insert(capability)?;
+            source.capabilities_mut().remove(capability);
+        }
+        CapabilityToken::Authority(authority) => {
+            if !source.kernel_authorities().contains_exact(&authority) {
+                return Err(Error::AccessDenied);
+            }
+            destination.kernel_authorities_mut().try_insert(authority)?;
+            source.kernel_authorities_mut().remove_exact(&authority);
+        }
+    }
+    Ok(())
 }
 
 pub fn restrict_capability(
@@ -325,17 +307,7 @@ pub fn restrict_capability(
                 return Error::AccessDenied.into_raw();
             }
             crate::task::with_process_mut(current, |proc| {
-                let caps = proc.capabilities_mut();
-                if !caps.contains_exact(cap) {
-                    return Err(Error::AccessDenied);
-                }
-                if cap != restriction {
-                    // Removal leaves capacity for the replacement in this Vec.
-                    // Neither step allocates or escapes the process-table lock.
-                    caps.remove(cap);
-                    caps.insert(restriction);
-                }
-                Ok(())
+                restrict_plain(proc.capabilities_mut(), cap, restriction)
             })
         }
         (CapabilityToken::Authority(cap), CapabilityToken::Authority(restriction)) => {
@@ -343,15 +315,7 @@ pub fn restrict_capability(
                 return Error::AccessDenied.into_raw();
             }
             crate::task::with_process_mut(current, |proc| {
-                let authorities = proc.kernel_authorities_mut();
-                if !authorities.contains_exact(&cap) {
-                    return Err(Error::AccessDenied);
-                }
-                if cap != restriction {
-                    authorities.remove_exact(&cap);
-                    authorities.insert(restriction);
-                }
-                Ok(())
+                restrict_authority(proc.kernel_authorities_mut(), cap, restriction)
             })
         }
         _ => return Error::InvalidArgument.into_raw(),
@@ -361,6 +325,37 @@ pub fn restrict_capability(
         Some(Err(error)) => error.into_raw(),
         None => Error::NotReady.into_raw(),
     }
+}
+
+// 削除で空いた容量に置換先が収まる。表のロック内で所有権を確認してから置換する。
+fn restrict_plain(
+    caps: &mut crate::capability::CapabilitySet,
+    cap: Capability,
+    restriction: Capability,
+) -> Result<(), Error> {
+    if !caps.contains_exact(cap) {
+        return Err(Error::AccessDenied);
+    }
+    if cap != restriction {
+        caps.remove(cap);
+        caps.insert(restriction);
+    }
+    Ok(())
+}
+
+fn restrict_authority(
+    authorities: &mut crate::capability::KernelAuthoritySet,
+    cap: KernelAuthority,
+    restriction: KernelAuthority,
+) -> Result<(), Error> {
+    if !authorities.contains_exact(&cap) {
+        return Err(Error::AccessDenied);
+    }
+    if cap != restriction {
+        authorities.remove_exact(&cap);
+        authorities.insert(restriction);
+    }
+    Ok(())
 }
 
 fn current_process() -> Option<crate::task::ProcessId> {
@@ -391,8 +386,7 @@ fn read_capability_spec_from_user(cap_ptr: u64, cap_len: u64) -> Result<String, 
     read_capability_name(cap_ptr, cap_len, max_cap_name_len)
 }
 
-/// Copy once, before interpreting authority or mutating any grant. Converting
-/// the owned byte buffer into UTF-8 reuses its allocation.
+/// 権限の解釈や変更に先立って一度だけコピーする。UTF-8 変換には所有済みバッファを再利用する。
 fn read_capability_name(cap_ptr: u64, cap_len: u64, maximum: usize) -> Result<String, u64> {
     if cap_len == 0 {
         return Err(Error::InvalidArgument.into_raw());

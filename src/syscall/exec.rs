@@ -28,8 +28,8 @@ use mnu_abi::exec::{
     EXEC_AUTHORIZATION_KIND_SPAWN_INHERIT,
 };
 use sha2::{Digest, Sha256};
-// Preserve the full digest comparison on every architecture. Only large
-// kernel-owned snapshots amortize the architecture-specific setup.
+// 全アーキテクチャでダイジェスト全体を比較する。アーキテクチャ固有の準備は
+// そのコストを回収できる大きなカーネル所有スナップショットに限る。
 #[inline(never)]
 fn snapshot_digest(bytes: &[u8]) -> [u8; 32] {
     if bytes.len() >= 64 * 1024 {
@@ -182,8 +182,8 @@ impl UserPageTableGuard {
                 ))
             }
         };
-        // SAFETY: Raw owns a freshly allocated unpublished root. No process
-        // or detached-image registry can edit it before construction finishes.
+        // 安全性：Raw が新規の未公開ルートを所有する。構築完了まで
+        // プロセスや切り離したイメージのレジストリからは変更できない。
         unsafe { crate::mem::paging::TableEdit::new(table, self) }
     }
 
@@ -201,7 +201,7 @@ impl Drop for UserPageTableGuard {
             Some(GuardedTable::Image(root)) if root.published() => {
                 let _ = crate::mem::paging::destroy_user_page_table(root.table());
             }
-            // Before publication, Root's final owning reference does cleanup.
+            // 公開前は Root の最後の所有参照が後始末を担う。
             _ => {}
         }
     }
@@ -337,10 +337,9 @@ fn parse_requested_exec_grants(
             authorities.try_insert(authority)?;
             continue;
         }
-        // Canonical capabilities are safe to intern even while consuming an
-        // authorization: the policy authority has already evaluated their
-        // policy classification, and the ABI registry prevents arbitrary
-        // names from creating kernel capability IDs here.
+        // 正規のケーパビリティは認可を消費する間も安全に登録できる。
+        // ポリシー上の分類は認可元が評価済みで、ABI レジストリにより
+        // 任意の名前からカーネルのケーパビリティ ID を生成することはできない。
         let cap = if mnu_abi::capability::metadata(spec.as_str()).is_some() {
             Some(Capability::try_intern(spec.as_str())?)
         } else {
@@ -405,8 +404,8 @@ fn install_inherited_handles(
 ) -> Result<(), mnu_abi::status::Error> {
     use mnu_abi::status::Error;
 
-    // Reserve explicit slots before allocating automatic ones. Wire record
-    // order must not make an automatic allocation collide with a later slot.
+    // 自動割り当てに先立って明示スロットを予約し、
+    // レコード順によって後続の指定と衝突するのを防ぐ。
     for grant in grants
         .iter()
         .filter(|grant| grant.target != 0)
@@ -415,31 +414,38 @@ fn install_inherited_handles(
         if process.launch_context().get(grant.key).is_some() {
             return Err(Error::AlreadyExists);
         }
-        let handle = if grant.target == 0 {
-            process
-                .object_handles_mut()
-                .insert(grant.entry.clone())
-                .ok_or(Error::ResourceUnavailable)?
-        } else {
-            if grant.target > crate::task::handle_table::PROCESS_MAX_OBJECT_HANDLES as u32 {
-                return Err(Error::InvalidArgument);
-            }
-            let handle =
-                crate::task::ObjectHandle::from_raw(grant.target).ok_or(Error::InvalidArgument)?;
-            if process.object_handles().get(handle).is_some() {
-                return Err(Error::AlreadyExists);
-            }
-            if !process
-                .object_handles_mut()
-                .insert_at(handle, grant.entry.clone())
-            {
-                return Err(Error::ResourceUnavailable);
-            }
-            handle
-        };
+        let handle = insert_inherited_handle(process, grant)?;
         process.launch_context_mut().install(grant.key, handle)?;
     }
     Ok(())
+}
+
+fn insert_inherited_handle(
+    process: &mut crate::task::Process,
+    grant: &InheritedHandleGrant,
+) -> Result<crate::task::ObjectHandle, mnu_abi::status::Error> {
+    use mnu_abi::status::Error;
+    if grant.target == 0 {
+        return process
+            .object_handles_mut()
+            .insert(grant.entry.clone())
+            .ok_or(Error::ResourceUnavailable);
+    }
+
+    if grant.target > crate::task::handle_table::PROCESS_MAX_OBJECT_HANDLES as u32 {
+        return Err(Error::InvalidArgument);
+    }
+    let handle = crate::task::ObjectHandle::from_raw(grant.target).ok_or(Error::InvalidArgument)?;
+    if process.object_handles().get(handle).is_some() {
+        return Err(Error::AlreadyExists);
+    }
+    if !process
+        .object_handles_mut()
+        .insert_at(handle, grant.entry.clone())
+    {
+        return Err(Error::ResourceUnavailable);
+    }
+    Ok(handle)
 }
 
 fn install_inherited_values(
@@ -510,9 +516,9 @@ fn authorize_inherited_image(
         if !process.capabilities().contains(Capability::ProcessSpawn) {
             return Err(Error::AccessDenied);
         }
-        // Capture identity and all ordinary grants under one table borrow.
-        // The broker cannot name a new identity or omit scoped/dynamic grants
-        // by enumerating a user-space list. Failed allocation publishes nothing.
+        // 同じ表の借用中に識別情報と通常の権限をすべて取得する。
+        // 仲介者はユーザー側の列挙で識別情報を変更したり、範囲付き権限や動的権限を省略したりできない。
+        // 領域確保の失敗時には何も公開しない。
         let identity = process
             .application_identity()
             .ok_or(Error::AccessDenied)?
@@ -543,8 +549,8 @@ fn authorize_inherited_image(
     }
 }
 
-/// Revalidate the issuer with permit publication under one table borrow.
-/// Parsing and allocation of caller data happen before entering this helper.
+/// 同じ表の借用中に発行者を再検証して許可を公開する。
+/// 呼び出し元データの解析と領域確保は事前に済ませる。
 fn with_authorized_exec_target<T>(
     requester_endpoint: u64,
     operation: impl FnOnce(
@@ -685,8 +691,8 @@ pub fn authorize_exec_syscall(
     }
 }
 
-/// Launches only the byte range selected by the authenticated boot module.
-/// There is no filename lookup or fallback selection in the kernel.
+/// 認証済みの起動モジュールが選択したバイト範囲だけを起動する。
+/// カーネルはファイル名の検索や代替候補の選択を行わない。
 pub(crate) fn launch_bootstrap_image(
     initial_caps: CapabilitySet,
     initial_kernel_authorities: KernelAuthoritySet,
@@ -865,296 +871,291 @@ fn exec_with_data(prepared: PreparedLaunch<'_>, measurement: &mut ExecMeasuremen
     crate::debug!("exec: name={}", process_name);
     let aslr_seed = next_aslr_seed(process_name);
 
-    {
-        // Disable SMAP/SMEP for the duration of the exec mapping operations.
-        // Many helper functions perform direct physical/HHDM accesses; re-enabling
-        // SMAP/SMEP during execution can cause page faults when touching user
-        // page tables. Hold the guard for the whole scope so it's restored on drop.
-        let _smap_guard = crate::cpu::SmapSmepGuard::new();
+    // マッピング中は SMAP/SMEP を無効にする。物理メモリや HHDM を直接扱うため、
+    // 途中で有効に戻すとユーザーページ表へのアクセスでフォルトが起こり得る。
+    // スコープ全体でガードを保持し、破棄時に元に戻す。
+    let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
-        let new_pt_phys = match crate::mem::paging::create_user_page_table() {
-            Ok(phys) => phys,
-            Err(e) => {
-                crate::kernel::early_serial("exec: create page table failed\n");
-                crate::warn!(
-                    "Failed to create user page table for {}: {:?}",
-                    process_name,
-                    e
-                );
-                return mapping_error_native(e).into_raw();
-            }
-        };
-        let mut new_pt_guard = UserPageTableGuard::new(new_pt_phys);
-        crate::debug!("Created user page table at {:#x}", new_pt_phys);
-
-        let ElfImageLayout {
-            entry,
-            phdr_vaddr,
-            phentsize,
-            phnum,
-            mut deferred_zero_regions,
-        } = match new_pt_guard
-            .edit()
-            .map_err(mapping_error_native)
-            .and_then(|mut edit| {
-                map_elf_image(data, &mut edit, measurement, application_identity.as_ref())
-            })
-        {
-            Ok(layout) => layout,
-            Err(error) => {
-                crate::kernel::early_serial("exec: map ELF failed\n");
-                crate::warn!(
-                    "exec: invalid or unmappable ELF image '{}': {}",
-                    exec_path,
-                    error.into_raw()
-                );
-                return error.into_raw();
-            }
-        };
-
-        let stack = if let Some(startup) = native_startup {
-            build_relocatable_user_stack(aslr_seed, startup, phdr_vaddr, phentsize, phnum, entry)
-        } else {
-            let exec = crate::config::kernel().exec;
-            let end = exec.stack_top_base.saturating_sub(
-                aslr_offset_pages(aslr_seed ^ 0x53a9_1e2d, exec.stack_aslr_max_pages) * 4096,
+    let new_pt_phys = match crate::mem::paging::create_user_page_table() {
+        Ok(phys) => phys,
+        Err(e) => {
+            crate::kernel::early_serial("exec: create page table failed\n");
+            crate::warn!(
+                "Failed to create user page table for {}: {:?}",
+                process_name,
+                e
             );
-            bootstrap_stack::empty(end, exec.user_stack_size_pages)
-        };
-        let InitialUserStack {
-            stack_base_vaddr,
-            stack_end_vaddr,
-            initial_rsp,
-            page_data,
-        } = match stack {
-            Ok(stack) => stack,
-            Err(error) => {
-                crate::kernel::early_serial("exec: build stack failed\n");
-                return error.into_raw();
-            }
-        };
+            return mapping_error_native(e).into_raw();
+        }
+    };
+    let mut new_pt_guard = UserPageTableGuard::new(new_pt_phys);
+    crate::debug!("Created user page table at {:#x}", new_pt_phys);
+
+    let ElfImageLayout {
+        entry,
+        phdr_vaddr,
+        phentsize,
+        phnum,
+        mut deferred_zero_regions,
+    } = match new_pt_guard
+        .edit()
+        .map_err(mapping_error_native)
+        .and_then(|mut edit| {
+            map_elf_image(data, &mut edit, measurement, application_identity.as_ref())
+        }) {
+        Ok(layout) => layout,
+        Err(error) => {
+            crate::kernel::early_serial("exec: map ELF failed\n");
+            crate::warn!(
+                "exec: invalid or unmappable ELF image '{}': {}",
+                exec_path,
+                error.into_raw()
+            );
+            return error.into_raw();
+        }
+    };
+
+    let stack = if let Some(startup) = native_startup {
+        build_relocatable_user_stack(aslr_seed, startup, phdr_vaddr, phentsize, phnum, entry)
+    } else {
         let exec = crate::config::kernel().exec;
-
-        crate::debug!(
-            "Allocating user stack: base={:#x}, top={:#x}, size={} pages, rsp={:#x}",
-            stack_base_vaddr,
-            stack_end_vaddr,
-            exec.user_stack_size_pages,
-            initial_rsp
+        let end = exec.stack_top_base.saturating_sub(
+            aslr_offset_pages(aslr_seed ^ 0x53a9_1e2d, exec.stack_aslr_max_pages) * 4096,
         );
-
-        // Map the configured lower stack pages as zero-filled (writable, non-executable stack)
-        if let Err(e) = new_pt_guard.edit().and_then(|mut edit| {
-            edit.map_segment(
-                stack_base_vaddr,
-                0,
-                (exec.user_stack_size_pages - 1) as u64 * 4096,
-                &[],
-                true,
-                false,
-            )
-        }) {
-            crate::kernel::early_serial("exec: map stack lower failed\n");
-            crate::warn!("Failed to allocate user stack lower: {:?}", e);
-            return mapping_error_native(e).into_raw();
-        }
-        // Map the top page with args (writable, non-executable stack)
-        let top_page_vaddr = stack_end_vaddr - 4096;
-        if let Err(e) = new_pt_guard.edit().and_then(|mut edit| {
-            edit.map_segment(top_page_vaddr, 4096, 4096, &page_data, true, false)
-        }) {
-            crate::kernel::early_serial("exec: map stack top failed\n");
-            crate::warn!("Failed to allocate user stack top: {:?}", e);
-            return mapping_error_native(e).into_raw();
-        }
-
-        crate::debug!("User stack allocated successfully");
-
-        let initial_fs_base = match new_pt_guard
-            .edit()
-            .map_err(mapping_error_native)
-            .and_then(|mut edit| map_initial_tls(&mut edit, aslr_seed))
-        {
-            Ok(base) => base,
-            Err(error) => {
-                crate::kernel::early_serial("exec: map TLS failed\n");
-                return error.into_raw();
-            }
-        };
-        if let Some(startup) = native_startup {
-            if let Err(error) =
-                initial_mappings::prepare(new_pt_phys, startup, &mut deferred_zero_regions)
-            {
-                return error.into_raw();
-            }
-        }
-
-        // プロセスを作成してページテーブルをセット
-        const DEFAULT_PROCESS_PRIORITY: u8 = 8;
-        let priority = DEFAULT_PROCESS_PRIORITY;
-        let mut proc = match crate::task::Process::try_new(process_name, privilege, priority) {
-            Ok(process) => process,
-            Err(error) => return error.into_raw(),
-        };
-        // Created images still point to the same immutable kernel snapshot
-        // checked before mapping. Only bootstrap has no measured input.
-        proc.set_image_digest(match launch {
-            ImageLaunch::Created(_, digest) => digest,
-            ImageLaunch::Bootstrap(_) => Sha256::digest(data).into(),
-        });
-        if let Some(identity) = application_identity {
-            proc.set_application_identity(identity);
-        }
-        proc.set_foreground(false);
-        // Authority is complete before a runnable thread can be published.
-        proc.set_capabilities_for_exec(initial_caps);
-        proc.set_kernel_authorities_for_exec(initial_kernel_authorities);
-        if let Err(error) = install_inherited_handles(&mut proc, inherited_handles) {
+        bootstrap_stack::empty(end, exec.user_stack_size_pages)
+    };
+    let InitialUserStack {
+        stack_base_vaddr,
+        stack_end_vaddr,
+        initial_rsp,
+        page_data,
+    } = match stack {
+        Ok(stack) => stack,
+        Err(error) => {
+            crate::kernel::early_serial("exec: build stack failed\n");
             return error.into_raw();
         }
-        if let Err(error) = install_inherited_values(&mut proc, inherited_values) {
-            return error.into_raw();
-        }
-        proc.set_page_table(new_pt_phys);
-        proc.set_memory_regions(deferred_zero_regions);
-        proc.set_stack_bottom(stack_base_vaddr);
-        proc.set_stack_top(stack_end_vaddr + 4096);
-        proc.set_exe_path(owned_identity);
-        crate::debug!(
-            "[STACK_INIT] {}: stack_base={:#x}, stack_end={:#x}, stack_top={:#x}",
-            proc.name(),
-            stack_base_vaddr,
-            stack_end_vaddr,
-            stack_end_vaddr + 4096
-        );
-        let pid = proc.id();
-        // Allocate the creator's reference before publishing any runnable thread.
-        let mut created_handle = CreatedProcessHandle(if !is_boot_init {
-            match crate::syscall::handle::retain_created_process(&proc) {
-                Ok(handle) => Some(handle),
-                Err(error) => return error.into_raw(),
-            }
-        } else {
-            None
-        });
-        if is_boot_init && !claim_init_pid(pid.as_u64()) {
-            crate::kernel::early_serial("exec: init claim failed\n");
-            crate::warn!("init is already running, rejecting duplicate launch");
-            return Error::AlreadyExists.into_raw();
-        }
-        if crate::task::add_process(proc).is_none() {
-            crate::kernel::early_serial("exec: add process failed\n");
-            if is_boot_init {
-                let _ = release_init_pid(pid.as_u64());
-            }
-            return Error::ResourceUnavailable.into_raw();
-        }
-        // allocate kernel stack for the new thread
-        let kstack_size = crate::config::kernel().exec.kernel_thread_stack_size;
-        let kstack = match crate::task::process::with_process_vm(pid, |_, edit| {
-            // SAFETY: this callback owns the VM lock and retains this root.
-            unsafe {
-                crate::task::thread::allocate_kernel_stack_in_table(kstack_size, edit.table())
-            }
-        })
-        .flatten()
-        {
-            Some(a) => a,
-            None => {
-                crate::warn!("Failed to allocate kernel stack for thread");
-                let _ = crate::task::remove_process(pid);
-                if is_boot_init {
-                    let _ = release_init_pid(pid.as_u64());
-                }
-                // The page-table guard still owns this table on this path.
-                return Error::ResourceUnavailable.into_raw();
-            }
-        };
-        new_pt_guard.disarm();
+    };
+    let exec = crate::config::kernel().exec;
 
-        // ユーザーモードスレッドを作成
-        // RSP に initial_rsp を設定
-        let mut thread = crate::task::Thread::new_usermode(
-            pid,
-            process_name,
-            entry,
-            initial_rsp,
+    crate::debug!(
+        "Allocating user stack: base={:#x}, top={:#x}, size={} pages, rsp={:#x}",
+        stack_base_vaddr,
+        stack_end_vaddr,
+        exec.user_stack_size_pages,
+        initial_rsp
+    );
+
+    // 下位のスタックページをゼロ初期化し、書き込み可・実行不可でマップする。
+    if let Err(e) = new_pt_guard.edit().and_then(|mut edit| {
+        edit.map_segment(
+            stack_base_vaddr,
             0,
-            kstack,
-            kstack_size,
-        );
-        thread.set_fs_base(initial_fs_base);
-        if !is_boot_init {
-            thread.suspend();
+            (exec.user_stack_size_pages - 1) as u64 * 4096,
+            &[],
+            true,
+            false,
+        )
+    }) {
+        crate::kernel::early_serial("exec: map stack lower failed\n");
+        crate::warn!("Failed to allocate user stack lower: {:?}", e);
+        return mapping_error_native(e).into_raw();
+    }
+    // 引数を置いた最上位ページを、書き込み可・実行不可でマップする。
+    let top_page_vaddr = stack_end_vaddr - 4096;
+    if let Err(e) = new_pt_guard
+        .edit()
+        .and_then(|mut edit| edit.map_segment(top_page_vaddr, 4096, 4096, &page_data, true, false))
+    {
+        crate::kernel::early_serial("exec: map stack top failed\n");
+        crate::warn!("Failed to allocate user stack top: {:?}", e);
+        return mapping_error_native(e).into_raw();
+    }
+
+    crate::debug!("User stack allocated successfully");
+
+    let initial_fs_base = match new_pt_guard
+        .edit()
+        .map_err(mapping_error_native)
+        .and_then(|mut edit| map_initial_tls(&mut edit, aslr_seed))
+    {
+        Ok(base) => base,
+        Err(error) => {
+            crate::kernel::early_serial("exec: map TLS failed\n");
+            return error.into_raw();
         }
+    };
+    if let Some(startup) = native_startup {
+        if let Err(error) =
+            initial_mappings::prepare(new_pt_phys, startup, &mut deferred_zero_regions)
+        {
+            return error.into_raw();
+        }
+    }
 
-        crate::debug!(
-            "exec: loaded '{}', entry={:#x}, pid={:?}",
-            process_name,
-            entry,
-            pid
-        );
-
-        let add_res = crate::task::add_thread(thread);
-        crate::debug!("exec: add_thread returned: {:?}", add_res);
-        if add_res.is_none() {
-            crate::warn!("Failed to add thread");
-            crate::task::free_kernel_stack(kstack);
+    // プロセスを作成してページテーブルをセット
+    const DEFAULT_PROCESS_PRIORITY: u8 = 8;
+    let priority = DEFAULT_PROCESS_PRIORITY;
+    let mut proc = match crate::task::Process::try_new(process_name, privilege, priority) {
+        Ok(process) => process,
+        Err(error) => return error.into_raw(),
+    };
+    // 作成したイメージはマップ前に検証した不変のスナップショットを参照し続ける。
+    // 測定済み入力がないのは初期起動だけ。
+    proc.set_image_digest(match launch {
+        ImageLaunch::Created(_, digest) => digest,
+        ImageLaunch::Bootstrap(_) => Sha256::digest(data).into(),
+    });
+    if let Some(identity) = application_identity {
+        proc.set_application_identity(identity);
+    }
+    proc.set_foreground(false);
+    // 実行可能なスレッドを公開する前に権限を確定する。
+    proc.set_capabilities_for_exec(initial_caps);
+    proc.set_kernel_authorities_for_exec(initial_kernel_authorities);
+    if let Err(error) = install_inherited_handles(&mut proc, inherited_handles) {
+        return error.into_raw();
+    }
+    if let Err(error) = install_inherited_values(&mut proc, inherited_values) {
+        return error.into_raw();
+    }
+    proc.set_page_table(new_pt_phys);
+    proc.set_memory_regions(deferred_zero_regions);
+    proc.set_stack_bottom(stack_base_vaddr);
+    proc.set_stack_top(stack_end_vaddr + 4096);
+    proc.set_exe_path(owned_identity);
+    crate::debug!(
+        "[STACK_INIT] {}: stack_base={:#x}, stack_end={:#x}, stack_top={:#x}",
+        proc.name(),
+        stack_base_vaddr,
+        stack_end_vaddr,
+        stack_end_vaddr + 4096
+    );
+    let pid = proc.id();
+    // 実行可能なスレッドを公開する前に作成者の参照を確保する。
+    let mut created_handle = CreatedProcessHandle(if !is_boot_init {
+        match crate::syscall::handle::retain_created_process(&proc) {
+            Ok(handle) => Some(handle),
+            Err(error) => return error.into_raw(),
+        }
+    } else {
+        None
+    });
+    if is_boot_init && !claim_init_pid(pid.as_u64()) {
+        crate::kernel::early_serial("exec: init claim failed\n");
+        crate::warn!("init is already running, rejecting duplicate launch");
+        return Error::AlreadyExists.into_raw();
+    }
+    if crate::task::add_process(proc).is_none() {
+        crate::kernel::early_serial("exec: add process failed\n");
+        if is_boot_init {
+            let _ = release_init_pid(pid.as_u64());
+        }
+        return Error::ResourceUnavailable.into_raw();
+    }
+    // 新しいスレッドのカーネルスタックを確保する。
+    let kstack_size = crate::config::kernel().exec.kernel_thread_stack_size;
+    let kstack = match crate::task::process::with_process_vm(pid, |_, edit| {
+        // 安全性：このコールバックが VM ロックと対象ルートを保持する。
+        unsafe { crate::task::thread::allocate_kernel_stack_in_table(kstack_size, edit.table()) }
+    })
+    .flatten()
+    {
+        Some(a) => a,
+        None => {
+            crate::warn!("Failed to allocate kernel stack for thread");
             let _ = crate::task::remove_process(pid);
             if is_boot_init {
                 let _ = release_init_pid(pid.as_u64());
             }
-            let _ = crate::mem::paging::destroy_user_page_table(new_pt_phys);
+            // この経路ではページテーブルのガードが引き続き表を所有する。
             return Error::ResourceUnavailable.into_raw();
         }
+    };
+    new_pt_guard.disarm();
 
-        crate::info!(
-            "exec: started: {} pid={:?} entry={:#x}",
-            exec_path,
-            pid,
-            entry
-        );
-        // report scheduling state
-        crate::debug!(
-            "exec: scheduler_enabled={} thread_count={}",
-            crate::task::is_scheduler_enabled(),
-            crate::task::thread_count()
-        );
-        if let Some(next) = crate::task::peek_next_thread() {
-            crate::debug!("exec: peek_next_thread -> {:?}", next);
-        } else {
-            crate::debug!("exec: peek_next_thread -> None");
+    // ユーザーモードスレッドを作成
+    // RSP に initial_rsp を設定
+    let mut thread = crate::task::Thread::new_usermode(
+        pid,
+        process_name,
+        entry,
+        initial_rsp,
+        0,
+        kstack,
+        kstack_size,
+    );
+    thread.set_fs_base(initial_fs_base);
+    if !is_boot_init {
+        thread.suspend();
+    }
+
+    crate::debug!(
+        "exec: loaded '{}', entry={:#x}, pid={:?}",
+        process_name,
+        entry,
+        pid
+    );
+
+    let add_res = crate::task::add_thread(thread);
+    crate::debug!("exec: add_thread returned: {:?}", add_res);
+    if add_res.is_none() {
+        crate::warn!("Failed to add thread");
+        crate::task::free_kernel_stack(kstack);
+        let _ = crate::task::remove_process(pid);
+        if is_boot_init {
+            let _ = release_init_pid(pid.as_u64());
         }
+        let _ = crate::mem::paging::destroy_user_page_table(new_pt_phys);
+        return Error::ResourceUnavailable.into_raw();
+    }
 
-        // log current thread and thread-state counts
-        crate::debug!(
-            "exec: current_thread={:?}",
-            crate::task::current_thread_id()
-        );
-        crate::debug!(
-            "exec: ready_count={} running_count={}",
-            crate::task::count_threads_by_state(crate::task::ThreadState::Ready),
-            crate::task::count_threads_by_state(crate::task::ThreadState::Running)
-        );
-        if let Some(tid) = add_res {
-            crate::debug!("exec: new_thread_id={:?}", tid);
-        }
+    crate::info!(
+        "exec: started: {} pid={:?} entry={:#x}",
+        exec_path,
+        pid,
+        entry
+    );
+    // スケジューリング状態を報告する。
+    crate::debug!(
+        "exec: scheduler_enabled={} thread_count={}",
+        crate::task::is_scheduler_enabled(),
+        crate::task::thread_count()
+    );
+    if let Some(next) = crate::task::peek_next_thread() {
+        crate::debug!("exec: peek_next_thread -> {:?}", next);
+    } else {
+        crate::debug!("exec: peek_next_thread -> None");
+    }
 
-        // Bootstrap returns the claimed process identity, not a thread ID.
-        // Native creation returns a retained object while scheduling remains suspended.
+    // 現在のスレッドと状態別スレッド数を記録する。
+    crate::debug!(
+        "exec: current_thread={:?}",
+        crate::task::current_thread_id()
+    );
+    crate::debug!(
+        "exec: ready_count={} running_count={}",
+        crate::task::count_threads_by_state(crate::task::ThreadState::Ready),
+        crate::task::count_threads_by_state(crate::task::ThreadState::Running)
+    );
+    if let Some(tid) = add_res {
+        crate::debug!("exec: new_thread_id={:?}", tid);
+    }
 
-        crate::debug!(
-            "exec: created usermode process '{}' (pid={:?}, entry={:#x})",
-            process_name,
-            pid,
-            entry
-        );
+    // 初期起動では確保したプロセス識別子を返す。
+    // 通常の作成では実行を停止したまま保持済みオブジェクトを返す。
 
-        if let Some(handle) = created_handle.0.take() {
-            handle
-        } else {
-            pid.as_u64()
-        }
+    crate::debug!(
+        "exec: created usermode process '{}' (pid={:?}, entry={:#x})",
+        process_name,
+        pid,
+        entry
+    );
+
+    if let Some(handle) = created_handle.0.take() {
+        handle
+    } else {
+        pid.as_u64()
     }
 }
 
@@ -1169,8 +1170,8 @@ fn check_image_byte_ceiling(
         return Ok(());
     }
     use crate::mem::mapping_usage;
-    // This detached root is privately owned by the preparation guard. No
-    // process, fault handler or sibling can edit it during admission.
+    // 準備ガードが切り離したルートを専有する。受け入れ処理中は
+    // プロセス、フォルト処理、同一プロセスの別スレッドから変更できない。
     let used = mapping_usage::bytes(
         reservations
             .iter()
@@ -1237,9 +1238,13 @@ fn replace_current_process_image(
         .edit()
         .map_err(mapping_error_native)
         .and_then(|mut edit| {
-            map_elf_image(data, &mut edit, &mut measurement, Some(&authorization.identity))
-        })
-    {
+            map_elf_image(
+                data,
+                &mut edit,
+                &mut measurement,
+                Some(&authorization.identity),
+            )
+        }) {
         Ok(layout) => layout,
         Err(error) => return Err(error.into_raw()),
     };
@@ -1283,9 +1288,8 @@ fn replace_current_process_image(
     };
     initial_mappings::prepare(new_pt_phys, startup, &mut deferred_zero_regions)
         .map_err(mnu_abi::status::Error::into_raw)?;
-    // Admission precedes every destructive old-image operation, including
-    // sibling retirement, borrowed mapping revocation, TLS/context edits and
-    // launch-Handle retention. Failed preparation drops only the new root.
+    // 他スレッドの終了、借用マッピングの失効、TLS・コンテキストの変更、起動ハンドルの保持など、
+    // 旧イメージへの破壊的な操作は受け入れ後に限る。準備失敗時は新しいルートだけを破棄する。
     check_image_byte_ceiling(new_pt_phys, &deferred_zero_regions, byte_ceiling)
         .map_err(mnu_abi::status::Error::into_raw)?;
     let current_tid = match crate::task::current_thread_id() {
@@ -1304,17 +1308,16 @@ fn replace_current_process_image(
     let stack_mapping =
         unsafe { crate::task::prepare_kernel_stack_user_table(kernel_stack, new_pt_phys) }
             .ok_or(Error::ResourceUnavailable.into_raw())?;
-    // Quiescence is reversible. In particular, a failed borrowed-PTE/TLB
-    // transaction must resume siblings and keep the old stack alias/owner.
+    // 一時停止は取り消せる。借用 PTE・TLB の更新に失敗したら、
+    // 他スレッドを再開し、旧スタックの別名マッピングと所有者を保持する。
     let quiescence = crate::task::scheduler::quiesce_image_siblings(pid, current_tid);
     let _authority_commit =
         crate::task::authority_transition::begin_commit(pid).map_err(Error::into_raw)?;
-    // Siblings can revoke authority while the new image is being prepared.
-    // They are stopped now; reject stale grants before touching the old image.
-    // Both quiescence and the new VM remain rollback-owned on this failure.
+    // 準備中に他スレッドが権限を失効させ得る。停止後、旧イメージに触れる前に古い権限を拒否する。
+    // この時点では停止も新しい VM もロールバックできる。
     check_image_authorization(pid, &authorization).map_err(Error::into_raw)?;
-    // Copy opaque metadata only after sibling Handle/context mutation stops.
-    // Preparation is fallible and leaves the live context entirely untouched.
+    // 他スレッドによるハンドル・コンテキスト変更が止まってから不透明なメタデータをコピーする。
+    // 準備に失敗しても現行コンテキストには一切触れない。
     let next_context = if startup.context_updates().next().is_some() {
         Some(
             crate::task::with_process(pid, |process| {
@@ -1365,8 +1368,8 @@ fn replace_current_process_image(
     })
     .flatten();
     crate::ipc::replace_thread_image_endpoint(current_tid, next_ipc_generation);
-    // The new address space is committed. No old upcall entry, stack or saved
-    // user context may be used when this native thread enters the new image.
+    // 新アドレス空間の確定後は、旧アップコールの入口、スタック、保存済みユーザーコンテキストを
+    // 新イメージへの移行時に使用してはならない。
     crate::task::with_thread_mut(current_tid, |thread| {
         thread.clear_upcall_for_image_replace();
     });
@@ -1382,10 +1385,9 @@ fn replace_current_process_image(
     Ok((new_pt_phys, entry, initial_rsp))
 }
 
-/// Replaces the current process image from an already-authorized object
-/// handle. The kernel treats `identity` as an opaque authorization key and the
-/// startup image as an opaque byte layout plus a small set of ELF relocations;
-/// POSIX argv/envp construction remains entirely in user space.
+/// 認可済みのオブジェクトハンドルから現プロセスのイメージを置換する。
+/// `identity` は不透明な認可キーとして扱い、起動イメージは一部の ELF 再配置だけを解釈する。
+/// POSIX の argv/envp 構築はユーザー側が担う。
 pub fn process_image_replace_syscall(
     image_handle: u64,
     identity_ptr: u64,
@@ -1517,9 +1519,9 @@ fn process_image_replace_impl(
         Ok(image) => image,
         Err(errno) => return errno,
     };
-    // Entering the image abandons this kernel stack rather than unwinding it.
-    // The preparation frame has returned (dropping page_data and its guards);
-    // release every owning input buffer before the non-returning transition.
+    // イメージに移行するとカーネルスタックは巻き戻されず破棄される。
+    // 準備関数はすでに復帰し、page_data とガードは破棄済み。
+    // 復帰しない遷移の前に所有するすべての入力バッファを解放する。
     drop(executable);
     drop(startup_bytes);
     drop(identity_bytes);
@@ -1530,9 +1532,8 @@ fn process_image_replace_impl(
     }
 }
 
-/// Creates a stopped process from an authorized image object. No path lookup,
-/// argv/envp convention, credentials, child relationship, or service discovery
-/// is supplied by this entry point. The caller explicitly resumes the result.
+/// 認可済みイメージから停止中のプロセスを作成し、呼び出し元が明示的に再開する。
+/// パス検索、argv/envp 規約、資格情報、親子関係、サービス探索は提供しない。
 pub fn process_create_syscall(image_handle: u64, request_ptr: u64, request_len: u64) -> u64 {
     use mnu_abi::status::Error;
 
@@ -1611,8 +1612,8 @@ pub fn process_create_syscall(image_handle: u64, request_ptr: u64, request_len: 
     }));
     let startup = match request.startup {
         mnu_abi::process_create::InitialState::Image(startup) => {
-            // New images may reserve generic VM mappings. Context updates
-            // still apply only when replacing an existing address space.
+            // 新規イメージも汎用 VM マッピングを予約できる。
+            // コンテキストの更新は既存アドレス空間の置換時に限る。
             if startup.context_updates().next().is_some() {
                 return Error::InvalidArgument.into_raw();
             }
@@ -1676,9 +1677,9 @@ fn consume_address_space_for_create(
     use crate::mem::address_space::ConsumeError;
     use mnu_abi::status::Error;
     let pid = crate::syscall::security::current_process_id().ok_or(Error::NotReady)?;
-    // Detached roots are pinned by the image, but resize may still revoke
-    // their PTEs. Follow PROC -> image lock order through context validation
-    // and one-shot ownership transfer, then prepare the new container outside.
+    // イメージがルートを保持していても、サイズ変更で PTE が失効し得る。
+    // コンテキスト検証と一度限りの所有権移転は PROC → イメージの順でロックし、
+    // 新しいコンテナはロック外で準備する。
     crate::task::with_process(pid, |process| {
         if authorization.kind == crate::task::process::PendingExecKind::SpawnInherit
             && !process.permits_inherited_spawn_authorization(authorization)
@@ -1721,8 +1722,8 @@ fn create_from_address_space(
         Ok(process) => process,
         Err(error) => return error.into_raw(),
     };
-    // Only the explicit grants are installed. No creator table, relationship,
-    // resource policy, or execution identity is implicitly inherited.
+    // 明示的に付与された権限だけを設定する。作成者の表、関係、
+    // 資源ポリシー、実行識別情報は暗黙には継承しない。
     if let Err(error) = install_inherited_handles(&mut process, grants) {
         return error.into_raw();
     }
@@ -1744,8 +1745,8 @@ fn create_from_address_space(
     let Some(table) = process.page_table() else {
         return Error::NotReady.into_raw();
     };
-    // From installation until publication the guard owns the table. It also
-    // reclaims it on any creator-handle, kernel-stack, or thread failure.
+    // 設置から公開までガードが表を所有し、作成者ハンドル、カーネルスタック、
+    // スレッドのいずれかの作成に失敗した場合も表を回収する。
     let Some(root) = process.pending_image_root().cloned() else {
         return Error::NotReady.into_raw();
     };
@@ -1756,8 +1757,8 @@ fn create_from_address_space(
     };
     let stack_size = crate::config::kernel().exec.kernel_thread_stack_size;
     let stack = match crate::task::process::with_mapping_table(|_| {
-        // SAFETY: the consumed image root is retained by table_guard; PROC
-        // excludes backing revocation while its kernel alias is constructed.
+        // 安全性：消費したイメージのルートを table_guard が保持し、
+        // カーネル側の別名マッピングを構築する間は PROC が裏付けの失効を防ぐ。
         unsafe { crate::task::allocate_kernel_stack_in_table(stack_size, table) }
     }) {
         Some(stack) => stack,

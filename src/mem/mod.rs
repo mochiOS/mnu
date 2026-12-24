@@ -45,7 +45,7 @@ pub(crate) mod writeback_worker;
 
 /// メモリの初期化
 ///
-/// ## Arguments
+/// ## 引数
 /// - `boot_info`: ブートローダから渡される情報構造体
 pub fn init(boot_info: &'static crate::BootInfo) -> Result<()> {
     info!("Initializing memory...");
@@ -77,7 +77,7 @@ pub fn init(boot_info: &'static crate::BootInfo) -> Result<()> {
     paging::init_page_table()?;
     crate::debug!("PAGE_TABLE initialized");
 
-    // Boot still owns all CPU execution; access is narrowed again before EL0.
+    // この時点では起動処理が全 CPU を管理している。EL0 に移る前にアクセス範囲を再び制限する。
     crate::info!("Initializing kernel heap");
 
     let mut page_table_lock = paging::PAGE_TABLE.lock();
@@ -132,8 +132,8 @@ pub fn init(boot_info: &'static crate::BootInfo) -> Result<()> {
     Ok(())
 }
 
-/// Preserve the existing x86 bootstrap access scope. ARM page-table memory is
-/// privileged data and never requires disabling privileged execute-never.
+/// x86 の起動時のアクセス範囲を維持する。ARM のページ表は特権データであり、
+/// 特権モードでの実行禁止を解除する必要はない。
 #[cfg(target_arch = "x86_64")]
 fn prepare_x86_page_table_access() {
     let smap_was_enabled_for_paging = crate::cpu::is_smap_enabled();
@@ -159,10 +159,10 @@ fn prepare_x86_page_table_access() {
 
 /// メモリマップを設定してフレームアロケータを初期化
 ///
-/// ## Arguments
+/// ## 引数
 /// - `memory_map`: ブートローダから渡されるメモリマップ
 ///
-/// ## Returns
+/// ## 戻り値
 /// - `Result<()>`: 成功すればOk、失敗すればErr
 pub fn init_frame_allocator(memory_map: &'static [MemoryRegion]) -> Result<()> {
     frame::init(memory_map);

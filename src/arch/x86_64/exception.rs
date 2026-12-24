@@ -1,5 +1,4 @@
-//! x86_64 entry layouts and conversion to retained user register contexts.
-//! SYSCALL clobbers RCX/R11; interrupt frames retain both original registers.
+//! x86_64 の入口配置とユーザー状態への変換。SYSCALL は RCX/R11 を上書きするが、割り込みでは元の値を保持する。
 #[derive(Debug, Clone, Copy)]
 pub struct SyscallUserContext {
     pub rip: u64,
@@ -125,12 +124,14 @@ pub struct InterruptFrame {
     pub gprs: GeneralRegisters,
     pub iret: IretFrame,
 }
+
 #[repr(C)]
 pub struct PageFaultFrame {
     pub gprs: GeneralRegisters,
     pub error_code: u64,
     pub iret: IretFrame,
 }
+
 impl InterruptFrame {
     pub(crate) fn context(&self) -> UserUpcallContext {
         UserUpcallContext {
@@ -176,6 +177,7 @@ impl InterruptFrame {
         self.gprs.r11 = context.r11;
     }
 }
+
 impl SavedSyscallFrame {
     pub(crate) fn context(&self) -> UserUpcallContext {
         UserUpcallContext {
@@ -219,6 +221,7 @@ impl SavedSyscallFrame {
         self.num = context.rax;
     }
 }
+
 impl UserUpcallContext {
     pub(crate) fn syscall_registers(&self) -> SyscallUserContext {
         SyscallUserContext {

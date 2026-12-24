@@ -7,10 +7,8 @@ pub fn yield_now() -> u64 {
     0
 }
 
-/// thread_create syscall.
-///
-/// Creates a new usermode thread in the current process. Returns its native
-/// identity or a status::Error; POSIX thread policy remains in userspace.
+/// thread_create システムコール。現プロセスにユーザーモードのスレッドを作成し、
+/// ネイティブ識別子または status::Error を返す。POSIX のスレッド方針はユーザー側に委ねる。
 pub fn thread_create(context_ptr: u64, context_len: u64) -> u64 {
     if context_len != core::mem::size_of::<mnu_abi::ThreadCreateContext>() as u64 {
         return Error::InvalidArgument.into_raw();

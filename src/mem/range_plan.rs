@@ -1,9 +1,9 @@
 use alloc::vec::Vec;
 use mnu_abi::status::Error;
 
-/// Snapshot a fully covered address range before performing external I/O.
-/// The lookup supplies the containing region's end and optional owned work.
-/// Regions without work still participate in coverage validation.
+/// 外部入出力の前に指定範囲全体がマッピングされていることを検査する。
+/// 検索結果から領域の終端と必要に応じて処理対象を取得する。
+/// 処理対象がない区間も範囲の検査に含める。
 pub(crate) fn collect<T>(
     start: u64,
     length: u64,

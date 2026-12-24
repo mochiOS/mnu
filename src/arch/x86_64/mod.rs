@@ -1,4 +1,4 @@
-//! x86_64 implementations of the shared CPU mechanisms.
+//! 共通 CPU 機構の x86_64 実装。
 
 #[cfg(not(mnu_arch_probe))]
 pub mod cpu;
@@ -25,7 +25,7 @@ pub mod interrupts {
     #[inline]
     pub fn are_enabled() -> bool {
         let flags: u64;
-        // SAFETY: The balanced push/pop reads RFLAGS without changing it.
+        // push と pop を対にし、RFLAGS を変更せず読む。
         unsafe {
             asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags));
         }
@@ -34,8 +34,7 @@ pub mod interrupts {
 
     #[inline]
     pub fn disable() {
-        // SAFETY: Executed at kernel privilege. Keep a compiler memory barrier
-        // just as the previous x86_64 crate implementation did.
+        // カーネル特権で実行し、従来の x86_64 クレート同様にコンパイラーのメモリ障壁を維持する。
         unsafe {
             asm!("cli", options(nostack, preserves_flags));
         }
@@ -43,28 +42,26 @@ pub mod interrupts {
 
     #[inline]
     pub fn enable() {
-        // SAFETY: The kernel controls the local CPU's interrupt flag.
+        // ローカル CPU の割り込みフラグはカーネルが管理する。
         unsafe {
             asm!("sti", options(nostack, preserves_flags));
         }
     }
 
-    /// Enter idle with local interrupts masked. STI delays maskable interrupt
-    /// delivery through the following HLT, so a pending wake ends the halt.
+    /// ローカル割り込みを禁止してアイドルに入る。STI は次の HLT まで割り込み配送を遅らせるため、保留中の起床通知で停止が解除される。
     #[inline]
     pub(crate) fn enable_and_wait() {
-        // SAFETY: The kernel idle loop owns IF. Keep both instructions in
-        // one block so the compiler cannot insert work between them.
+        // カーネルのアイドルループが IF を管理する。2 命令を同じブロックに置き、別の処理が挟まるのを防ぐ。
         unsafe {
             asm!("sti", "hlt", options(nostack, preserves_flags));
         }
     }
 }
 
-/// Wait for a CPU interrupt. The caller owns the interrupt-mask policy.
+/// CPU 割り込みを待つ。マスクの管理は呼び出し元が行う。
 #[inline]
 pub fn wait_for_interrupt() {
-    // SAFETY: Executed by the privileged kernel; the caller owns IF policy.
+    // 特権カーネルで実行し、呼び出し元が IF を管理する。
     unsafe {
         core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
     }
@@ -73,7 +70,7 @@ pub fn wait_for_interrupt() {
 #[inline]
 pub fn stack_pointer() -> u64 {
     let value;
-    // SAFETY: Reading RSP neither changes the stack nor accesses memory.
+    // RSP の読み取りはスタック変更やメモリアクセスを伴わない。
     unsafe {
         core::arch::asm!("mov {}, rsp", out(reg) value, options(nomem, nostack, preserves_flags));
     }

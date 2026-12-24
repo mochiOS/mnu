@@ -1,4 +1,4 @@
-//! Early native ASLR seed, available before the heap/CSPRNG exists.
+//! ヒープと CSPRNG の準備前に使う ASLR の初期シード。
 use core::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
@@ -35,12 +35,11 @@ fn initialize() -> Option<u64> {
     let digest = hash.finalize();
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&digest[..8]);
-    // Zero is the unpublished sentinel; the digest still supplies the seed.
+    // ゼロは未公開を示す。シードはダイジェストから得る。
     Some(u64::from_le_bytes(bytes).max(1))
 }
 
-/// Retain a boot-wide seed. A counter, address or fixed constant cannot replace
-/// unavailable firmware/hardware entropy. Boot fails closed in that case.
+/// 起動中は同じシードを保持する。ファームウェアやハードウェアからエントロピーが得られない場合、カウンターやアドレス、定数で代用せず起動を中止する。
 pub fn boot_entropy_u64() -> u64 {
     let cached = BOOT_ENTROPY.load(Ordering::Acquire);
     if cached != 0 {

@@ -1,5 +1,6 @@
-//! A prepared stack alias must not detach the running image's alias or change
-//! stack ownership while a later image-preparation operation can still fail.
+//! イメージの準備がまだ失敗し得る間は、スタックの別名マッピングを準備しても、
+//! 実行中のイメージのマッピングを解除したりスタックの所有権を変更したりしない。
+
 use super::{
     map_stack_page_in_user_table, stack_slot_index, unmap_stack_from_table, KernelStackSlot,
     VirtAddr, KSTACK_PAGE_BYTES, KSTACK_SLOTS, KSTACK_SLOT_RESERVED,
@@ -14,8 +15,8 @@ pub struct PreparedKernelStack {
     committed: bool,
 }
 
-/// # Safety
-/// The target root remains owned and VM-exclusive through preparation.
+/// # 安全性
+/// 準備中は対象のルートを保持し、仮想メモリへの操作を排他する。
 pub(crate) unsafe fn prepare_kernel_stack_user_table(
     base: u64,
     target: u64,
@@ -57,8 +58,8 @@ pub(crate) unsafe fn prepare_kernel_stack_user_table(
 }
 
 impl PreparedKernelStack {
-    /// No fallible operation remains after this ownership transition. The
-    /// caller has finished admission/revocation and stopped image siblings.
+    /// 所有権の移行後には失敗し得る処理を残さない。
+    /// 呼び出し側は受け入れと失効の処理を終え、同じイメージの他スレッドを停止済み。
     pub fn commit(mut self) {
         if self.previous.user_page_table != 0
             && !unmap_stack_from_table(self.previous.user_page_table, self.base, self.mapped)

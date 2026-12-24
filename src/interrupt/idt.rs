@@ -5,9 +5,9 @@
 mod diagnostics;
 use diagnostics::dump_invalid_opcode_diagnostics;
 
+use super::user_stack::try_grow_user_stack;
 use crate::{debug, error, mem::gdt, syscall, warn};
 use spin::Once;
-use super::user_stack::try_grow_user_stack;
 use x86_64::structures::gdt::SegmentSelector;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 use x86_64::{PhysAddr, PrivilegeLevel};
@@ -74,101 +74,7 @@ fn normalize_user_iret_frame(stack_frame: &mut InterruptStackFrame) {
 pub fn init() {
     debug!("Initializing IDT...");
 
-    let idt = IDT.0.call_once(|| {
-        let mut idt = InterruptDescriptorTable::new();
-
-        // CPU例外ハンドラ
-        idt.divide_error.set_handler_fn(divide_error_handler);
-        idt.debug.set_handler_fn(debug_handler);
-        idt.non_maskable_interrupt.set_handler_fn(nmi_handler);
-        idt.breakpoint.set_handler_fn(breakpoint_handler);
-        idt.overflow.set_handler_fn(overflow_handler);
-        idt.bound_range_exceeded
-            .set_handler_fn(bound_range_exceeded_handler);
-        idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
-        idt.device_not_available
-            .set_handler_fn(device_not_available_handler);
-
-        // ダブルフォルトハンドラ（専用スタック使用）
-        unsafe {
-            idt.double_fault
-                .set_handler_fn(double_fault_handler)
-                .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
-        }
-
-        idt.invalid_tss.set_handler_fn(invalid_tss_handler);
-        idt.segment_not_present
-            .set_handler_fn(segment_not_present_handler);
-        idt.stack_segment_fault
-            .set_handler_fn(stack_segment_fault_handler);
-        idt.general_protection_fault
-            .set_handler_fn(general_protection_fault_handler);
-        unsafe {
-            // Rust の割り込み ABI では汎用レジスタが隠れるため、入口のアセンブリで
-            // 全汎用レジスタを保存し、IRET の前に CPU のエラーコードを取り除く。
-            idt.page_fault.set_handler_addr(crate::arch::memory::VirtAddr::new(
-                super::page_fault::entry as *const () as u64,
-            ));
-        }
-        idt.x87_floating_point
-            .set_handler_fn(x87_floating_point_handler);
-        idt.alignment_check.set_handler_fn(alignment_check_handler);
-        idt.machine_check.set_handler_fn(machine_check_handler);
-        idt.simd_floating_point
-            .set_handler_fn(simd_floating_point_handler);
-        idt.virtualization.set_handler_fn(virtualization_handler);
-
-        // ハードウェア割り込みハンドラ（32-47番）
-        unsafe {
-            idt[32].set_handler_addr(crate::arch::memory::VirtAddr::new(
-                super::timer::timer_interrupt_handler as *const () as u64,
-            ));
-        }
-        idt[33].set_handler_fn(keyboard_interrupt_handler); // Keyboard IRQ1 (C-2修正)
-        idt[44].set_handler_fn(mouse_interrupt_handler); // Mouse IRQ12 (PS/2 AUX)
-
-        // それ以外のハードウェア割り込みはとりあえずスタブ
-        idt[34].set_handler_fn(irq2_interrupt_handler);
-        idt[35].set_handler_fn(irq3_interrupt_handler);
-        idt[36].set_handler_fn(irq4_interrupt_handler);
-        idt[37].set_handler_fn(irq5_interrupt_handler);
-        idt[38].set_handler_fn(irq6_interrupt_handler);
-        idt[39].set_handler_fn(irq7_interrupt_handler);
-        idt[40].set_handler_fn(irq8_interrupt_handler);
-        idt[41].set_handler_fn(irq9_interrupt_handler);
-        idt[42].set_handler_fn(irq10_interrupt_handler);
-        idt[43].set_handler_fn(irq11_interrupt_handler);
-        idt[45].set_handler_fn(irq13_interrupt_handler);
-        idt[46].set_handler_fn(irq14_interrupt_handler);
-        idt[47].set_handler_fn(irq15_interrupt_handler);
-
-        // システムコール割り込み (0x80)
-        // naked functionなので、手動で設定
-        unsafe {
-            let handler_addr = syscall::syscall_interrupt_handler as *const () as u64;
-            idt[0x80]
-                .set_handler_addr(crate::arch::memory::VirtAddr::new(handler_addr))
-                .set_privilege_level(PrivilegeLevel::Ring3);
-        }
-
-        // 48-255番も念のため設定（未使用の割り込みベクタ）
-        for i in 48..=255 {
-            if i == 0x80 {
-                continue;
-            }
-            idt[i].set_handler_fn(generic_interrupt_handler);
-        }
-        unsafe {
-            idt[48].set_handler_addr(crate::arch::memory::VirtAddr::new(
-                super::timer::local_timer_interrupt_handler as *const () as u64,
-            ));
-        }
-        idt[crate::mem::tlb_shootdown::VECTOR].set_handler_fn(tlb_shootdown_handler);
-        idt[crate::task::scheduler::WAKE_VECTOR].set_handler_fn(cpu_wake_handler);
-
-        idt
-    });
-
+    let idt = IDT.0.call_once(build_idt);
     idt.load();
 
     // IDTが正しくロードされたか確認
@@ -181,12 +87,111 @@ pub fn init() {
     );
 }
 
-/// CPU例外ハンドラ
-///
-/// 一般的なCPU例外（例: ゼロ除算、無効命令など）を処理するためのハンドラ
-///
-/// ## 引数
-/// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
+/// 共通の割り込み記述子テーブルを初回だけ構築する。
+fn build_idt() -> InterruptDescriptorTable {
+    let mut idt = InterruptDescriptorTable::new();
+    install_exceptions(&mut idt);
+    install_pic_handlers(&mut idt);
+    install_system_vectors(&mut idt);
+    idt
+}
+
+fn install_exceptions(idt: &mut InterruptDescriptorTable) {
+    // CPU例外ハンドラ
+    idt.divide_error.set_handler_fn(divide_error_handler);
+    idt.debug.set_handler_fn(debug_handler);
+    idt.non_maskable_interrupt.set_handler_fn(nmi_handler);
+    idt.breakpoint.set_handler_fn(breakpoint_handler);
+    idt.overflow.set_handler_fn(overflow_handler);
+    idt.bound_range_exceeded
+        .set_handler_fn(bound_range_exceeded_handler);
+    idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
+    idt.device_not_available
+        .set_handler_fn(device_not_available_handler);
+
+    // ダブルフォルトハンドラ（専用スタック使用）
+    unsafe {
+        idt.double_fault
+            .set_handler_fn(double_fault_handler)
+            .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
+    }
+
+    idt.invalid_tss.set_handler_fn(invalid_tss_handler);
+    idt.segment_not_present
+        .set_handler_fn(segment_not_present_handler);
+    idt.stack_segment_fault
+        .set_handler_fn(stack_segment_fault_handler);
+    idt.general_protection_fault
+        .set_handler_fn(general_protection_fault_handler);
+    unsafe {
+        // Rust の割り込み ABI では汎用レジスタが隠れるため、入口のアセンブリで
+        // 全汎用レジスタを保存し、IRET の前に CPU のエラーコードを取り除く。
+        idt.page_fault
+            .set_handler_addr(crate::arch::memory::VirtAddr::new(
+                super::page_fault::entry as *const () as u64,
+            ));
+    }
+    idt.x87_floating_point
+        .set_handler_fn(x87_floating_point_handler);
+    idt.alignment_check.set_handler_fn(alignment_check_handler);
+    idt.machine_check.set_handler_fn(machine_check_handler);
+    idt.simd_floating_point
+        .set_handler_fn(simd_floating_point_handler);
+    idt.virtualization.set_handler_fn(virtualization_handler);
+}
+
+fn install_pic_handlers(idt: &mut InterruptDescriptorTable) {
+    // ハードウェア割り込みハンドラ（32-47番）
+    unsafe {
+        idt[32].set_handler_addr(crate::arch::memory::VirtAddr::new(
+            super::timer::timer_interrupt_handler as *const () as u64,
+        ));
+    }
+    idt[33].set_handler_fn(keyboard_interrupt_handler); // キーボード IRQ1（C-2 修正）
+    idt[44].set_handler_fn(mouse_interrupt_handler); // マウス IRQ12（PS/2 AUX）
+
+    // それ以外のハードウェア割り込みはとりあえずスタブ
+    idt[34].set_handler_fn(irq2_interrupt_handler);
+    idt[35].set_handler_fn(irq3_interrupt_handler);
+    idt[36].set_handler_fn(irq4_interrupt_handler);
+    idt[37].set_handler_fn(irq5_interrupt_handler);
+    idt[38].set_handler_fn(irq6_interrupt_handler);
+    idt[39].set_handler_fn(irq7_interrupt_handler);
+    idt[40].set_handler_fn(irq8_interrupt_handler);
+    idt[41].set_handler_fn(irq9_interrupt_handler);
+    idt[42].set_handler_fn(irq10_interrupt_handler);
+    idt[43].set_handler_fn(irq11_interrupt_handler);
+    idt[45].set_handler_fn(irq13_interrupt_handler);
+    idt[46].set_handler_fn(irq14_interrupt_handler);
+    idt[47].set_handler_fn(irq15_interrupt_handler);
+}
+
+fn install_system_vectors(idt: &mut InterruptDescriptorTable) {
+    // システムコール割り込み (0x80)
+    // naked functionなので、手動で設定
+    unsafe {
+        let handler_addr = syscall::syscall_interrupt_handler as *const () as u64;
+        idt[0x80]
+            .set_handler_addr(crate::arch::memory::VirtAddr::new(handler_addr))
+            .set_privilege_level(PrivilegeLevel::Ring3);
+    }
+
+    // 48-255番も念のため設定（未使用の割り込みベクタ）
+    for i in 48..=255 {
+        if i == 0x80 {
+            continue;
+        }
+        idt[i].set_handler_fn(generic_interrupt_handler);
+    }
+    unsafe {
+        idt[48].set_handler_addr(crate::arch::memory::VirtAddr::new(
+            super::timer::local_timer_interrupt_handler as *const () as u64,
+        ));
+    }
+    idt[crate::mem::tlb_shootdown::VECTOR].set_handler_fn(tlb_shootdown_handler);
+    idt[crate::task::scheduler::WAKE_VECTOR].set_handler_fn(cpu_wake_handler);
+}
+
 extern "x86-interrupt" fn tlb_shootdown_handler(mut stack_frame: InterruptStackFrame) {
     let entered_from_user = enter_from_user(&stack_frame);
     normalize_user_iret_frame(&mut stack_frame);
@@ -199,7 +204,9 @@ extern "x86-interrupt" fn cpu_wake_handler(mut stack_frame: InterruptStackFrame)
     let entered_from_user = enter_from_user(&stack_frame);
     normalize_user_iret_frame(&mut stack_frame);
     crate::smp::local_apic_eoi();
-    crate::task::scheduler::reschedule_on_wake(stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3);
+    crate::task::scheduler::reschedule_on_wake(
+        stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3,
+    );
     leave_to_user(entered_from_user);
 }
 
@@ -591,8 +598,8 @@ pub(super) fn page_fault_handler(
         crate::performance::AllocationSubsystem::PageFault,
     );
     crate::performance::increment(crate::performance::CounterMetric::PageFaults, 1);
-    use x86_64::registers::control::Cr2;
     use crate::arch::memory::VirtAddr;
+    use x86_64::registers::control::Cr2;
 
     let faulting_addr = Cr2::read().unwrap_or(VirtAddr::new(0));
     let is_user_mode = error_code.contains(x86_64::structures::idt::PageFaultErrorCode::USER_MODE);
@@ -606,31 +613,36 @@ pub(super) fn page_fault_handler(
     let user_page_table = core::cell::LazyCell::new(|| {
         crate::task::current_thread_id()
             .and_then(|tid| crate::task::with_thread(tid, |thread| thread.process_id()))
-            .and_then(|pid| crate::task::with_process(pid, |process| process.page_table()).flatten())
+            .and_then(|pid| {
+                crate::task::with_process(pid, |process| process.page_table()).flatten()
+            })
     });
 
     let mut copy_on_write_failed = false;
-    if is_user_mode
+    let cow_table = if is_user_mode
         && error_code.contains(x86_64::structures::idt::PageFaultErrorCode::PROTECTION_VIOLATION)
         && error_code.contains(x86_64::structures::idt::PageFaultErrorCode::CAUSED_BY_WRITE)
     {
-        if let Some(table) = *user_page_table {
-            match crate::syscall::process::resolve_user_copy_on_write(table, faulting_addr.as_u64())
-            {
-                Ok(true) => {
-                    leave_to_user(entered_from_user);
-                    return;
-                }
-                Ok(false) => {}
-                Err(crate::Kernel::Memory(crate::result::Memory::Busy)) => {
-                    crate::task::yield_now();
-                    leave_to_user(entered_from_user);
-                    return;
-                }
-                Err(error) => {
-                    warn!("copy-on-write fault resolution failed: {:?}", error);
-                    copy_on_write_failed = true;
-                }
+        *user_page_table
+    } else {
+        None
+    };
+
+    if let Some(table) = cow_table {
+        match crate::syscall::process::resolve_user_copy_on_write(table, faulting_addr.as_u64()) {
+            Ok(true) => {
+                leave_to_user(entered_from_user);
+                return;
+            }
+            Ok(false) => {}
+            Err(crate::Kernel::Memory(crate::result::Memory::Busy)) => {
+                crate::task::yield_now();
+                leave_to_user(entered_from_user);
+                return;
+            }
+            Err(error) => {
+                warn!("copy-on-write fault resolution failed: {:?}", error);
+                copy_on_write_failed = true;
             }
         }
     }
@@ -710,27 +722,7 @@ pub(super) fn page_fault_handler(
     }
 
     if is_user_mode {
-        if let Some(tid) = crate::task::current_thread_id() {
-            if let Some((pid, name)) = crate::task::with_thread(tid, |t| {
-                let pid = t.process_id();
-                let name = crate::task::with_process(pid, |p| {
-                    let mut s = alloc::string::String::new();
-                    s.push_str(p.name());
-                    s
-                })
-                .unwrap_or_else(|| alloc::string::String::from("<unknown>"));
-                (pid, name)
-            }) {
-                error!(
-                    "Faulting user context: pid={:?}, tid={:?}, process='{}', rip={:#x}, rsp={:#x}",
-                    pid,
-                    tid,
-                    name,
-                    stack_frame.instruction_pointer.as_u64(),
-                    stack_frame.stack_pointer.as_u64()
-                );
-            }
-        }
+        log_faulting_user(&stack_frame);
 
         error!("Terminating faulting user process");
         debug!("{:#?}", stack_frame);
@@ -933,4 +925,27 @@ fn halt_forever() -> ! {
     loop {
         crate::arch::wait_for_interrupt();
     }
+}
+
+fn log_faulting_user(stack_frame: &InterruptStackFrame) {
+    let Some(tid) = crate::task::current_thread_id() else {
+        return;
+    };
+    let Some((pid, name)) = crate::task::with_thread(tid, |t| {
+        let pid = t.process_id();
+        let name = crate::task::with_process(pid, |p| alloc::string::String::from(p.name()))
+            .unwrap_or_else(|| alloc::string::String::from("<unknown>"));
+        (pid, name)
+    }) else {
+        return;
+    };
+
+    error!(
+        "Faulting user context: pid={:?}, tid={:?}, process='{}', rip={:#x}, rsp={:#x}",
+        pid,
+        tid,
+        name,
+        stack_frame.instruction_pointer.as_u64(),
+        stack_frame.stack_pointer.as_u64()
+    );
 }

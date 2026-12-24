@@ -1,5 +1,4 @@
-//! CPU mechanisms selected at compile time. Product and device policy do not
-//! belong here; shared kernel code must not depend on an instruction set.
+//! コンパイル時に選択する CPU 機構。製品やデバイスの方針を持たず、共通カーネルを命令セットに依存させない。
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64/mod.rs"]
@@ -50,7 +49,7 @@ pub use selected::usermode;
 pub mod interrupts;
 pub use selected::{stack_pointer, wait_for_interrupt};
 
-/// Stop this CPU without allowing normal interrupt handlers to resume work.
+/// 通常の割り込み処理を再開させずにこの CPU を停止する。
 pub fn halt() -> ! {
     interrupts::disable();
     loop {

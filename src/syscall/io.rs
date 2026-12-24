@@ -24,10 +24,8 @@ fn caller_has_port_io_access(port: u64, width: u64) -> bool {
     })
 }
 
-/// Writes raw bytes to the kernel's early diagnostic console.
-///
-/// This is a native debugging mechanism, not a POSIX file descriptor or
-/// standard-stream operation. Normal application I/O uses object handles.
+/// 初期診断用コンソールに生のバイト列を書き込む。
+/// POSIX のファイル記述子や標準ストリームとは独立したデバッグ機構で、通常の I/O はハンドルを使う。
 pub fn debug_write(buf_ptr: u64, len: u64) -> u64 {
     if !crate::syscall::security::caller_has_any_capability(&[Capability::KernelDebug]) {
         return Error::AccessDenied.into_raw();
@@ -42,8 +40,8 @@ pub fn debug_write(buf_ptr: u64, len: u64) -> u64 {
     if buf_ptr == 0 || buf_ptr.checked_add(len).is_none() {
         return Error::InvalidAddress.into_raw();
     }
-    // Alignment keeps this fixed buffer inside one physical page. Hypercalls
-    // consume guest physical addresses, including on guarded kernel stacks.
+    // 固定バッファが物理ページをまたがないよう境界を揃える。
+    // ガード付きカーネルスタックでもハイパーコールにはゲスト物理アドレスを渡す。
     #[repr(align(32))]
     struct DebugBuffer([u8; 32]);
     let mut buffer = DebugBuffer([0u8; 32]);
@@ -51,59 +49,52 @@ pub fn debug_write(buf_ptr: u64, len: u64) -> u64 {
     let mut done = 0usize;
     while done < len as usize {
         let count = bytes.len().min(len as usize - done);
-        if let Err(error) =
-            crate::syscall::copy_from_user_native(buf_ptr + done as u64, &mut bytes[..count])
-        {
-            return if done == 0 {
-                error.into_raw()
-            } else {
-                done as u64
-            };
+        let chunk = &mut bytes[..count];
+        let result = crate::syscall::copy_from_user_native(buf_ptr + done as u64, chunk)
+            .and_then(|()| write_debug_chunk(chunk));
+        let written = match result {
+            Ok(written) => written,
+            Err(error) => return debug_progress(done, error),
+        };
+
+        done += written;
+        if written != count {
+            return debug_progress(done, Error::NotReady);
         }
-        if crate::hypervisor_guest::is_active() {
-            let Some(physical) =
-                crate::mem::paging::translate_addr(crate::arch::memory::VirtAddr::new(bytes.as_ptr() as u64))
-            else {
-                return if done == 0 {
-                    Error::BackingFailure.into_raw()
-                } else {
-                    done as u64
-                };
-            };
-            let result = crate::hypervisor_guest::invoke(
-                mnu_abi::hypervisor::HypercallNumber::ConsoleWrite,
-                physical.as_u64(),
-                count as u64,
-                0,
-            );
-            if result != mnu_abi::hypervisor::HYPERCALL_SUCCESS {
-                return if done == 0 {
-                    Error::BackingFailure.into_raw()
-                } else {
-                    done as u64
-                };
-            }
-            done += count;
-        } else {
-            let written = match console::try_write_direct(&bytes[..count]) {
-                Ok(written) => written,
-                Err(error) => return if done == 0 { error.into_raw() } else { done as u64 },
-            };
-            done += written;
-            if written != count {
-                return if done == 0 {
-                    Error::NotReady.into_raw()
-                } else {
-                    done as u64
-                };
-            }
-        }
-        // Neither a UART lock nor a usercopy pin survives a scheduling point.
+
+        // スケジューリング前に UART ロックとユーザーコピー用の固定を解除する。
         if done < len as usize {
             crate::task::yield_now();
         }
     }
     done as u64
+}
+
+fn debug_progress(done: usize, error: Error) -> u64 {
+    if done == 0 {
+        error.into_raw()
+    } else {
+        done as u64
+    }
+}
+
+fn write_debug_chunk(bytes: &[u8]) -> Result<usize, Error> {
+    if !crate::hypervisor_guest::is_active() {
+        return console::try_write_direct(bytes);
+    }
+
+    let address = crate::arch::memory::VirtAddr::new(bytes.as_ptr() as u64);
+    let physical = crate::mem::paging::translate_addr(address).ok_or(Error::BackingFailure)?;
+    let result = crate::hypervisor_guest::invoke(
+        mnu_abi::hypervisor::HypercallNumber::ConsoleWrite,
+        physical.as_u64(),
+        bytes.len() as u64,
+        0,
+    );
+    if result != mnu_abi::hypervisor::HYPERCALL_SUCCESS {
+        return Err(Error::BackingFailure);
+    }
+    Ok(bytes.len())
 }
 
 pub fn port_in(port: u64, width: u64) -> u64 {
@@ -114,7 +105,7 @@ pub fn port_in(port: u64, width: u64) -> u64 {
         Ok(port) => port,
         Err(_) => return Error::InvalidArgument.into_raw(),
     };
-    // SAFETY: The shared authority check covers every byte of this range.
+    // 安全性：共通の権限検査で範囲全体を確認済み。
     unsafe { crate::arch::port_io::read(port, width) }.unwrap_or_else(Error::into_raw)
 }
 
@@ -126,7 +117,7 @@ pub fn port_out(port: u64, value: u64, width: u64) -> u64 {
         Ok(port) => port,
         Err(_) => return Error::InvalidArgument.into_raw(),
     };
-    // SAFETY: The shared authority check covers every byte of this range.
+    // 安全性：共通の権限検査で範囲全体を確認済み。
     match unsafe { crate::arch::port_io::write(port, value, width) } {
         Ok(()) => SUCCESS,
         Err(error) => error.into_raw(),

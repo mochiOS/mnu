@@ -42,7 +42,7 @@ impl State {
     }
 
     fn wake(&self, waiters: Vec<u64>) {
-        // Never invoke scheduler/observer callbacks while admission is locked.
+        // 受け入れ判定のロック中はスケジューラーや監視側を呼ばない。
         for waiter in waiters {
             (self.wake)(waiter);
         }
@@ -54,7 +54,7 @@ impl State {
     }
 }
 
-/// Weak registrations do not outlive their backing or active I/O owners.
+/// 弱参照の登録によって共有元や入出力の所有者の寿命を延ばさない。
 pub(crate) struct Registry<K> {
     gates: Vec<(K, Weak<State>)>,
 }
@@ -64,8 +64,8 @@ impl<K: PartialEq> Registry<K> {
         Self { gates: Vec::new() }
     }
 
-    /// Reuse a live backing's gate without allocation. Construct and register
-    /// a new gate only after reserving its weak-registration slot.
+    /// 使用中の共有元の排他制御は追加確保せず再利用する。
+    /// 新規登録時には弱参照用の枠を先に確保する。
     pub(crate) fn try_get<E>(
         &mut self,
         key: K,
@@ -117,27 +117,27 @@ impl IoLock {
     pub(crate) fn is_unavailable(&self) -> bool {
         self.0.unavailable.load(Ordering::Acquire)
     }
-    /// Caller serializes cache publication through its cache/VM lock.
+    /// 呼び出し元はキャッシュか仮想メモリのロックで公開を直列化する。
     pub(crate) fn advance_generation(&self) {
         self.0.generation.fetch_add(1, Ordering::AcqRel);
     }
-    /// A resource owner must not wait for an I/O caller that may itself be
-    /// waiting for that owner's reply. Failed admission leaves ownership alone.
+    fn acquire_if_idle(&self) -> Option<IoGuard> {
+        let mut admission = self.0.admission.lock();
+        if admission.locked || !admission.waiting.is_empty() {
+            return None;
+        }
+        admission.locked = true;
+        Some(IoGuard(self.0.clone()))
+    }
+
+    /// 資源の所有者は自分の応答を待っている可能性がある呼び出し元を待たない。
+    /// 受け入れ失敗時は所有権を変更しない。
     pub(crate) fn try_lock(&self) -> Result<Option<IoGuard>, Unavailable> {
         if self.is_unavailable() {
             return Err(Unavailable);
         }
-        let guard = {
-            let mut admission = self.0.admission.lock();
-            if admission.locked || !admission.waiting.is_empty() {
-                None
-            } else {
-                admission.locked = true;
-                Some(IoGuard(self.0.clone()))
-            }
-        };
-        // An unavailable owner can release between the first check and
-        // acquisition. Never turn that handoff into healthy I/O admission.
+        let guard = self.acquire_if_idle();
+        // 最初の検査後に利用不能な所有者が解放する場合がある。取得後にも状態を確認する。
         if self.is_unavailable() {
             drop(guard);
             Err(Unavailable)
@@ -146,11 +146,9 @@ impl IoLock {
         }
     }
 
-    /// Register an owned, cancellable place ahead of NEW ordinary I/O.
-    /// Existing I/O is not interrupted and this call never waits for it.
-    /// Keep the intent alive while serving outstanding provider calls; merely
-    /// remembering contention without an owner would strand later callers.
-    /// Failed registration leaves both admission and generation unchanged.
+    /// 処理中の入出力を中断せず、後続の通常入出力より先に取り消し可能な待機枠を登録する。
+    /// 実行中の要求に応答する間も所有者が枠を保持する。所有者のない競合記録は後続を止めてしまう。
+    /// 登録失敗時は受け入れ状態と世代を変えない。
     pub(crate) fn intent(&self) -> Result<IoIntent, IntentError> {
         if self.is_unavailable() {
             return Err(IntentError::Unavailable);
@@ -172,29 +170,28 @@ impl IoLock {
             ticket: Some(ticket),
         })
     }
-    /// Waiting must cooperate with the scheduler; this is not an IRQ spinlock.
+    /// 待機時にはスケジューラーへ実行権を譲る。割り込み用のスピンロックとして使わない。
     pub(crate) fn lock(&self, mut wait: impl FnMut()) -> Result<IoGuard, Unavailable> {
         loop {
-            if let Some(guard) = self.try_lock()? {
-                return Ok(guard);
-            }
-            wait();
+            let Some(guard) = self.try_lock()? else {
+                wait();
+                continue;
+            };
+            return Ok(guard);
         }
     }
 }
 
-/// A queue position, not storage permission or a mapping reservation. No VM
-/// state changes until the acquired IoGuard is explicitly reserved. Ordinary
-/// I/O cannot barge ahead of an intent; intents themselves are FIFO. Dropping
-/// one removes just that position, including cancellation in the middle.
+/// 待機順だけを確保し、保存領域の操作権限やマッピングの予約は与えない。
+/// 取得後に明示的に予約するまで仮想メモリの状態を変えない。通常の入出力は待機列を追い越せない。
+/// 到着順を維持し、途中で取り消した場合も該当する枠だけを取り除く。
 pub(crate) struct IoIntent {
     gate: IoLock,
     ticket: Option<u64>,
 }
 
 impl IoIntent {
-    /// Readiness is only an observation. It neither consumes this position nor
-    /// grants access to the backing. Register and recheck before sleeping.
+    /// 準備状態の照会では待機枠を消費せず、共有元への権限も与えない。待機前に登録して再検査する。
     pub(crate) fn ready(&self) -> Result<bool, IntentError> {
         let ticket = self.ticket.ok_or(IntentError::Consumed)?;
         let admission = self.gate.0.admission.lock();
@@ -230,8 +227,7 @@ impl IoIntent {
             .retain(|entry| *entry != waiter);
     }
 
-    /// Poll without sleeping/IPC and consume the position exactly once on
-    /// success. All owner-death/cancellation paths can simply drop the intent.
+    /// 待機や IPC を行わずに試し、成功時だけ待機枠を消費する。所有者終了や取り消し時は枠の破棄で済む。
     pub(crate) fn try_acquire(&mut self) -> Result<Option<IoGuard>, IntentError> {
         let ticket = self.ticket.ok_or(IntentError::Consumed)?;
         if self.gate.is_unavailable() {
@@ -257,23 +253,24 @@ impl IoIntent {
 
 impl Drop for IoIntent {
     fn drop(&mut self) {
-        if let Some(ticket) = self.ticket.take() {
-            let mut admission = self.gate.0.admission.lock();
-            if let Some(index) = admission.waiting.iter().position(|entry| *entry == ticket) {
-                admission.waiting.remove(index);
-            }
-            let waiters = core::mem::take(&mut admission.waiters);
-            drop(admission);
-            self.gate.0.wake(waiters);
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let mut admission = self.gate.0.admission.lock();
+        if let Some(index) = admission.waiting.iter().position(|entry| *entry == ticket) {
+            admission.waiting.remove(index);
         }
+        let waiters = core::mem::take(&mut admission.waiters);
+        drop(admission);
+        self.gate.0.wake(waiters);
     }
 }
 
 pub(crate) struct IoGuard(Arc<State>);
 
 impl IoGuard {
-    /// Caller holds its cache/publication lock while starting the reservation.
-    /// Exclude new page admission and invalidate outstanding snapshots.
+    /// 予約開始時は呼び出し元が公開用のロックを保持する。
+    /// 新規ページの受け入れを止め、以前に取得された内容を無効化する。
     pub(crate) fn reserve(self) -> Reservation {
         self.0.reserved.store(true, Ordering::Release);
         self.0.generation.fetch_add(1, Ordering::AcqRel);
@@ -281,16 +278,14 @@ impl IoGuard {
     }
 }
 
-/// Excludes backing I/O and page publication until commit or cancellation.
+/// 確定または取り消しまで共有元の入出力とページ公開を排除する。
 pub(crate) struct Reservation {
     guard: IoGuard,
 }
 
 impl Reservation {
-    /// Latch failure under the caller's cache/VM publication exclusion, after
-    /// revoking mappings which must no longer expose this backing. Dropping
-    /// the reservation releases admission, but never clears this failure.
-    /// This primitive alone does not perform revocation or resolve storage I/O.
+    /// 公開の排他中に該当マッピングを解除してから、共有元の利用不能を記録する。
+    /// 予約を手放してもこの記録は消えない。この処理だけでは解除や入出力の結果確定は行わない。
     pub(crate) fn mark_unavailable(&self) {
         if !self.guard.0.unavailable.swap(true, Ordering::AcqRel) {
             self.guard.0.generation.fetch_add(1, Ordering::AcqRel);
@@ -302,7 +297,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.guard.0.reserved.store(false, Ordering::Release);
-        // IoGuard drops afterward, so new I/O cannot enter a reserved backing.
+        // 入出力の排他はこの後に解除されるため、予約中に新たな入出力が入ることはない。
     }
 }
 

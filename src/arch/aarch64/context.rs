@@ -1,7 +1,6 @@
-//! EL1 kernel continuation for the base AAPCS64 / FP-SIMD register set.
-//! Exception entry must retain caller-saved registers before scheduling. This
-//! mechanism does not replace that frame, switch address spaces or install TLS.
-//! SVE/SME must remain disabled until their extended state has its own save path.
+//! AAPCS64 基本レジスタと FP/SIMD を使う EL1 のカーネル実行状態。
+//! 例外入口でスケジュール前に呼び出し側保存レジスタを退避する。ここでは例外フレームの置換、アドレス空間の切り替え、TLS 設定を行わない。
+//! 拡張状態の保存に対応するまで SVE/SME は無効にしておく。
 
 #[cfg(any(target_feature = "sve", target_feature = "sme"))]
 compile_error!("AArch64 kernel contexts do not yet preserve SVE/SME state");
@@ -9,8 +8,7 @@ compile_error!("AArch64 kernel contexts do not yet preserve SVE/SME state");
 #[derive(Debug, Clone, Copy)]
 #[repr(C, align(16))]
 pub struct Context {
-    // x19..x29 (including FP), followed by LR. Assembly offsets below are part
-    // of this internal kernel frame, not a user-controlled register ABI.
+    // x19～x29（FP を含む）の後に LR が続く。アセンブリのオフセットはカーネル内部のフレーム専用。
     callee_saved: [u64; 12],
     sp: u64,
     pc: u64,
@@ -41,13 +39,11 @@ impl Context {
         }
     }
 
-    /// Prepare an EL1 entry with a terminal frame and a 16-byte aligned SP.
-    /// Debug, SError and FIQ start masked; only the requested IRQ state varies.
+    /// 終端フレームと 16 バイト境界の SP で EL1 入口を準備する。デバッグ、SError、FIQ はマスクし IRQ だけを指定に従わせる。
     ///
-    /// # Safety
-    /// `stack_top` must be 16-byte aligned with at least 16 writable bytes below
-    /// it, exclusively owned by this context. Both code addresses must be valid
-    /// kernel entry points. FP/SIMD access must be enabled before switching.
+    /// # 安全条件
+    /// stack_top は 16 バイト境界に置き、直下の 16 バイト以上を排他的に書き込めること。
+    /// 両コードアドレスは有効なカーネル入口であり、切り替え前に FP/SIMD が使えること。
     pub unsafe fn for_kernel_entry(
         entry: u64,
         stack_top: u64,
@@ -57,8 +53,8 @@ impl Context {
         let mut context = Self::new();
         context.sp = stack_top - 16;
         context.pc = entry;
-        context.callee_saved[10] = context.sp; // x29: terminal frame
-        context.callee_saved[11] = return_address; // x30: entry's return address
+        context.callee_saved[10] = context.sp; // x29 は終端フレームを指す。
+        context.callee_saved[11] = return_address; // x30 は入口の戻り先を指す。
         context.daif = if interrupts_enabled { 0x340 } else { 0x3c0 };
         unsafe {
             (context.sp as *mut u64).write(0);
@@ -89,17 +85,13 @@ const _: () = {
     assert!(core::mem::align_of::<Context>() == 16);
 };
 
-/// Save a kernel continuation and resume another one on this CPU.
-/// All 128 bits of every FP/SIMD register are saved, beyond the base AAPCS64
-/// callee-save requirement, so a preempted exception frame can retain FP state.
+/// この CPU のカーネル実行状態を保存して別の状態を再開する。
+/// プリエンプトされた例外フレームのため、AAPCS64 の最低要件を超えて全 FP/SIMD レジスタを 128 ビットずつ保存する。
 ///
-/// # Safety
-/// Both contexts and their stacks must be valid, aligned, exclusively owned
-/// kernel memory mapped in the active address space. FP/SIMD must be enabled.
-/// `outgoing_marker` must point to this CPU's live aligned AtomicU64 handoff
-/// marker, published before selecting the incoming thread. The caller retains
-/// ownership until its release-clear, which occurs only after saving the old
-/// context and abandoning the old stack. Contexts must not contain user input.
+/// # 安全条件
+/// 両コンテキストとスタックは、現アドレス空間にマップされた整列済みの専有カーネルメモリに置き、ユーザー入力を含めない。FP/SIMD は有効にする。
+/// outgoing_marker は次のスレッドの選択前に公開した、この CPU の有効かつ整列済みの AtomicU64 を指すこと。
+/// 旧状態の保存とスタックの使用が終わり、Release でクリアするまで呼び出し元が所有する。
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn switch_context(
@@ -169,7 +161,7 @@ pub unsafe extern "C" fn switch_context(
         "ldp x11, x16, [x1, #96]",
         "ldp x9, x10, [x1, #112]",
         "mov sp, x11",
-        // No accesses to the old context or stack may follow this release.
+        // Release 後は旧コンテキストとスタックに触れない。
         "stlr xzr, [x2]",
         "msr nzcv, x9",
         "msr daif, x10",

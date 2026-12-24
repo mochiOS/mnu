@@ -33,12 +33,11 @@ struct ResumeRegisters {
 /// # 注意
 /// この関数は戻らない
 ///
-/// # Safety
+/// # 安全条件
 /// `entry` と `user_stack` はユーザー空間の有効な実行/スタックアドレスである必要がある。
 pub unsafe fn jump_to_usermode(entry: u64, user_stack: u64, user_arg0: u64) -> ! {
-    // Pin this CPU's current-thread identity and CR3 until iretq restores IF.
-    // An IRQ after the user CR3 switch still sees a ring-0 frame and cannot
-    // restore that CR3 after scheduling another address space.
+    // iretq が IF を戻すまでこの CPU のスレッドと CR3 を固定する。
+    // ユーザー CR3 への切り替え後も IRQ はリング 0 のフレームを見るため、他のアドレス空間に移ると元の CR3 を復元できない。
     crate::arch::interrupts::disable();
     let user_cs = gdt::user_code_selector() as u64 | 3; // RPL=3
     let user_ss = gdt::user_data_selector() as u64 | 3; // RPL=3
@@ -133,8 +132,7 @@ pub unsafe fn jump_to_usermode(entry: u64, user_stack: u64, user_arg0: u64) -> !
         in("r9") user_stack,
         in("r10") user_cs,
         in("r12") entry,
-        // RAX and R11 are scratch registers during frame construction.
-        // Bind the entry argument directly to its userspace ABI register.
+        // フレーム構築中の RAX と R11 は作業用。入口引数はユーザー ABI のレジスタに直接割り当てる。
         in("rdi") user_arg0,
         options(noreturn)
     )
@@ -155,7 +153,7 @@ fn read_gdtr() -> (u64, u16) {
 
 /// 保存した syscall 文脈と明示的な RAX 値でユーザーモードへ復帰する。
 ///
-/// # Safety
+/// # 安全条件
 /// `context` と `fs_base` は現在のプロセスの有効な復帰文脈である必要がある。
 pub unsafe fn resume_usermode(
     context: crate::task::thread::SyscallUserContext,

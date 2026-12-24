@@ -1,5 +1,5 @@
-//! Immutable execution-image origin and native authority ceilings.
-//! This records provenance; possessing it does not grant any authority.
+//! 実行イメージの不変の出所とネイティブ権限の上限を記録する。
+//! この記録を持つだけでは権限を得られない。
 
 use super::process::{ApplicationIdentity, PendingExecKind, PendingExecSecurity};
 use super::{PrivilegeLevel, Process};
@@ -15,8 +15,8 @@ pub struct ImageOrigin {
 }
 
 impl ImageOrigin {
-    /// Missing measurement/identity is distinct from a failed owned copy.
-    /// Callers must not turn allocation failure into an unmeasured image.
+    /// 計測値や識別情報が存在しない場合と、複製のためのメモリ確保に失敗した場合を区別する。
+    /// 後者を未計測のイメージとして扱ってはならない。
     pub fn capture(process: &Process) -> Result<Option<Self>, mnu_abi::status::Error> {
         let Some(identity) = process.application_identity() else {
             return Ok(None);
@@ -33,9 +33,8 @@ impl ImageOrigin {
         }))
     }
 
-    /// A mutable runtime image must never gain authority by being presented as
-    /// a fresh, signed executable. Require both original measurement/identity
-    /// and attenuation of the source's actual authority at capture time.
+    /// 変更可能な実行中のイメージを署名済みの新規実行ファイルとして扱い、権限を拡大させない。
+    /// 元の計測値と識別情報を確認し、取得時点で実際に持っていた権限の範囲に制限する。
     pub fn permits(&self, authorization: &PendingExecSecurity) -> bool {
         matches!(
             authorization.kind,

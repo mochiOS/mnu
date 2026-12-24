@@ -1,4 +1,4 @@
-//! Shared I/O objects referenced by native kernel Handles.
+//! カーネルのハンドルが参照する共有入出力オブジェクト。
 
 use alloc::sync::Arc;
 
@@ -23,13 +23,13 @@ impl FileHandleCap {
     }
 }
 
-/// Shared native byte-stream endpoint state, independent of POSIX descriptors.
+/// POSIX 記述子とは独立したバイトストリームの端点の共有状態。
 pub struct OpenFile {
-    /// Native stream identity in the global stream table.
+    /// 大域ストリーム表内での識別子。
     pub pipe_id: Option<usize>,
     /// パイプの書き込み端の場合 true
     pub pipe_write: bool,
-    /// Native object behavior flags. These are independent of any POSIX ABI.
+    /// オブジェクトの動作を指定するフラグ。POSIX ABI には依存しない。
     pub io_options: u64,
 }
 
@@ -51,19 +51,19 @@ impl Drop for OpenFile {
     }
 }
 
-/// Native Handle reference to a shared I/O object.
+/// 共有入出力オブジェクトへのハンドル参照。
 ///
-/// Per-reference rights are separate from the shared object state.
+/// 参照ごとの権限はオブジェクトの共有状態から切り離して管理する。
 pub struct FileHandle {
     pub open: Arc<SpinLock<OpenFile>>,
-    /// Operations permitted through this reference.
+    /// この参照を通じて許可される操作。
     pub cap: FileHandleCap,
 }
 
 impl FileHandle {
     pub(crate) fn try_stream_pair(pipe_id: usize) -> Result<(Self, Self), mnu_abi::status::Error> {
-        // Both endpoint owners exist before either allocation can fail. Their
-        // Drops balance the stream table's initial reader/writer references.
+        // どちらの確保が失敗しても、両端の所有者はすでに存在する。
+        // それぞれの破棄時にストリーム表の初期読み取り・書き込み参照を解放する。
         let read = OpenFile::new_pipe(pipe_id, false);
         let write = OpenFile::new_pipe(pipe_id, true);
         let read = Self {

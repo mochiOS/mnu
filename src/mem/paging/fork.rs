@@ -1,9 +1,9 @@
 //! 子のアドレス空間を作り、ユーザー領域のページを複製する。
 
 use super::{
-    ForkPagePolicy, PageTable, PageTableEntry, PageTableFlags as Flags, PhysAddr, RESIDENT_RAM,
-    VirtAddr, create_user_page_table, destroy_user_page_table, flush_page_if_active,
-    physical_memory_offset, record_user_leaf_change, retain_shared_user_frame,
+    create_user_page_table, destroy_user_page_table, flush_page_if_active, physical_memory_offset,
+    record_user_leaf_change, retain_shared_user_frame, ForkPagePolicy, PageTable, PageTableEntry,
+    PageTableFlags as Flags, PhysAddr, VirtAddr, RESIDENT_RAM,
 };
 use crate::mem::{cow_access, frame};
 use crate::result::{Kernel, Memory, Result};
@@ -170,7 +170,10 @@ impl<F: Fn(u64) -> ForkPagePolicy> Fork<'_, F> {
         if policy == ForkPagePolicy::Exclude {
             return Ok(());
         }
-        if policy != ForkPagePolicy::Shared {
+
+        let flags = if policy == ForkPagePolicy::Shared {
+            pte.flags()
+        } else {
             let shared_flags = Flags::from_bits_retain(cow_access::clone_private(
                 pte.flags().bits(),
                 policy.private_write_authorized(pte.flags()),
@@ -178,14 +181,15 @@ impl<F: Fn(u64) -> ForkPagePolicy> Fork<'_, F> {
             pte.set_addr(pte.addr(), shared_flags);
             // 共有に失敗しても親の書き込み権限を残さない。
             flush_page_if_active(self.source, vaddr);
-        }
+            shared_flags
+        };
 
         share_page(
             self.destination,
             self.root,
             vaddr,
             pte.addr().as_u64(),
-            pte.flags(),
+            flags,
             self.offset,
         )?;
         self.shared += 1;

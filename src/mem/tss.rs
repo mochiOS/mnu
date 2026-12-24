@@ -59,8 +59,8 @@ fn allocate_stack(size: usize) -> Option<u64> {
         .start_address()
         .as_u64()
         .checked_add(crate::mem::paging::physical_memory_offset()?)? as *mut u8;
-    // SAFETY: The contiguous frames are owned permanently by this CPU's TSS,
-    // and the HHDM pointer spans at least `size` writable bytes.
+    // この CPU の TSS が連続したフレームを恒久的に所有し、
+    // 物理メモリの直接マッピング先には少なくとも指定バイト数を書き込める。
     unsafe {
         pointer.write_bytes(0, size);
     }
@@ -89,7 +89,7 @@ fn cpu_stacks(cpu: usize) -> CpuStacks {
 
 /// TSSを初期化して返す
 ///
-/// ## Returns
+/// ## 戻り値
 /// - 初期化されたTSSへの参照
 #[allow(unused_unsafe)]
 pub fn init() -> &'static TaskStateSegment {
@@ -137,7 +137,7 @@ pub fn init() -> &'static TaskStateSegment {
 ///
 /// コンテキストスイッチ時に呼び出し、次のスレッドのカーネルスタックを設定する
 ///
-/// ## Arguments
+/// ## 引数
 /// - `rsp`: 新しいRSP0の値 (次のスレッドのカーネルスタックのアドレス)
 pub fn set_rsp0(rsp: u64) {
     if let Some(tss) = TSS[crate::percpu::current_cpu_id()].get() {

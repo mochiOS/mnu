@@ -1,23 +1,20 @@
-//! Immediate PTE tokens remain bound to their original VM-lock scope. A
-//! recorded token contains coordinates, not a borrowed page-table pointer;
-//! every later edit rewalks and checks the still-suspended entry under VM lock.
-//! On x86 every entry here comes from the supervisor direct map. Leave
-//! SMAP/SMEP enabled for the entire transaction, including rollback.
+//! 退避直後の操作は元の仮想メモリのロック中に限る。
+//! 後で操作する記録にはポインターを残さず、位置から再検索して退避状態を確認する。
+//! x86 では特権側の直接マッピングを使い、復元も含めて SMAP と SMEP を有効に保つ。
 use super::{
-    Kernel, Memory, PageTableEntry, PageTableFlags, Result, physical_memory_offset,
-    release_user_frame, with_user_leaf_entry_mut,
+    physical_memory_offset, release_user_frame, with_user_leaf_entry_mut, Kernel, Memory,
+    PageTableEntry, PageTableFlags, Result,
 };
 
-/// A temporarily non-present user PTE. Its mapping reference remains owned
-/// until restore/release. Never expose either token type through a syscall.
+/// 一時的に無効化したユーザーのエントリー。復元または解放まで参照を保持する。
+/// 退避状態も位置の記録もシステムコールから公開しない。
 pub(crate) struct SuspendedUserPage {
     entry: *mut PageTableEntry,
     record: RecordedUserPage,
 }
 
-/// No raw PTE pointer or reference survives in this representation. The
-/// enclosing owner must retain root pins AND backing/mapping exclusion; the
-/// record itself grants neither. Dropping it does not finish the mapping.
+/// 生ポインターや参照を残さない。所有者は別途ルートと共有元の排他を保持する。
+/// 記録を破棄しただけではマッピングの後処理は終わらない。
 #[must_use = "retain in a journal until explicit restoration or release"]
 pub(crate) struct RecordedUserPage {
     table: u64,
@@ -25,11 +22,9 @@ pub(crate) struct RecordedUserPage {
     original: PageTableEntry,
 }
 
-/// # Safety
-/// Hold the process/mapping lock and keep this table alive through immediate
-/// restore/release. No other writer may edit the captured leaf. Before taking
-/// a record outside that lock, retain root lifetime and exclude edits to the
-/// selected mapping independently (a root pin alone is not enough).
+/// # 安全性
+/// 復元または解放までプロセス表をロックし、テーブルを保持して末端の変更を排除する。
+/// 記録をロック外に持ち出す場合は、ルートの寿命と対象マッピングの変更禁止を別途保証する。
 pub(crate) unsafe fn suspend_user_page(
     table_phys: u64,
     page_addr: u64,
@@ -71,14 +66,13 @@ impl SuspendedUserPage {
         self.record.suffix_address(offset)
     }
 
-    /// Discard the borrowed pointer, retaining only an explicit mapping record.
-    /// The owner is still responsible for lifetime, exclusion and finalization.
+    /// 借用したポインターを捨て、位置の記録だけにする。寿命、排他、後処理は所有者が保証する。
     pub(crate) fn into_record(self) -> RecordedUserPage {
         self.record
     }
 
-    /// # Safety
-    /// The original mapping lock is still held and the table is alive.
+    /// # 安全性
+    /// 元のマッピングのロックを保持しテーブルが有効であること。
     pub(crate) unsafe fn restore(self) {
         #[cfg(not(target_arch = "x86_64"))]
         let _smap_guard = crate::cpu::SmapSmepGuard::new();
@@ -87,8 +81,8 @@ impl SuspendedUserPage {
         }
     }
 
-    /// # Safety
-    /// As for restore, with all-CPU TLB acknowledgement after suspension.
+    /// # 安全性
+    /// 復元時の条件に加え、退避後に全 CPU が変換の無効化を確認していること。
     pub(crate) unsafe fn release(self) {
         let frame = self.record.original.addr().as_u64();
         unsafe {
@@ -97,16 +91,19 @@ impl SuspendedUserPage {
         release_user_frame(frame);
     }
 
-    /// # Safety
-    /// Same exclusion and synchronization as release; storage remains owned
-    /// externally, for example a device MMIO aperture.
+    /// # 安全性
+    /// 解放と同じ排他と同期が必要。機器の MMIO など外部の所有権は移さない。
     pub(crate) unsafe fn detach(self) {
         #[cfg(not(target_arch = "x86_64"))]
         let _smap_guard = crate::cpu::SmapSmepGuard::new();
         unsafe {
             let previous_flags = (*self.entry).flags();
             (*self.entry).set_unused();
-            super::record_user_leaf_change(self.record.table, previous_flags, PageTableFlags::empty());
+            super::record_user_leaf_change(
+                self.record.table,
+                previous_flags,
+                PageTableFlags::empty(),
+            );
         }
     }
 }
@@ -116,8 +113,7 @@ impl RecordedUserPage {
         (self.table, self.address)
     }
 
-    /// Validate physical access without touching storage. The record's owner
-    /// must keep the mapped frame alive until a later validated operation.
+    /// データに触れず物理アクセスを検査する。所有者は後続操作までフレームを保持する。
     pub(crate) fn suffix_address(&self, offset: usize) -> Result<(u64, usize)> {
         if offset > 4096 {
             return Err(Kernel::Memory(Memory::InvalidAddress));
@@ -132,23 +128,35 @@ impl RecordedUserPage {
     }
 
     fn matches(&self, current: &PageTableEntry) -> bool {
-        // Old hardware translations can set A/D before the TLB barrier. These
-        // bits do not change ownership; every other flag and the frame must
-        // still match, and PRESENT must remain clear.
+        // TLB の同期前に古い変換から参照・変更ビットが立つことがある。
+        // 所有権に影響しないこの二ビット以外は完全一致し、存在ビットは消えたままであること。
         let accessed_dirty = (PageTableFlags::ACCESSED | PageTableFlags::DIRTY).bits();
         current.addr() == self.original.addr()
             && current.flags().bits() & !accessed_dirty
                 == self.original.flags().bits() & !(accessed_dirty | PageTableFlags::PRESENT.bits())
     }
 
-    /// # Safety
-    /// Hold the VM lock and retain the root. This only checks the entry;
-    /// admission exclusion must remain held until the eventual edit too.
+    /// # 安全性
+    /// ルートとロックを保持して検査する。編集完了まで対象への変更を排除する必要がある。
     pub(crate) unsafe fn is_current(&self) -> bool {
         #[cfg(not(target_arch = "x86_64"))]
         let _smap_guard = crate::cpu::SmapSmepGuard::new();
         with_user_leaf_entry_mut(self.table, self.address, |entry| self.matches(entry))
             .unwrap_or(false)
+    }
+
+    fn edit_matching(
+        &self,
+        entry: &mut PageTableEntry,
+        edit: impl FnOnce(&mut PageTableEntry, &PageTableEntry),
+    ) -> bool {
+        if !self.matches(entry) {
+            return false;
+        }
+        let previous_flags = entry.flags();
+        edit(entry, &self.original);
+        super::record_user_leaf_change(self.table, previous_flags, entry.flags());
+        true
     }
 
     unsafe fn try_edit(
@@ -158,21 +166,18 @@ impl RecordedUserPage {
         #[cfg(not(target_arch = "x86_64"))]
         let _smap_guard = crate::cpu::SmapSmepGuard::new();
         let changed = with_user_leaf_entry_mut(self.table, self.address, |entry| {
-            if !self.matches(entry) {
-                return false;
-            }
-            let previous_flags = entry.flags();
-            edit(entry, &self.original);
-            super::record_user_leaf_change(self.table, previous_flags, entry.flags());
-            true
+            self.edit_matching(entry, edit)
         })
         .unwrap_or(false);
-        if changed { Ok(()) } else { Err(self) }
+        if changed {
+            Ok(())
+        } else {
+            Err(self)
+        }
     }
 
-    /// # Safety
-    /// Hold the VM lock, root lifetime and selected-mapping exclusion. A
-    /// missing/replaced entry leaves both the current PTE and token untouched.
+    /// # 安全性
+    /// ルートとロックを保持し、対象の変更を排除する。消失や置換を検出した場合は記録も現在の項目も変更しない。
     pub(crate) unsafe fn try_restore(self) -> core::result::Result<(), Self> {
         unsafe {
             self.try_edit(|entry, original| {
@@ -182,9 +187,8 @@ impl RecordedUserPage {
         }
     }
 
-    /// # Safety
-    /// As for try_restore, with successful all-CPU TLB acknowledgement after
-    /// suspension. A rejected edit must not release any frame reference.
+    /// # 安全性
+    /// 復元時の条件に加え、退避後に全 CPU の応答を確認する。検査失敗時はフレームの参照を解放しない。
     pub(crate) unsafe fn try_release(self) -> core::result::Result<(), Self> {
         let frame = self.original.addr().as_u64();
         unsafe {
@@ -194,9 +198,8 @@ impl RecordedUserPage {
         Ok(())
     }
 
-    /// # Safety
-    /// Same exclusion/lifetime/synchronization as try_release, but external
-    /// storage keeps ownership, so no allocator-owned frame is released.
+    /// # 安全性
+    /// 解放と同じ排他、寿命、同期を保証する。外部所有の領域なのでフレームをアロケーターに返さない。
     pub(crate) unsafe fn try_detach(self) -> core::result::Result<(), Self> {
         unsafe { self.try_edit(|entry, _| entry.set_unused()) }
     }

@@ -1,4 +1,4 @@
-//! Shared scheduling clock. Tick units are independent of the CPU timer.
+//! CPU タイマーに依存しないティック単位の共有スケジューラ時計。
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const TICKS_PER_SECOND: u64 = 500;
@@ -21,8 +21,7 @@ fn advance_clock() {
     crate::syscall::time::wake_due_sleepers(ticks);
 }
 
-/// Publish elapsed architected-counter time, not a per-CPU interrupt count.
-/// Concurrent timer IRQs can only move the shared clock forward.
+/// アーキテクチャカウンターの経過時間を公開する。複数 CPU のタイマー IRQ が競合しても時刻を戻さない。
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn advance_to(ticks: u64) {
     let previous = TIMER_TICKS.fetch_max(ticks, Ordering::AcqRel);
@@ -33,7 +32,7 @@ pub(crate) fn advance_to(ticks: u64) {
 
 /// 現在のタイマーティック数を取得
 ///
-/// ## Returns
+/// ## 戻り値
 /// - タイマーティック数
 pub fn get_ticks() -> u64 {
     TIMER_TICKS.load(Ordering::Relaxed)

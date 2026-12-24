@@ -1,4 +1,4 @@
-//! x86 APIC/TSC_AUX identity and GS/KPTI syscall-entry storage.
+//! x86 の APIC/TSC_AUX 識別と GS/KPTI のシステムコール入口用領域。
 use super::{CPU_STATES, MAX_CPUS};
 
 use crate::arch::memory::paging::{Page, PageTableFlags, PhysFrame, Size4KiB};
@@ -41,9 +41,8 @@ static SYSCALL_STACK_PHYS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) };
 static SINGLE_CPU_ID: AtomicU64 = AtomicU64::new(u64::MAX);
 static RDTSCP_CPU_ID: AtomicBool = AtomicBool::new(false);
 
-/// Initialize CPU-owned identity before AP startup. A uniprocessor caches its
-/// sole ID; SMP uses TSC_AUX when available to avoid CPUID/VM exits on accesses
-/// to thread, allocator, syscall and scheduler CPU-local state.
+/// 副 CPU 起動前に CPU 自身の識別情報を初期化する。単一 CPU では ID を保持し、SMP では可能なら TSC_AUX を使う。
+/// これによりスレッド、アロケーター、システムコール、スケジューラからの CPU 固有アクセスで CPUID や VM 離脱を避ける。
 pub(crate) fn configure_boot_cpu(boot_info: &crate::BootInfo) {
     if supports_rdtscp() {
         initialize_tsc_aux();
@@ -57,14 +56,13 @@ pub(crate) fn configure_boot_cpu(boot_info: &crate::BootInfo) {
     }
 }
 
-/// Must precede any CPU-local access on a newly entering secondary CPU.
+/// 新たな副 CPU は CPU 固有状態へのアクセス前に呼び出すこと。
 pub(crate) fn enable_multiple_cpus() {
     if RDTSCP_CPU_ID.load(Ordering::Acquire) {
         if supports_rdtscp() {
             initialize_tsc_aux();
         } else {
-            // A heterogeneous CPU must disable the fast path globally before
-            // entering code which consults CPU-local state.
+            // 機能の異なる CPU では CPU 固有状態を参照する前に全体で高速経路を無効にする。
             RDTSCP_CPU_ID.store(false, Ordering::Release);
         }
     }
@@ -72,8 +70,7 @@ pub(crate) fn enable_multiple_cpus() {
 }
 
 fn supports_rdtscp() -> bool {
-    // CPUID is available on x86_64. Extended leaves are checked before
-    // querying RDTSCP; this detection runs only when a CPU enters the kernel.
+    // x86_64 では CPUID が使える。CPU のカーネル参加時にだけ拡張リーフを確認してから RDTSCP を調べる。
     core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0001
         && core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 27) != 0
 }
@@ -83,8 +80,7 @@ fn initialize_tsc_aux() {
     if id >= MAX_CPUS as u32 {
         halt_unsupported_cpu(id);
     }
-    // SAFETY: called on each CPU at CPL0, before that CPU uses the fast path.
-    // TSC_AUX is CPU-owned identity, never thread state or a userspace address.
+    // 各 CPU が高速経路を使う前に CPL0 で呼ぶ。TSC_AUX は CPU 自身の識別情報であり、スレッド状態やユーザーアドレスを含めない。
     unsafe {
         asm!(
             "wrmsr",
@@ -208,8 +204,8 @@ pub(crate) fn verify_syscall_frame_allocation_rollback() -> crate::result::Resul
     Ok(())
 }
 
-/// # Safety
-/// The caller exclusively owns this unpublished page-table hierarchy.
+/// # 安全条件
+/// 呼び出し元が未公開のページテーブル階層を専有していること。
 pub(crate) unsafe fn map_syscall_shared_region_in_table(
     table_phys: u64,
 ) -> crate::result::Result<()> {
@@ -252,9 +248,8 @@ pub fn current_cpu_id() -> usize {
     }
     let apic_id = if RDTSCP_CPU_ID.load(Ordering::Acquire) {
         let id: u32;
-        // SAFETY: feature detection and per-CPU TSC_AUX initialization precede
-        // publication of the fast path. RDTSCP reads the executing CPU even
-        // after a thread migrates, without a serializing CPUID/VM exit.
+        // 機能確認と各 CPU の TSC_AUX 初期化後に高速経路を公開する。
+        // RDTSCP は移動後も CPUID の直列化や VM 離脱なしに実行 CPU を読める。
         unsafe {
             asm!(
                 "rdtscp",
@@ -277,7 +272,7 @@ pub fn current_cpu_id() -> usize {
 
 #[inline]
 fn local_apic_id() -> u32 {
-    // CPUID leaf 1: EBX[31:24] = Initial APIC ID
+    // CPUID リーフ 1 の EBX[31:24] が初期 APIC ID。
     let ebx: u64;
     unsafe {
         asm!(
@@ -299,8 +294,7 @@ pub fn init_current_cpu(syscall_kernel_rsp: u64) {
     let slot = if apic_id < MAX_CPUS {
         apic_id
     } else {
-        // Never overwrite another CPU's live state before the identity check
-        // in current_cpu_id(). Unsupported IDs get no fallback slot.
+        // current_cpu_id() の識別確認前に他 CPU の使用中の状態を上書きしない。未対応 ID に代替スロットは割り当てない。
         halt_unsupported_cpu(apic_id as u32)
     };
 

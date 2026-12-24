@@ -4,9 +4,9 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::deferred;
 use super::fd_table::FileHandle;
 use super::process::ProcessObject;
-use super::deferred;
 
 pub const PROCESS_MAX_OBJECT_HANDLES: usize = mnu_abi::PROCESS_MAX_OBJECT_HANDLES;
 
@@ -78,14 +78,16 @@ impl Drop for ProviderObject {
             objects.remove(&self.key());
         }
         drop(objects);
-        if let Some(ticket) = self.release_ticket.take() {
-            if self.registered.load(Ordering::Acquire) {
-                drop(ticket);
-            } else {
-                // Failed publication never acquired the provider's resource.
-                // Disarm deferred cleanup instead of emitting OP_RELEASE.
-                drop(ticket.into_ticket());
-            }
+
+        let Some(ticket) = self.release_ticket.take() else {
+            return;
+        };
+        if self.registered.load(Ordering::Acquire) {
+            drop(ticket);
+        } else {
+            // 公開に失敗してプロバイダーの資源を取得していないので、
+            // OP_RELEASE を送信せずに遅延解放を解除する。
+            drop(ticket.into_ticket());
         }
     }
 }
@@ -190,15 +192,15 @@ impl ProviderObject {
     }
 
     pub(crate) fn update_signals(&self, set: u64, clear: u64) {
-        let waiters = {
-            let mut state = self.signal_state.lock();
-            let updated = (state.signals | set) & !clear;
-            if updated == state.signals {
-                return;
-            }
-            state.signals = updated;
-            core::mem::take(&mut state.waiters)
-        };
+        let mut state = self.signal_state.lock();
+        let updated = (state.signals | set) & !clear;
+        if updated == state.signals {
+            return;
+        }
+        state.signals = updated;
+        let waiters = core::mem::take(&mut state.waiters);
+        drop(state);
+
         for waiter in waiters {
             crate::task::wake_thread(waiter);
         }
@@ -209,9 +211,9 @@ pub(crate) fn register_provider_object(object: &Arc<ProviderObject>) -> bool {
     let mut objects = PROVIDER_OBJECTS.lock();
     let key = object.key();
     if let Some(existing) = objects.get(&key).and_then(Weak::upgrade) {
-        // A concurrent final close may leave this temporary as the last
-        // owner. Its destructor reacquires PROVIDER_OBJECTS, so release the
-        // registry guard before releasing that strong reference.
+        // 並行して最後のハンドルが閉じられると、この一時参照が最後の所有者になり得る。
+        // デストラクタが PROVIDER_OBJECTS を再度ロックするので、
+        // 強参照を解放する前に登録表のロックを解放する。
         drop(objects);
         drop(existing);
         return false;
@@ -310,10 +312,9 @@ impl HandleRights {
     );
 }
 
-/// Kernel object identity stored behind a process-local handle.
+/// プロセス内のハンドルが指すカーネルオブジェクト。
 ///
-/// Variants describe mechanism only. User-space policy and service names must
-/// never be represented here.
+/// 各バリアントは仕組みだけを表し、ユーザー空間のポリシーやサービス名を含めない。
 #[derive(Clone)]
 pub enum KernelObject {
     IpcEndpoint {
@@ -325,7 +326,9 @@ pub enum KernelObject {
     Thread(super::ids::ThreadId),
     VmObject(Arc<crate::mem::vm_object::VmObject>),
     MemoryUpdate(
-        Arc<crate::interrupt::spinlock::SpinLock<crate::mem::extent_transaction::ExtentTransaction>>,
+        Arc<
+            crate::interrupt::spinlock::SpinLock<crate::mem::extent_transaction::ExtentTransaction>,
+        >,
     ),
     MemoryAdmission(Arc<crate::mem::vm_object::ProviderAdmission>),
     AddressSpace(Arc<crate::mem::address_space::AddressSpaceObject>),
@@ -336,9 +339,8 @@ pub enum KernelObject {
 }
 
 impl KernelObject {
-    /// Returns whether two handles name the same kernel object. This exposes
-    /// no object identifier and therefore cannot be used to name an object
-    /// that the caller does not already possess.
+    /// 二つのハンドルが同じカーネルオブジェクトを指すか判定する。
+    /// 識別子を公開しないため、呼び出し元が持っていないオブジェクトの指定には使えない。
     pub(crate) fn is_same_object(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -394,7 +396,9 @@ impl core::fmt::Debug for KernelObject {
             Self::MemoryUpdate(_) => formatter.write_str("MemoryUpdate(..)"),
             Self::Completion(_) => formatter.write_str("Completion(..)"),
             Self::MemoryAdmission(_) => formatter.write_str("MemoryAdmission(..)"),
-            Self::AddressSpace(image) => formatter.debug_tuple("AddressSpace").field(image).finish(),
+            Self::AddressSpace(image) => {
+                formatter.debug_tuple("AddressSpace").field(image).finish()
+            }
             Self::HandleSnapshot(snapshot) => formatter
                 .debug_tuple("HandleSnapshot")
                 .field(&snapshot.len())
@@ -434,7 +438,7 @@ impl ObjectHandleEntry {
     }
 }
 
-/// Kernel-owned publication ticket; an unpublished selector grants no access.
+/// カーネルが所有する公開予約票。未公開のセレクタではアクセスできない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HandleReservation {
     handle: ObjectHandle,
@@ -451,8 +455,8 @@ impl HandleReservation {
 #[derive(Debug)]
 struct HandleReservations(Vec<(HandleReservation, ObjectHandleEntry)>);
 
-// A copied table inherits published authority, never another thread's
-// in-progress operation or its unpublished references.
+// 表の複製には公開済みの権限だけを引き継ぐ。
+// 他のスレッドが処理中の操作や未公開の参照は引き継がない。
 impl Clone for HandleReservations {
     fn clone(&self) -> Self {
         Self(Vec::new())
@@ -461,7 +465,7 @@ impl Clone for HandleReservations {
 
 #[derive(Clone, Debug)]
 pub struct ObjectHandleTable {
-    // Sorted by selector; reserve storage before publishing a new reference.
+    // セレクタ順に並べ、新しい参照を公開する前に領域を確保する。
     entries: Vec<(ObjectHandle, ObjectHandleEntry)>,
     next: u32,
     pending: HandleReservations,
@@ -489,8 +493,8 @@ impl ObjectHandleTable {
             .map(|index| self.entries[index].1.clone())
     }
 
-    /// Captures transferable references and all metadata under the caller's
-    /// table lock. Closing/reusing a live slot cannot retarget these references.
+    /// 呼び出し側の表をロックしたまま転送可能な参照と全メタデータを取得する。
+    /// 元のスロットを閉じて再利用しても、取得した参照の対象は変わらない。
     pub fn capture(&self) -> Result<super::handle_snapshot::HandleSnapshot, ()> {
         super::handle_snapshot::HandleSnapshot::capture(
             self.entries
@@ -499,7 +503,7 @@ impl ObjectHandleTable {
         )
     }
 
-    /// Metadata only: neither duplicates objects nor makes another table visible.
+    /// メタデータだけを返す。オブジェクトを複製せず、別の表も公開しない。
     pub fn describe(&self) -> impl ExactSizeIterator<Item = mnu_abi::HandleInfo> + '_ {
         self.entries
             .iter()
@@ -533,25 +537,26 @@ impl ObjectHandleTable {
                 raw + 1
             };
             let handle = ObjectHandle(raw);
-            if let Err(index) = self
+            let Err(index) = self
                 .entries
                 .binary_search_by_key(&handle, |(handle, _)| *handle)
+            else {
+                continue;
+            };
+            if !self
+                .pending
+                .0
+                .iter()
+                .any(|(ticket, _)| ticket.handle == handle)
             {
-                if !self
-                    .pending
-                    .0
-                    .iter()
-                    .any(|(ticket, _)| ticket.handle == handle)
-                {
-                    return Some((handle, index));
-                }
+                return Some((handle, index));
             }
         }
         None
     }
 
-    /// Reserve both namespace and final Vec storage, without publishing any
-    /// authority. Failure returns the caller's reference for unlocked cleanup.
+    /// 権限を公開せず、名前空間と格納先の Vec の容量を予約する。
+    /// 失敗時はロック外で解放できるよう呼び出し側に参照を返す。
     pub(crate) fn reserve(
         &mut self,
         owner: u64,
@@ -586,8 +591,8 @@ impl ObjectHandleTable {
             .any(|(candidate, _)| *candidate == ticket)
     }
 
-    /// Caller validates its whole batch under the same table lock first.
-    /// Publication cannot allocate: every insertion preserves reserved space.
+    /// 呼び出し側で同じ表のロックを保持し、一括処理の全件を事前に検証する。
+    /// 挿入時は常に予約済みの容量を残すため、公開時に追加のメモリ確保は発生しない。
     pub(crate) fn publish_reserved(&mut self, ticket: HandleReservation) -> bool {
         let Some(pending) = self
             .pending
@@ -650,8 +655,8 @@ impl ObjectHandleTable {
         }
     }
 
-    /// Installs an explicitly transferred object without replacing any entry.
-    /// Only the receiving table is touched; this grants no capture authority.
+    /// 明示的に転送されたオブジェクトを既存項目を置き換えずに登録する。
+    /// 受信側の表だけを変更し、表を取得する権限は付与しない。
     pub fn insert_at(&mut self, handle: ObjectHandle, entry: ObjectHandleEntry) -> bool {
         if handle.raw() > PROCESS_MAX_OBJECT_HANDLES as u32
             || self
@@ -691,8 +696,7 @@ impl ObjectHandleTable {
         self.insert(entry.restricted(requested)?)
     }
 
-    /// Creates the entry installed in another process by an IPC or launch
-    /// transfer. Installation itself is performed by the receiving process.
+    /// IPC または起動時の転送で別プロセスに渡す項目を作る。登録は受信側が行う。
     pub fn export_restricted(
         &self,
         source: ObjectHandle,
@@ -750,13 +754,11 @@ mod tests {
             .duplicate_restricted(source, HandleRights::SEND)
             .unwrap();
         assert_eq!(table.get(duplicate).unwrap().rights(), HandleRights::SEND);
-        assert!(
-            table
-                .get(source)
-                .unwrap()
-                .object()
-                .is_same_object(table.get(duplicate).unwrap().object())
-        );
+        assert!(table
+            .get(source)
+            .unwrap()
+            .object()
+            .is_same_object(table.get(duplicate).unwrap().object()));
         assert!(table
             .duplicate_restricted(source, HandleRights::RECEIVE)
             .is_none());

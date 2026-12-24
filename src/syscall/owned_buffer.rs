@@ -1,5 +1,5 @@
-//! Bounded scratch storage with one cached allocation and independent active
-//! owners. No allocation, usercopy, transport or payload destruction under lock.
+//! 確保済み領域を 1 件キャッシュし、利用中は各所有者が独立して保持する作業領域。
+//! ロック下では領域確保、ユーザーコピー、転送、ペイロード破棄を行わない。
 use crate::interrupt::spinlock::SpinLock;
 use alloc::vec::Vec;
 use mnu_abi::status::Error;
@@ -57,7 +57,7 @@ impl Drop for Lease<'_> {
                 Vec::new()
             }
         };
-        // Retire replaced/rejected allocations only after restoring IRQ state.
+        // 置き換えた領域や採用しなかった領域は IRQ 状態を復元してから破棄する。
         drop(retired);
     }
 }

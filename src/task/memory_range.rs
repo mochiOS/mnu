@@ -1,4 +1,4 @@
-//! Checked interval arithmetic for native VM region removal.
+//! 仮想メモリ領域の削除に使う境界検査付きの区間演算。
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Range {
@@ -39,7 +39,7 @@ pub(crate) fn cut(region: Range, removal: Range) -> Option<Cut> {
     })
 }
 
-/// Tests every intersecting page, not whether the whole interval is resident.
+/// 区間全体の常駐を条件とせず、交差するページを一つずつ調べる。
 pub(crate) fn any_page(
     start: u64,
     len: u64,
@@ -61,9 +61,9 @@ pub(crate) fn any_page(
     }
 }
 
-/// Validate reserved-or-resident coverage without inspecting every page in a
-/// reservation. A region end is usable only for complete pages; gaps still
-/// require individually retained leaves (for example an ELF image or stack).
+/// 予約領域内の全ページを走査せずに、区間が予約済みまたは常駐しているか検証する。
+/// 領域の末尾は完全なページだけを数える。領域間の隙間には ELF イメージやスタックなど、
+/// 個別に保持された末端のページテーブル項目が必要。
 pub(crate) fn covers_pages(
     start: u64,
     end: u64,

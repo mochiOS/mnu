@@ -1,5 +1,4 @@
-//! AArch64 CPU primitives for a privileged kernel. Controller discovery,
-//! interrupt routing and exception-vector installation are separate work.
+//! 特権カーネル用の AArch64 CPU 基本操作。コントローラ探索、IRQ 経路、例外ベクター設定は別に行う。
 
 pub mod cpu;
 pub mod smp;
@@ -22,12 +21,11 @@ pub mod port_io;
 pub mod interrupts {
     use core::arch::asm;
 
-    /// Whether normal IRQ exceptions are unmasked (PSTATE.I == 0).
-    /// Debug, SError and FIQ masks are deliberately left unchanged.
+    /// 通常 IRQ が許可されているか（PSTATE.I == 0）。デバッグ、SError、FIQ のマスクは変えない。
     #[inline]
     pub fn are_enabled() -> bool {
         let daif: u64;
-        // SAFETY: DAIF is read at the kernel's privileged exception level.
+        // カーネルの特権レベルで DAIF を読む。
         unsafe {
             asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags));
         }
@@ -36,8 +34,7 @@ pub mod interrupts {
 
     #[inline]
     pub fn disable() {
-        // SAFETY: Only the current CPU's IRQ mask is changed. Omitting nomem
-        // prevents compiler movement of accesses across this critical boundary.
+        // 現 CPU の IRQ マスクだけを変える。nomem を省き、境界を越えたメモリ操作の並べ替えを防ぐ。
         unsafe {
             asm!("msr daifset, #2", options(nostack, preserves_flags));
         }
@@ -45,19 +42,17 @@ pub mod interrupts {
 
     #[inline]
     pub fn enable() {
-        // SAFETY: The kernel controls the current CPU's IRQ mask. Other DAIF
-        // fields, privilege level and return context are not modified.
+        // 現 CPU の IRQ マスクだけを変更し、他の DAIF フィールド、特権、復帰状態を保つ。
         unsafe {
             asm!("msr daifclr, #2", options(nostack, preserves_flags));
         }
     }
 }
 
-/// Wait for a CPU interrupt; wakeups can be spurious, so callers recheck work.
-/// Does not enable IRQs or replace the scheduler's lost-wakeup protocol.
+/// 割り込みを待つ。不要な復帰もあるため処理の有無を再確認すること。IRQ 許可と起床通知の取りこぼし防止は呼び出し側が担う。
 #[inline]
 pub fn wait_for_interrupt() {
-    // SAFETY: WFI is executed by the privileged kernel. No pointers are used.
+    // 特権カーネルでポインタを使わず WFI を実行する。
     unsafe {
         core::arch::asm!("wfi", options(nostack, preserves_flags));
     }
@@ -66,7 +61,7 @@ pub fn wait_for_interrupt() {
 #[inline]
 pub fn stack_pointer() -> u64 {
     let value;
-    // SAFETY: Reading SP does not change the active stack or access memory.
+    // SP の読み取りにスタック変更やメモリアクセスは伴わない。
     unsafe {
         core::arch::asm!("mov {}, sp", out(reg) value, options(nomem, nostack, preserves_flags));
     }

@@ -1,6 +1,5 @@
-//! EL1 exception mechanics. The kernel supplies `mnu_aarch64_exception_dispatch`
-//! to decide IRQ delivery, faults and syscalls; no device or service policy lives
-//! here. FP/SIMD must be enabled and SVE/SME disabled before installing vectors.
+//! EL1 の例外機構。IRQ 配送、障害、システムコールの処理はカーネルの mnu_aarch64_exception_dispatch に委ねる。
+//! ベクター設定前に FP/SIMD を有効化し、SVE/SME を無効化する。
 
 use core::arch::{asm, global_asm};
 
@@ -20,8 +19,7 @@ pub enum ExceptionOrigin {
     LowerAArch32,
 }
 
-/// Base AArch64 EL0 state accepted for an explicit continuation restore.
-/// TLS and execution authority are deliberately outside this register image.
+/// 明示的な再開で受け付ける AArch64 EL0 の基本状態。TLS と実行権限は別に管理する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(16))]
 pub struct UserContext {
@@ -59,8 +57,7 @@ impl UserContext {
     pub fn valid(&self) -> bool {
         const USER_END: u64 = 0x0000_7fff_ffff_ffff;
         const NZCV: u64 = 15 << 28;
-        // Base Armv8 FP/SIMD. Newer optional FP control bits must not be
-        // accepted before CPU feature negotiation and context support exist.
+        // Armv8 の基本 FP/SIMD のみ。CPU 機能の確認と状態保存に対応するまで拡張制御ビットを許可しない。
         const FPCR: u64 = (31 << 22) | (1 << 15) | (31 << 8);
         const FPSR: u64 = (1 << 27) | (1 << 7) | 31;
         self.instruction_pointer != 0
@@ -78,9 +75,8 @@ impl UserContext {
 pub type SyscallUserContext = UserContext;
 pub type UserUpcallContext = UserContext;
 
-/// Kernel-owned hardware frame. Return privilege and vector metadata are not
-/// mutable through this interface. Register changes still require the kernel's
-/// usual syscall/upcall validation before accepting any user-supplied state.
+/// カーネル所有のハードウェアフレーム。復帰時の特権とベクター情報は変更できない。
+/// ユーザー指定のレジスタ変更は通常のシステムコール・アップコールの検証を通す。
 #[repr(C, align(16))]
 pub struct ExceptionFrame {
     registers: [u64; 31],
@@ -96,13 +92,11 @@ pub struct ExceptionFrame {
     kind: u64,
 }
 
-// SVC and IRQ entry use this same hardware frame on AArch64. Neither alias
-// introduces the x86-only IRET/error-code fields or a second stack layout.
+// AArch64 の SVC と IRQ で同一フレームを使う。別名によって x86 固有の IRET やエラーコード、別のスタック配置は追加しない。
 pub type SavedSyscallFrame = ExceptionFrame;
 pub type InterruptFrame = ExceptionFrame;
 
-/// Stage-1 page-resolution request. External errors, invalid FAR and cache
-/// maintenance traps must not be mistaken for ordinary demand paging.
+/// ステージ 1 のページ解決要求。外部障害、無効な FAR、キャッシュ操作トラップを要求時ページングと区別する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserAbort {
     pub address: u64,
@@ -133,8 +127,7 @@ impl ExceptionFrame {
         })
     }
 
-    /// Decode only the native EL0 AArch64 `SVC #0` interface. Other traps,
-    /// privileged origins and SVC immediates cannot enter syscall policy.
+    /// EL0 の AArch64 SVC #0 だけを解釈する。別のトラップ、特権モード、他の即値は拒否する。
     pub fn syscall_request(&self) -> Option<(u64, [u64; 6])> {
         if self.kind() != Some(ExceptionKind::Synchronous)
             || self.origin() != Some(ExceptionOrigin::LowerAArch64)
@@ -170,10 +163,8 @@ impl ExceptionFrame {
         })
     }
 
-    /// Validate the complete CPU image before changing any saved register.
-    /// The VM layer separately retains the address space and validates its
-    /// required code/stack mappings. A user image cannot replace an EL1 frame,
-    /// select a privileged mode, mask interrupts, alter TLS or vector metadata.
+    /// 保存レジスタを書き換える前に全 CPU 状態を検証する。アドレス空間の保持とコード・スタックの検証は VM が担う。
+    /// ユーザー状態による EL1 フレームの置換、特権モード選択、割り込み禁止、TLS やベクターの変更を認めない。
     pub fn restore_user_context(&mut self, context: &UserContext) -> bool {
         if self.origin() != Some(ExceptionOrigin::LowerAArch64)
             || !self.valid_return_mode()
@@ -211,14 +202,14 @@ impl ExceptionFrame {
         self.pstate
     }
 
-    /// ESR is meaningful according to the exception kind, not for every IRQ.
+    /// ESR の有効性は例外種別による。すべての IRQ では使えない。
     pub fn syndrome(&self) -> u64 {
         self.esr
     }
 
     pub fn exception_class(&self) -> u8 { ((self.esr >> 26) & 0x3f) as u8 }
 
-    /// FAR is meaningful only for exception classes that define it.
+    /// FAR を定義する例外クラスでのみ有効。
     pub fn fault_address(&self) -> u64 {
         self.far
     }
@@ -255,8 +246,7 @@ impl ExceptionFrame {
         }
     }
 
-    /// Skip a handled A64 trapping instruction (for example BRK). SVC already
-    /// records the following PC, so syscall handlers must not advance it again.
+    /// 処理済みの A64 命令（BRK など）を飛ばす。SVC は既に次の PC を記録しているため進めない。
     pub fn advance_instruction(&mut self) -> bool {
         let Some(next) = self.pc.checked_add(4).filter(|pc| pc & 3 == 0) else {
             return false;
@@ -266,7 +256,7 @@ impl ExceptionFrame {
     }
 
     fn valid_return_mode(&self) -> bool {
-        // Include nRW (bit 4), rejecting AArch32 and unsupported stack modes.
+        // nRW（ビット 4）も含め、AArch32 と未対応のスタックモードを拒否する。
         match self.origin() {
             Some(ExceptionOrigin::CurrentSpx) => self.pstate & 0x1f == 5,
             Some(ExceptionOrigin::LowerAArch64) => self.pstate & 0x1f == 0,
@@ -278,17 +268,15 @@ impl ExceptionFrame {
 extern "C" {
     static mnu_aarch64_vectors: [u8; 2048];
 
-    /// Return zero to resume, any other value to halt this CPU. Implemented by
-    /// the kernel's exception policy, not by the architecture mechanism.
+    /// カーネルの例外処理側で実装する。ゼロなら再開し、それ以外は CPU を停止する。
     fn mnu_aarch64_exception_dispatch(frame: *mut ExceptionFrame) -> u64;
 }
 
-/// Install the shared read-only vector table on the current CPU.
+/// 現 CPU に共有の読み取り専用ベクターテーブルを設定する。
 ///
-/// # Safety
-/// Must run at EL1h with exceptions masked, a valid aligned kernel stack and
-/// FP/SIMD enabled. The dispatch symbol must be linked to a kernel handler.
-/// CPU-local state and memory mappings must already support that handler.
+/// # 安全条件
+/// 例外をマスクした EL1h で、整列した有効なカーネルスタックを使い FP/SIMD を有効にすること。
+/// カーネルのハンドラーをリンクし、必要な CPU 固有状態とマッピングを準備しておく。
 pub unsafe fn install_vectors() {
     let address = core::ptr::addr_of!(mnu_aarch64_vectors) as u64;
     unsafe {
@@ -296,7 +284,7 @@ pub unsafe fn install_vectors() {
     }
 }
 
-// The only caller is the vector entry with a complete, aligned kernel frame.
+// ベクター入口のみが整列済みの完全なカーネルフレームを渡して呼び出す。
 #[unsafe(no_mangle)]
 unsafe extern "C" fn mnu_aarch64_exception_entry(frame: *mut ExceptionFrame) -> u64 {
     let action = unsafe { mnu_aarch64_exception_dispatch(frame) };

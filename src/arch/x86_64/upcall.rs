@@ -1,5 +1,4 @@
-//! x86 register/snapshot and C callback conventions. Thread ownership,
-//! tokens, usercopy and executable memory checks remain in syscall/task.
+//! x86 のレジスタ保存と C コールバック規約。スレッド所有権、トークン、ユーザーコピー、実行可能メモリ検査は syscall と task が担う。
 use super::exception::UserUpcallContext;
 pub(crate) fn valid_callback(entry: u64, stack: u64) -> bool {
     entry != 0 && entry >> 47 == 0 && stack >> 47 == 0 && stack & 15 == 8
@@ -8,12 +7,15 @@ pub(crate) fn valid_callback(entry: u64, stack: u64) -> bool {
 pub(crate) fn extension(snapshot: &mnu_abi::ThreadUpcallSnapshot) -> [u8; 512] {
     snapshot.fx_state
 }
+
 pub(crate) fn stack_pointer(context: &UserUpcallContext) -> u64 {
     context.user_rsp
 }
+
 pub(crate) fn instruction_pointer(context: &UserUpcallContext) -> u64 {
     context.user_rip
 }
+
 pub(crate) fn result(context: &UserUpcallContext) -> u64 {
     context.rax
 }
@@ -21,15 +23,16 @@ pub(crate) fn result(context: &UserUpcallContext) -> u64 {
 pub(crate) fn callback_stack(end: u64, exception: bool) -> u64 {
     (end & !15).saturating_sub(if exception { 24 } else { 8 })
 }
+
 pub(crate) fn return_slot(stack: u64) -> Option<u64> {
     Some(stack)
 }
+
 pub(crate) fn exception_argument_slot(stack: u64) -> Option<u64> {
     Some(stack + 8)
 }
 
-/// Assign the SysV integer arguments; the seventh is written to its owned
-/// stack slot by the faultable usercopy layer, outside this CPU mechanism.
+/// SysV 整数引数を設定する。第 7 引数はフォルトを扱えるユーザーコピー層が専用スタックスロットに書き込む。
 pub(crate) fn callback(
     context: &mut UserUpcallContext,
     entry: u64,
@@ -48,8 +51,7 @@ pub(crate) fn callback(
 }
 
 pub(crate) fn decode(snapshot: &mnu_abi::ThreadUpcallSnapshot) -> Option<UserUpcallContext> {
-    // Only user-modifiable arithmetic/debug flags are accepted. In particular
-    // IOPL, NT, VM and virtual-interrupt flags must never reach IRET/FXRSTOR.
+    // ユーザーが変更できる演算・デバッグフラグだけを許す。IOPL、NT、VM、仮想割り込みフラグは IRET/FXRSTOR に渡さない。
     const REQUIRED: u64 = (1 << 1) | (1 << 9);
     const ALLOWED: u64 = REQUIRED
         | (1 << 0)

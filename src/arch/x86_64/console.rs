@@ -1,4 +1,4 @@
-//! Existing COM1 diagnostic backend, isolated from native console formatting.
+//! 共通のコンソール整形から分離した COM1 診断出力。
 use core::fmt;
 use spin::Mutex;
 use x86_64::instructions::port::Port;
@@ -71,16 +71,14 @@ impl SerialPort {
         let _ = self.try_send_byte(byte);
     }
 
-    /// A missing or stalled UART must not trap the kernel in an infinite poll.
+    /// UART が存在しない場合や停止した場合に無限ポーリングを防ぐ。
     pub fn try_send_byte(&mut self, byte: u8) -> bool {
-        unsafe {
-            for _ in 0..65_536 {
-                if self.line_status.read() & 0x20 != 0 {
-                    self.data.write(byte);
-                    return true;
-                }
-                core::hint::spin_loop();
+        for _ in 0..65_536 {
+            if unsafe { self.line_status.read() } & 0x20 != 0 {
+                unsafe { self.data.write(byte) };
+                return true;
             }
+            core::hint::spin_loop();
         }
         false
     }
@@ -100,7 +98,7 @@ impl fmt::Write for SerialPort {
     }
 }
 
-/// Bounded, lock-free output before normal console initialization.
+/// 通常のコンソール初期化前に使う回数制限付きのロック不要な出力。
 pub(super) fn early_write(text: &str) -> Result<(), mnu_abi::status::Error> {
     let mut serial = SerialPort::new(0x3f8);
     for byte in text.bytes() {

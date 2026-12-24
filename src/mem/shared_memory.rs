@@ -8,7 +8,7 @@ use crate::interrupt::spinlock::SpinLock;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 const PAGE_BYTES: u64 = super::vm_object::PAGE_BYTES as u64;
 
-/// Owns anonymous backing storage, not another process's virtual memory.
+/// 匿名メモリの実体を所有する。他プロセスの仮想アドレスには依存しない。
 pub struct SharedMemory {
     id: u64,
     generation: AtomicU64,
@@ -18,8 +18,7 @@ pub struct SharedMemory {
 struct OwnedFrame(u64);
 
 impl OwnedFrame {
-    /// Private until the owner is inserted into SharedPages. The caller
-    /// must initialize the complete page before returning it for insertion.
+    /// SharedPages への登録までは非公開。呼び出し側は登録用に返す前にページ全体を初期化する。
     fn allocate() -> Result<Self, NativeError> {
         let frame = super::frame::allocate_frame().map_err(|_| NativeError::ResourceUnavailable)?;
         Ok(Self(frame.start_address().as_u64()))
@@ -36,14 +35,13 @@ impl OwnedFrame {
     }
 }
 
-/// Transfer between a private buffer and a pinned, possibly user-mapped RAM
-/// page. Neither range may overlap and both must cover exactly `count` bytes.
-/// The page can change concurrently, so never borrow it as a Rust slice.
-/// Callers requiring a snapshot must validate the private copy.
+/// 専用バッファと、ユーザー空間にもマップされ得る固定済みの RAM ページとの間で転送する。
+/// 両領域は重ならず、それぞれ count バイトを確保する。並行して変更され得るページを
+/// Rust のスライスとして借用しない。スナップショットが必要な側でコピーの内容を検証する。
 #[inline]
 unsafe fn transfer(source: *const u8, destination: *mut u8, count: usize) {
-    // Non-pure asm with memory effects keeps the accesses observable even
-    // when the compiler cannot see the mapping. DF is clear at Rust entry.
+    // メモリへの副作用を伴うアセンブリを使い、コンパイラから見えないマッピングへの
+    // アクセスも保持する。Rust に入る時点で DF はクリア済み。
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!(
@@ -75,7 +73,7 @@ impl SharedMemory {
         Self::from_pages(pages)
     }
 
-    /// Byte extent constructor for explicitly resizable native RAM objects.
+    /// サイズ変更を明示的に許すネイティブ RAM オブジェクトをバイト単位で作る。
     pub(crate) fn new_resizable(length: u64, maximum_pages: u64) -> Result<Self, NativeError> {
         Self::from_pages(SharedPages::new_bytes(length, PAGE_BYTES, maximum_pages))
     }
@@ -102,7 +100,7 @@ impl SharedMemory {
         self.pages.lock().length()
     }
 
-    /// Inspect retained backing RAM without triggering lazy population.
+    /// 遅延割り当てを発生させずに保持中の RAM を調べる。
     pub(crate) fn page_is_resident(&self, index: u64) -> bool {
         self.pages.lock().is_resident(index)
     }
@@ -136,8 +134,8 @@ impl SharedMemory {
         }
     }
 
-    /// An existing page may have live aliases, so update it in place. For a
-    /// missing page, initialize the entire frame before publishing its owner.
+    /// 既存ページは別のマッピングからも見えるため直接更新する。
+    /// 未配置ならフレーム全体を初期化してから所有者を公開する。
     fn write_full_page(
         pages: &mut SharedPages<OwnedFrame>,
         index: u64,
@@ -146,8 +144,8 @@ impl SharedMemory {
     ) -> Result<(), NativeError> {
         let write = |page: &OwnedFrame| {
             let address = page.address(physical_offset)?;
-            // SAFETY: the private source and pinned destination cover one
-            // whole page. No reference to the possibly mapped frame escapes.
+            // 安全性: 専用の入力と固定済みの出力は各 1 ページ分。
+            // マップされ得るフレームへの参照は外に渡さない。
             unsafe { transfer(bytes.as_ptr(), address, bytes.len()) };
             Ok::<(), NativeError>(())
         };
@@ -166,10 +164,10 @@ impl SharedMemory {
         Ok(())
     }
 
-    /// Try a complete first write from a resident user range. The caller
-    /// holds process/root exclusion and has admitted the entire source.
-    /// Lock order is process then backing, as for resize. No fault handling
-    /// or IPC here. Existing pages (including aliases) use staged writes.
+    /// 常駐するユーザー領域からページ全体への初回書き込みを試みる。
+    /// 呼び出し側はプロセスとルートを排他し、入力全域を検証済み。
+    /// サイズ変更と同様にプロセス、実体の順でロックし、フォルト処理や IPC は行わない。
+    /// 別名マッピングを含む既存ページには一時バッファを介して書き込む。
     pub(crate) fn try_write_resident_page(
         &self,
         offset: u64,
@@ -185,8 +183,7 @@ impl SharedMemory {
             let direct = super::paging::physical_memory_offset().ok_or(None)?;
             let page = OwnedFrame::allocate().map_err(Some)?;
             let address = page.address(direct).map_err(Some)?;
-            // SAFETY: a newly allocated frame cannot be mapped by any user.
-            // Keep its old contents unobservable, including on partial failure.
+            // 安全性: 新規フレームにユーザーマッピングはない。途中で失敗しても古い内容を公開しない。
             let out =
                 unsafe { core::slice::from_raw_parts_mut(address.cast(), PAGE_BYTES as usize) };
             super::paging::copy_from_user_uninit(table, source, out).map_err(|_| None)?;
@@ -200,15 +197,14 @@ impl SharedMemory {
         }
     }
 
-    /// Retains a frame for the caller; release it with `release_user_frame`.
+    /// 呼び出し側の参照を取得する。解放には release_user_frame を使う。
     pub fn retain_page(&self, index: u64) -> Result<u64, NativeError> {
         self.prepare_page(index).map(|(frame, _)| frame)
     }
 
-    /// Install a bounded prefix of consecutive RAM pages into vacant writable
-    /// leaves. The VM editor excludes resize. Keep the owner locked through
-    /// publication, transferring exactly one retained reference to each leaf.
-    /// A missing prefix falls back to the normal single-page fault.
+    /// 連続する RAM ページを先頭から上限まで空きの書き込み可能な末端に配置する。
+    /// VM 編集側でサイズ変更を排他する。公開まで所有者をロックし、各末端に参照を一つ渡す。
+    /// 先頭から配置できなければ通常の単一ページのフォルト処理に戻る。
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn install_write_run<'a, T: 'a>(
         &self,
@@ -219,18 +215,22 @@ impl SharedMemory {
         let mut pages = self.pages.lock();
         let mut installed = 0;
         for leaf in vacant.take(32) {
-            let Some(index) = first.checked_add(installed) else { break };
-            let Ok(page) = Self::populate(&mut pages, index) else { break };
-            if super::paging::retain_shared_user_frame(page.0).is_err() {
+            let Some(index) = first.checked_add(installed) else {
                 break;
-            }
+            };
+            let Ok(page) = Self::populate(&mut pages, index) else {
+                break;
+            };
+            let Ok(_) = super::paging::retain_shared_user_frame(page.0) else {
+                break;
+            };
             install(leaf, page.0);
             installed += 1;
         }
         installed
     }
 
-    /// The retained frame and generation come from one serialized population.
+    /// フレーム参照と世代を同じ排他区間で取得する。
     pub(crate) fn prepare_page(&self, index: u64) -> Result<(u64, u64), NativeError> {
         let (page, generation) = self.page(index)?;
         super::paging::retain_shared_user_frame(page.0)
@@ -238,14 +238,13 @@ impl SharedMemory {
         Ok((page.0, generation))
     }
 
-    /// Capture the serialized epoch before loading private page bytes.
+    /// 専用ページの読み込み前に排他下で世代を記録する。
     pub(crate) fn generation(&self) -> u64 {
         let _pages = self.pages.lock();
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// Keep size/epoch stable through the final PTE installation. This prevents
-    /// an old prepared page from being installed after shrink and regrowth.
+    /// 最終的な PTE 設定までサイズと世代を固定し、縮小後に再拡張した領域への古いページの配置を防ぐ。
     pub(crate) fn with_generation_native<T>(
         &self,
         generation: u64,
@@ -258,9 +257,8 @@ impl SharedMemory {
         install()
     }
 
-    /// The VM coordinator must exclude mapping changes, revoke every supplied
-    /// range (including a growth boundary) and acknowledge remote TLBs before
-    /// returning. Boundary pointer validation precedes revocation and mutation.
+    /// VM 管理側はマッピング変更を排他し、拡張時の境界も含む全指定範囲を無効化して
+    /// 他 CPU の TLB 無効化完了を待つ。境界アドレスは無効化や変更より先に検証する。
     pub(crate) fn resize_with(
         &self,
         length: u64,
@@ -307,11 +305,7 @@ impl SharedMemory {
                 },
                 coordinate,
                 |_, (start, count)| {
-                    // No fallible operations after revocation. Never form a
-                    // reference to physical bytes also mapped by another CPU.
-                    for offset in 0..count {
-                        unsafe { core::ptr::write_volatile((start + offset) as *mut u8, 0) };
-                    }
+                    unsafe { zero_boundary(start, count) };
                 },
             )
             .map_err(|error| match error {
@@ -324,36 +318,37 @@ impl SharedMemory {
         Ok(())
     }
 
-    /// Take an owned snapshot without allocating RAM frames for holes or
-    /// clearing resident data twice. Mapped writers may still change the
-    /// source. Consumers must authenticate the private copy before using it.
+    /// 空き領域のフレームを割り当てず、常駐データの二重クリアも避けてスナップショットを取得する。
+    /// マッピング経由の書き込みは続くため、利用側は必ずコピーを認証する。
     pub(crate) fn snapshot(&self, maximum: usize) -> Result<alloc::vec::Vec<u8>, NativeError> {
         let length = usize::try_from(self.length())
             .ok()
             .filter(|&n| n <= maximum)
             .ok_or(NativeError::LimitExceeded)?;
         let mut bytes = alloc::vec::Vec::<u8>::new();
-        bytes.try_reserve_exact(length).map_err(|_| NativeError::ResourceUnavailable)?;
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| NativeError::ResourceUnavailable)?;
 
         let pages = self.pages.lock();
         if pages.length() != length as u64 {
             return Err(NativeError::BackingFailure);
         }
-        let physical = super::paging::physical_memory_offset().ok_or(NativeError::BackingFailure)?;
+        let physical =
+            super::paging::physical_memory_offset().ok_or(NativeError::BackingFailure)?;
         for (index, page) in pages.resident_pages() {
             let start = usize::try_from(index)
                 .ok()
                 .and_then(|i| i.checked_mul(PAGE_BYTES as usize))
                 .filter(|&at| at >= bytes.len() && at < length)
                 .ok_or(NativeError::BackingFailure)?;
-            // Only absent pages need explicit zeroes in the new allocation.
+            // 新規領域のうち未配置ページだけを明示的にゼロで埋める。
             bytes.resize(start, 0);
             let count = (length - start).min(PAGE_BYTES as usize);
             let source = page.address(physical)?;
             let target = &mut bytes.spare_capacity_mut()[..count];
-            // SAFETY: the page is held by the locked owner. The fresh, private
-            // destination cannot alias it. transfer writes every byte in the
-            // selected spare range before we expose the initialized prefix.
+            // 安全性: ロック中の所有者がページを保持し、新規の専用出力とは重ならない。
+            // 転送で未使用領域の対象範囲をすべて初期化した後に長さを公開する。
             unsafe {
                 transfer(source, target.as_mut_ptr().cast(), count);
                 bytes.set_len(start + count);
@@ -401,27 +396,40 @@ impl SharedMemory {
             let within = (current % PAGE_BYTES) as usize;
             let count = (length - done).min(PAGE_BYTES as usize - within);
             let chunk = done..done + count;
-            match &mut buffer {
-                Transfer::Write(input) if count == PAGE_BYTES as usize => {
-                    let bytes = input[chunk]
-                        .try_into()
-                        .map_err(|_| NativeError::InvalidArgument)?;
-                    Self::write_full_page(pages, index, physical_offset, bytes)?;
-                }
-                operation => {
-                    let page = Self::populate(pages, index)?;
-                    let ptr = page.address(physical_offset)?.wrapping_add(within);
-                    // SAFETY: the owner pins the entire in-page chunk.
-                    unsafe {
-                        match operation {
-                            Transfer::Read(out) => transfer(ptr, out[chunk].as_mut_ptr(), count),
-                            Transfer::Write(src) => transfer(src[chunk].as_ptr(), ptr, count),
-                        }
-                    }
-                }
-            }
+            Self::copy_chunk(pages, index, physical_offset, within, &mut buffer, chunk)?;
             done += count;
         }
+        Ok(())
+    }
+
+    fn copy_chunk(
+        pages: &mut SharedPages<OwnedFrame>,
+        index: u64,
+        physical_offset: u64,
+        within: usize,
+        buffer: &mut Transfer<'_>,
+        chunk: core::ops::Range<usize>,
+    ) -> Result<(), NativeError> {
+        let count = chunk.len();
+        if let Transfer::Write(input) = buffer {
+            if count == PAGE_BYTES as usize {
+                let bytes = input[chunk]
+                    .try_into()
+                    .map_err(|_| NativeError::InvalidArgument)?;
+                return Self::write_full_page(pages, index, physical_offset, bytes);
+            }
+        }
+
+        let page = Self::populate(pages, index)?;
+        let ptr = page.address(physical_offset)?.wrapping_add(within);
+        // 安全性: 所有者がページ内の転送範囲全体を固定している。
+        unsafe {
+            match buffer {
+                Transfer::Read(out) => transfer(ptr, out[chunk].as_mut_ptr(), count),
+                Transfer::Write(src) => transfer(src[chunk].as_ptr(), ptr, count),
+            }
+        }
+
         Ok(())
     }
 }
@@ -429,4 +437,12 @@ impl SharedMemory {
 enum Transfer<'a> {
     Read(&'a mut [u8]),
     Write(&'a [u8]),
+}
+
+// 呼び出し側は境界の全域を検証し、対象のマッピングを無効化しておく。
+unsafe fn zero_boundary(start: u64, count: u64) {
+    // 無効化後は失敗し得る処理を行わず、他 CPU もマップする物理領域への参照を作らない。
+    for offset in 0..count {
+        unsafe { core::ptr::write_volatile((start + offset) as *mut u8, 0) };
+    }
 }

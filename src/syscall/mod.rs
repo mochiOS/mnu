@@ -8,6 +8,8 @@ pub mod exec;
 pub mod execution;
 pub mod fs;
 pub mod handle;
+#[cfg(feature = "performance-instrumentation")]
+mod instrumentation;
 pub mod io;
 pub mod ipc;
 pub mod memory;
@@ -30,6 +32,8 @@ pub(crate) use user_output::with_user_output_native;
 
 mod types;
 
+#[cfg(feature = "performance-instrumentation")]
+use instrumentation::{allocation_subsystem_for_syscall, vfs_latency_metric};
 use crate::capability::{KernelAuthority, KernelCapability, KernelObjectRef};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -47,6 +51,42 @@ static PRESENT_BUFFERS: owned_buffer::Pool = owned_buffer::Pool::new(PLATFORM_PR
 ///
 /// x86-64 canonical ユーザー空間上限: 0x0000_7FFF_FFFF_FFFF
 pub fn validate_user_ptr(ptr: u64, len: u64) -> bool {
+    fn readable_limit(
+        process: &crate::task::Process,
+        table: u64,
+        address: u64,
+        end: u64,
+        scan: &mut crate::mem::scan_budget::Budget,
+    ) -> Option<u64> {
+        let mut next = (address | 0xfff).saturating_add(1).min(end);
+        for region in process.memory_regions() {
+            scan.take(1).then_some(())?;
+            if region.contains(address) {
+                // 二分探索の最大比較回数もメタデータや PTE と同じ予算に計上する。
+                scan.take(usize::BITS as usize).then_some(())?;
+                return Some(region.readable_until(address)?.min(end));
+            }
+            if region.start() > address {
+                next = next.min(region.start());
+            }
+        }
+
+        // ELF、初期スタック、借用ページには予約記録がない場合がある。
+        // このページだけを調べ、次の領域の先頭を飛び越さない。
+        (scan.take(4) && crate::mem::paging::is_user_range_mapped_in_table(table, address, 1))
+            .then_some(next)
+    }
+
+    fn check_range(process: &crate::task::Process, mut address: u64, end: u64) -> Option<()> {
+        let table = process.page_table()?;
+        let mut scan = crate::mem::scan_budget::Budget::new();
+        while address < end {
+            let next = readable_limit(process, table, address, end, &mut scan)?;
+            address = (next > address).then_some(next)?;
+        }
+        Some(())
+    }
+
     if !is_canonical_user_range(ptr, len) {
         return false;
     }
@@ -60,55 +100,8 @@ pub fn validate_user_ptr(ptr: u64, len: u64) -> bool {
         Some(pid) => pid,
         None => return false,
     };
-    crate::task::with_process(pid, |process| {
-        let Some(table_phys) = process.page_table() else {
-            return false;
-        };
-        let mut scan = crate::mem::scan_budget::Budget::new();
-        let end = ptr + len;
-        let mut address = ptr;
-        while address < end {
-            let mut covered = None;
-            let mut next = (address | 0xfff).saturating_add(1).min(end);
-            for region in process.memory_regions() {
-                if !scan.take(1) {
-                    return false;
-                }
-                if region.contains(address) {
-                    // A usize-sized binary search uses at most this many
-                    // comparisons. Share the budget with metadata/PTE work.
-                    if !scan.take(usize::BITS as usize) {
-                        return false;
-                    }
-                    let Some(limit) = region.readable_until(address) else {
-                        return false;
-                    };
-                    covered = Some(limit.min(end));
-                    break;
-                }
-                if region.start() > address {
-                    next = next.min(region.start());
-                }
-            }
-            if let Some(limit) = covered {
-                if limit <= address {
-                    return false;
-                }
-                address = limit;
-                continue;
-            }
-            // ELF/initial-stack/borrowed pages may have no reservation record.
-            // Inspect only this page, never the caller's unbounded full range.
-            if !scan.take(4)
-                || !crate::mem::paging::is_user_range_mapped_in_table(table_phys, address, 1)
-            {
-                return false;
-            }
-            address = next;
-        }
-        true
-    })
-    .unwrap_or(false)
+    crate::task::with_process(pid, |process| check_range(process, ptr, ptr + len).is_some())
+        .unwrap_or(false)
 }
 
 fn current_user_page_table() -> Option<u64> {
@@ -231,8 +224,8 @@ fn map_borrowed_range_for_process(
             pt_phys, virt_addr, phys_addr, size, cache,
         ) {
             let failure = memory::memory_protection_error(error).into_raw();
-            // Keep the root alive and exclude faults/clone/resize throughout
-            // rollback. MMIO frames are borrowed: detach only after TLB ack.
+            // ロールバック中はルートを保持し、フォルト、複製、サイズ変更を排除する。
+            // 借用した MMIO フレームは TLB 確認応答後に切り離す。
             let mut backend = unsafe { Native::for_process(proc, false) };
             transaction::revoke([(pt_phys, virt_addr, virt_addr + size)], &mut backend).map_err(
                 |error| match error {
@@ -241,8 +234,8 @@ fn map_borrowed_range_for_process(
                     transaction::Error::Backend(error) => error.into_raw(),
                 },
             )?;
-            // If revocation fails, retain metadata for the restored partial
-            // mapping. Never leave live PTEs without an ownership record.
+            // 失効失敗時は復元した部分マッピングのメタデータを残す。
+            // 所有記録を持たない有効な PTE を残してはならない。
             proc.remove_mmio_mapping(virt_addr, size);
             return Err(failure);
         }
@@ -367,8 +360,8 @@ pub fn present_framebuffer(position: u64, size: u64, pixels_ptr: u64, pixels_len
         Ok(pixels) => pixels,
         Err(error) => return error.into_raw(),
     };
-    // The snapshot is exclusively owned. Provider faults and the platform
-    // callback must never run while the cache or firmware buffer is locked.
+    // スナップショットは専有済み。キャッシュやファームウェアバッファのロック中に
+    // プロバイダのフォルト処理やプラットフォームのコールバックを呼んではならない。
     if let Err(error) = copy_from_user_native(pixels_ptr, pixels.bytes_mut()) {
         return error.into_raw();
     }
@@ -486,13 +479,13 @@ pub fn map_framebuffer(virt_addr: u64, size: u64) -> u64 {
     } else {
         crate::mem::paging::MappingCache::WriteBack
     };
-    // Both device MMIO and a platform-owned RAM surface are borrowed storage.
-    // Record ownership before mapping, and detach rather than free on teardown.
+    // デバイス MMIO もプラットフォーム所有の RAM 画面領域も借用する。
+    // マップ前に所有関係を記録し、破棄時は解放せず切り離す。
     map_borrowed_range_for_process(pid, virt_addr, fb_base, required, cache)
 }
 
-/// Retry only a temporary backing reservation, after resident-copy guards have
-/// been released. Every attempt revalidates the original root and permissions.
+/// 常駐コピーのガード解放後、一時的な裏付け予約に限り再試行する。
+/// 試行ごとに元のルートと権限を再検証する。
 fn retry_usercopy<T>(
     mut operation: impl FnMut() -> crate::result::Result<T>,
 ) -> crate::result::Result<T> {
@@ -581,8 +574,8 @@ fn fault_in_user_range(
         let Some(resident) = resident else {
             return Err(mnu_abi::status::Error::InvalidAddress);
         };
-        // Provider fault preparation can do IPC. Drop PROC before it; the
-        // final resident copy revalidates and locks the original root again.
+        // プロバイダのフォルト処理では IPC が起こり得るため、先に PROC を解放する。
+        // 最後の常駐コピーで元のルートを再検証してロックする。
         if !resident {
             match process::handle_user_memory_fault(page, write, false, !write) {
                 Ok(()) => {}
@@ -600,7 +593,7 @@ fn fault_in_user_range(
     }
 }
 
-/// Resident usercopy keeps the caller's root and leaf permissions stable.
+/// 常駐ページのコピー中は呼び出し元のルートと末端ページの権限を固定する。
 fn copy_out_of_current_root(
     table: u64,
     address: u64,
@@ -611,8 +604,7 @@ fn copy_out_of_current_root(
     })
 }
 
-/// The operation must check the resident leaves in this same table. Never
-/// enter the fault resolver or contact a provider under process exclusion.
+/// 同じ表で常駐ページを検証する。プロセスの排他中はフォルト処理やプロバイダ呼び出しを行わない。
 fn with_readable_root<T>(
     table: u64,
     address: u64,
@@ -625,8 +617,8 @@ fn with_readable_root<T>(
         if process.page_table() != Some(table) {
             return Err(crate::Kernel::Memory(crate::result::Memory::InvalidAddress));
         }
-        // Retain the root and exclude protection/unmap/resize until the last
-        // translated byte has been copied into kernel-owned storage.
+        // 変換した最後のバイトをカーネル所有領域へコピーするまで、
+        // ルートを保持して保護変更、マップ解除、サイズ変更を排除する。
         crate::mem::mapping_admission::check_access(process.memory_regions(), address, length)?;
         copy()
     })
@@ -635,7 +627,7 @@ fn with_readable_root<T>(
     )))
 }
 
-/// Resident usercopy keeps the caller's root and leaf permissions stable.
+/// 常駐ページのコピー中は呼び出し元のルートと末端ページの権限を固定する。
 fn copy_into_current_root(table: u64, address: u64, bytes: &[u8]) -> crate::result::Result<()> {
     let pid = security::current_process_id()
         .ok_or(crate::Kernel::Memory(crate::result::Memory::InvalidAddress))?;
@@ -643,8 +635,8 @@ fn copy_into_current_root(table: u64, address: u64, bytes: &[u8]) -> crate::resu
         if process.page_table() != Some(table) {
             return Err(crate::Kernel::Memory(crate::result::Memory::InvalidAddress));
         }
-        // Fault preparation may do IPC, but this resident copy must exclude
-        // concurrent COW/protection/unmap edits and keep its root alive.
+        // フォルト準備では IPC が起こり得るが、常駐コピー中はルートを保持し、
+        // 並行する COW、保護変更、マップ解除を排除する。
         crate::mem::mapping_admission::check_access(
             process.memory_regions(),
             address,
@@ -704,7 +696,7 @@ pub fn copy_to_user_native(dst_ptr: u64, src: &[u8]) -> Result<(), mnu_abi::stat
 
 pub use types::*;
 
-/// Best-effort diagnostics for this thread, never another CPU's syscall.
+/// 可能な範囲でこのスレッドだけを診断する。他 CPU のシステムコールは対象外。
 pub fn last_syscall_snapshot() -> (u64, [u64; 6]) {
     crate::task::thread::current_syscall_snapshot().unwrap_or((0, [0; 6]))
 }
@@ -726,9 +718,11 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         x if x == SyscallNumber::AddressSpaceClone as u64 => process::clone_address_space(),
         x if x == SyscallNumber::DmaAlloc as u64 => dma::alloc(arg0, arg1),
         x if x == SyscallNumber::DmaFree as u64 => dma::free(arg0),
+
         x if x == SyscallNumber::AuthorizeExec as u64 => {
             exec::authorize_exec_syscall(arg0, arg1, arg2, arg3, arg4)
         }
+
         x if x == SyscallNumber::GetThreadSecurityContext as u64 => {
             process::get_thread_security_context(arg0, arg1, arg2)
         }
@@ -743,6 +737,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         }
         x if x == SyscallNumber::ListProcesses as u64 => process::list_processes(arg0, arg1),
         x if x == SyscallNumber::RandomFill as u64 => process::random_fill(arg0, arg1),
+
         x if x == SyscallNumber::ThreadCreate as u64 => task::thread_create(arg0, arg1),
         x if x == SyscallNumber::ThreadLocalBaseSet as u64 => thread_local::set_base(arg0, arg1),
         x if x == SyscallNumber::ThreadExit as u64 => crate::task::exit_current_task(arg0),
@@ -750,6 +745,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
             task::yield_now();
             SUCCESS
         }
+
         x if x == SyscallNumber::MemoryMap as u64 => {
             process::memory_map(arg0, arg1, arg2, arg3, arg4, arg5)
         }
@@ -761,6 +757,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         x if x == SyscallNumber::FramebufferTransferLimit as u64 => framebuffer_transfer_limit(),
         x if x == SyscallNumber::CommitFramebuffer as u64 => commit_framebuffer(arg0, arg1),
         x if x == SyscallNumber::StorageControl as u64 => storage::control(arg0, arg1),
+
         x if x == SyscallNumber::BlockRead as u64 => storage::block_read(arg0, arg1, arg2, arg3),
         x if x == SyscallNumber::BlockWrite as u64 => storage::block_write(arg0, arg1, arg2, arg3),
         x if x == SyscallNumber::BlockFlush as u64 => storage::block_flush(arg0),
@@ -768,6 +765,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         x if x == SyscallNumber::HandleDuplicate as u64 => handle::duplicate(arg0, arg1),
         x if x == SyscallNumber::LaunchHandleGet as u64 => handle::launch_get(arg0),
         x if x == SyscallNumber::LaunchValueGet as u64 => handle::launch_value_get(arg0, arg1),
+
         x if x == SyscallNumber::HandleRead as u64 => handle::read(arg0, arg1, arg2),
         x if x == SyscallNumber::HandleWrite as u64 => handle::write(arg0, arg1, arg2),
         x if x == SyscallNumber::HandleWriteBounded as u64 => {
@@ -780,6 +778,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         x if x == SyscallNumber::HandleQuery as u64 => {
             handle::query(arg0, arg1, arg2, arg3, arg4, arg5)
         }
+
         x if x == SyscallNumber::ProcessHandleOpen as u64 => handle::process_open(arg0, arg1),
         x if x == SyscallNumber::ProcessHandleStatus as u64 => handle::process_status(arg0, arg1),
         x if x == SyscallNumber::ProcessExecutionRead as u64 => {
@@ -799,6 +798,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         x if x == SyscallNumber::ProcessHandleTerminate as u64 => {
             handle::process_terminate(arg0, arg1)
         }
+
         x if x == SyscallNumber::HandleWaitMany as u64 => handle::wait_many(arg0, arg1, arg2, 0),
         x if x == SyscallNumber::HandleWaitManyGuarded as u64 => {
             if arg3 == 0 {
@@ -807,6 +807,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
                 handle::wait_many(arg0, arg1, arg2, arg3)
             }
         }
+
         x if x == SyscallNumber::ContextHandleSet as u64 => handle::context_handle_set(arg0, arg1),
         x if x == SyscallNumber::ContextHandleRemove as u64 => handle::context_handle_remove(arg0),
         x if x == SyscallNumber::ContextValueSet as u64 => handle::context_value_set(arg0, arg1),
@@ -818,6 +819,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         x if x == SyscallNumber::StreamPairCreate as u64 => handle::stream_pair_create(arg0),
         x if x == SyscallNumber::HandleOptionsGet as u64 => handle::options_get(arg0),
         x if x == SyscallNumber::HandleOptionsSet as u64 => handle::options_set(arg0, arg1),
+
         x if x == SyscallNumber::WaitOnAddress as u64 => address_wait::wait(arg0, arg1, arg2, arg3),
         x if x == SyscallNumber::WaitOnAddressGuarded as u64 => {
             address_wait::wait_guarded(arg0, arg1, arg2, arg3, arg4)
@@ -863,6 +865,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
             storage::device_control(arg0, arg1, arg2, arg3)
         }
         x if x == SyscallNumber::PerformanceSnapshot as u64 => performance::snapshot(arg0, arg1),
+
         x if x == SyscallNumber::MapPhysicalRange as u64 => map_physical_range(arg0, arg1, arg2),
         x if x == SyscallNumber::MemoryUnmap as u64 => process::memory_unmap(arg0, arg1),
         x if x == SyscallNumber::MemoryMapBounded as u64 => process::memory_map_bounded(arg0, arg1),
@@ -885,6 +888,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         x if x == SyscallNumber::StreamWrite as u64 => handle::stream_write(arg0, arg1, arg2, arg3),
         x if x == SyscallNumber::StreamRead as u64 => handle::stream_read(arg0, arg1, arg2, arg3),
         x if x == SyscallNumber::MemorySync as u64 => process::memory_sync(arg0, arg1, arg2),
+
         x if x == SyscallNumber::IpcCreate as u64 => ipc::create(arg0, arg1),
         x if x == SyscallNumber::IpcCreateHandle as u64 => ipc::create_handle(arg0, arg1),
         x if x == SyscallNumber::IpcSend as u64 => ipc::send(arg0, arg1, arg2),
@@ -920,8 +924,10 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
             capability::restrict_capability(arg0, arg1, arg2, arg3)
         }
         x if x == SyscallNumber::TimeNow as u64 => time::get_ticks(),
+
         x if x == SyscallNumber::ClockRead as u64 => time::clock_read(arg0, arg1),
         x if x == SyscallNumber::ClockDescribe as u64 => time::clock_describe(arg0, arg1, arg2),
+
         x if x == SyscallNumber::ProcessorDescribe as u64 => processor_describe(arg0, arg1),
         x if x == SyscallNumber::Sleep as u64 => process::sleep(arg0),
         x if x == SyscallNumber::DebugWrite as u64 => io::debug_write(arg0, arg1),
@@ -954,7 +960,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
     result
 }
 
-/// Public processor discovery; compatibility selectors remain in user space.
+/// 公開プロセッサ情報の取得。互換用の選択処理はユーザー側で行う。
 fn processor_describe(destination: u64, length: u64) -> u64 {
     use mnu_abi::status::Error;
     if length != core::mem::size_of::<mnu_abi::ProcessorInfo>() as u64 {
@@ -973,7 +979,7 @@ fn processor_describe(destination: u64, length: u64) -> u64 {
         online,
         reserved: [0; 2],
     };
-    // ProcessorInfo contains four initialized u32 fields and no padding.
+    // ProcessorInfo は初期化済みの u32 四つからなり、パディングを含まない。
     let bytes = unsafe {
         core::slice::from_raw_parts(
             (&info as *const mnu_abi::ProcessorInfo).cast::<u8>(),
@@ -986,7 +992,7 @@ fn processor_describe(destination: u64, length: u64) -> u64 {
     }
 }
 
-/// Read-only boot identity. Legacy images report 0; A/B images report 1 or 2.
+/// 読み取り専用の起動識別子。従来のイメージは 0、A/B イメージは 1 または 2 を返す。
 fn boot_system_slot() -> u64 {
     let Some(info) = crate::smp::boot_info() else {
         return 0;
@@ -997,8 +1003,8 @@ fn boot_system_slot() -> u64 {
     info.system_slot as u64
 }
 
-/// Copies the unique GPT GUID of the ESP that launched mBoot. The value is
-/// unavailable on legacy images and is never guessed from disk ordering.
+/// mBoot を起動した ESP の一意な GPT GUID をコピーする。
+/// 従来のイメージでは取得できず、ディスク順から推測しない。
 fn boot_esp_guid(destination: u64, length: u64) -> u64 {
     use mnu_abi::status::Error;
     if length != 16 {
@@ -1015,75 +1021,6 @@ fn boot_esp_guid(destination: u64, length: u64) -> u64 {
     match copy_to_user_native(destination, &info.boot_esp_guid) {
         Ok(()) => SUCCESS,
         Err(error) => error.into_raw(),
-    }
-}
-
-#[cfg(feature = "performance-instrumentation")]
-fn allocation_subsystem_for_syscall(num: u64) -> crate::performance::AllocationSubsystem {
-    use crate::performance::AllocationSubsystem;
-
-    if is_ipc_syscall(num) {
-        AllocationSubsystem::Ipc
-    } else if is_vfs_syscall(num) {
-        AllocationSubsystem::Vfs
-    } else if is_process_creation_syscall(num) {
-        AllocationSubsystem::ProcessCreation
-    } else if num == SyscallNumber::ThreadCreate as u64 {
-        AllocationSubsystem::ThreadCreation
-    } else if num == SyscallNumber::BlockRead as u64
-        || num == SyscallNumber::BlockWrite as u64
-        || num == SyscallNumber::StorageControl as u64
-    {
-        AllocationSubsystem::BlockIo
-    } else {
-        AllocationSubsystem::Syscall
-    }
-}
-
-#[cfg(feature = "performance-instrumentation")]
-fn is_ipc_syscall(num: u64) -> bool {
-    num == SyscallNumber::IpcSend as u64
-        || num == SyscallNumber::IpcRecv as u64
-        || num == SyscallNumber::IpcRecvWait as u64
-        || num == SyscallNumber::IpcSendObjectHandles as u64
-        || num == SyscallNumber::IpcRecvObjectHandles as u64
-        || num == SyscallNumber::IpcCallObjectHandles as u64
-        || num == SyscallNumber::IpcReplyObjectHandles as u64
-        || num == SyscallNumber::IpcEndpointAlive as u64
-        || num == SyscallNumber::IpcEndpointOwner as u64
-        || num == SyscallNumber::IpcCreate as u64
-        || num == SyscallNumber::IpcCreateHandle as u64
-        || num == SyscallNumber::IpcCall as u64
-        || num == SyscallNumber::IpcReply as u64
-        || num == SyscallNumber::IpcWait as u64
-}
-
-#[cfg(feature = "performance-instrumentation")]
-fn is_vfs_syscall(num: u64) -> bool {
-    num == SyscallNumber::HandleRead as u64
-        || num == SyscallNumber::HandleWrite as u64
-        || num == SyscallNumber::HandleWriteBounded as u64
-        || num == SyscallNumber::HandleReadAt as u64
-        || num == SyscallNumber::HandleWriteAt as u64
-        || num == SyscallNumber::HandleSeek as u64
-}
-
-#[cfg(feature = "performance-instrumentation")]
-fn is_process_creation_syscall(num: u64) -> bool {
-    num == SyscallNumber::ProcessImageReplace as u64
-        || num == SyscallNumber::ProcessImageReplaceBounded as u64
-        || num == SyscallNumber::ProcessCreate as u64
-}
-
-#[cfg(feature = "performance-instrumentation")]
-fn vfs_latency_metric(num: u64) -> Option<crate::performance::LatencyMetric> {
-    use crate::performance::LatencyMetric;
-
-    match num {
-        x if x == SyscallNumber::HandleRead as u64 || x == SyscallNumber::HandleReadAt as u64 => {
-            Some(LatencyMetric::VfsRead)
-        }
-        _ => None,
     }
 }
 

@@ -1,28 +1,30 @@
-//! Bounded ownership for deferred native work. This is not an executor: the
-//! caller supplies synchronization and an execution context. No I/O, wakeup,
-//! payload destruction or allocation is performed while editing queue slots.
+//! 遅延処理の所有権を一定件数まで保持する。同期と実行環境は呼び出し側が用意する。
+//! キューのスロットを更新する間は、入出力、起床通知、ペイロードの破棄、メモリ確保を行わない。
+
 use alloc::sync::Arc;
 use mnu_abi::status::Error;
 
 struct Value<T>(Option<T>);
 
-/// Allocate before taking a queue lock. Failure returns the original payload.
+/// キューをロックする前に確保する。失敗時は元のペイロードを返す。
 pub(crate) struct Prepared<T>(Arc<Value<T>>);
 
 impl<T> Prepared<T> {
-    pub(crate) fn value(&self) -> &T { self.0.0.as_ref().unwrap() }
+    pub(crate) fn value(&self) -> &T {
+        self.0 .0.as_ref().unwrap()
+    }
     pub(crate) fn new(value: T) -> Result<Self, (Error, T)> {
         let mut storage = match Arc::try_new(Value(None)) {
             Ok(storage) => storage,
             Err(_) => return Err((Error::ResourceUnavailable, value)),
         };
-        // No other reference exists before publication.
+        // 公開前なので他に参照はない。
         Arc::get_mut(&mut storage).unwrap().0 = Some(value);
         Ok(Self(storage))
     }
 
-    /// Only an unpublished/rejected owner may be recovered. Queue/claim code
-    /// never hands out another Prepared for an admitted job.
+    /// 所有権を取り戻せるのは未公開または拒否された処理だけ。
+    /// 受理した処理に対してキューや実行担当が別の Prepared を渡すことはない。
     pub(crate) fn into_value(self) -> T {
         match Arc::try_unwrap(self.0) {
             Ok(mut storage) => storage.0.take().unwrap(),
@@ -44,8 +46,8 @@ struct Entry<T> {
     phase: Phase,
 }
 
-/// An owned reference for execution outside the queue lock. It cannot be
-/// cloned, and the queue retains its own reference until explicit retirement.
+/// キューのロック外で実行するための複製できない所有参照。
+/// 明示的に処理を完了させるまで、キューも自身の参照を保持する。
 pub(crate) struct Claim<T> {
     slot: usize,
     work: Arc<Value<T>>,
@@ -57,7 +59,7 @@ impl<T> Claim<T> {
     }
 }
 
-/// Return both owners on success so the caller can drop them AFTER unlocking.
+/// 成功時はロック解放後に両方の所有者を破棄できるよう、呼び出し側に返す。
 pub(crate) struct Retired<T> {
     _entry: Entry<T>,
     _claim: Claim<T>,
@@ -68,9 +70,8 @@ pub(crate) enum Completion<T> {
     Failed { error: u64, claim: Claim<T> },
 }
 
-/// Capacity includes queued, running and failed work. A failed operation is
-/// never silently retried or discarded. In particular, losing a worker claim
-/// does not free a slot or the resources which that operation may still use.
+/// 待機中、実行中、失敗した処理をすべて容量に数える。失敗時に自動で再試行や破棄はしない。
+/// 実行担当が処理の取得票を失っても、スロットと使用中の可能性がある資源は解放しない。
 pub(crate) struct Queue<T, const N: usize> {
     entries: [Option<Entry<T>>; N],
     next_sequence: u64,
@@ -145,9 +146,8 @@ impl<T, const N: usize> Queue<T, N> {
         }))
     }
 
-    /// Retire a quiescent failure only when its owner explicitly acknowledges
-    /// the error. Return both references so backing cleanup stays outside the
-    /// queue lock. Running work cannot be cancelled through this operation.
+    /// 実行が止まり、所有者がエラーを明示的に確認した失敗だけを取り除く。
+    /// キューのロック外で資源を解放できるよう両方の参照を返す。実行中の処理は取り消せない。
     pub(crate) fn acknowledge_failure(
         &mut self,
         claim: Claim<T>,
@@ -168,8 +168,8 @@ impl<T, const N: usize> Queue<T, N> {
         ))
     }
 
-    /// Only the matching failed claim can request a retry. No fresh user
-    /// address, process identity, or resource lookup participates in retry.
+    /// 失敗した処理に対応する取得票だけが再試行を要求できる。
+    /// ユーザーアドレスやプロセス識別情報を取り直したり、資源を再検索したりしない。
     pub(crate) fn retry(&mut self, claim: Claim<T>) -> Result<(), Claim<T>> {
         let Some(next) = self.next_sequence.checked_add(1) else {
             return Err(claim);
@@ -181,7 +181,7 @@ impl<T, const N: usize> Queue<T, N> {
         if !matches!(entry.phase, Phase::Failed(_)) {
             return Err(claim);
         }
-        // Preserve the queue's owner; releasing the claim cannot destroy T.
+        // キューが所有権を保持するので、取得票を解放しても T は破棄されない。
         entry.sequence = sequence;
         self.next_sequence = next;
         self.entries[claim.slot].as_mut().unwrap().phase = Phase::Queued;

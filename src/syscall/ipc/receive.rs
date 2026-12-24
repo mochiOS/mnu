@@ -1,5 +1,5 @@
-//! Snapshot bytes without moving authority; usercopy may enter the pager.
-//! Commit only the same globally unique queue entry after dropping its locks.
+//! ユーザーコピーでページャに入る可能性があるため、権限を移さずバイト列だけを取得する。
+//! ロック解放後も大域的に一意な同じキュー項目だけを確定する。
 
 use super::{
     allocate_message, endpoint_is_valid, lock_mailboxes, record_ipc_copy, release_message,
@@ -46,14 +46,14 @@ impl Mailbox {
             let mut snapshot =
                 allocate_message().ok_or_else(|| Error::ResourceUnavailable.into_raw())?;
             snapshot.message_id = message.message_id;
-            // These values authorize the reply only after usercopy succeeds.
-            // Keep them with the selected identity; no Handle is cloned here.
+            // これらの値はユーザーコピー成功後に限り返信を認可する。
+            // 選択した識別情報と一緒に保持し、ここではハンドルを複製しない。
             snapshot.from = message.from;
             snapshot.call_id = message.call_id;
             snapshot.expects_reply = message.expects_reply;
             snapshot.len = message.len.min(max_copy);
             snapshot.data[..snapshot.len].copy_from_slice(&message.data[..snapshot.len]);
-            // No Handle references are cloned or published before usercopy.
+            // ユーザーコピー前にハンドル参照の複製や公開は行わない。
             return Ok(Some((slot, snapshot)));
         }
         Ok(None)
@@ -129,12 +129,10 @@ fn copy_selected(
             return Err(Error::NotFound.into_raw());
         }
         let snapshot = boxes[slot].snapshot_receive(endpoint, max_copy, accept_handles, reply)?;
-        if snapshot.is_none() {
-            if let Some(waiter) = waiter {
-                // Queue inspection and waiter registration are atomic with
-                // respect to senders. Usercopy below never holds this lock.
-                boxes[slot].waiter = waiter;
-            }
+        // 送信側から見てキュー確認と待機登録は不可分。
+        // 後続のユーザーコピー中はこのロックを保持しない。
+        if let (None, Some(waiter)) = (&snapshot, waiter) {
+            boxes[slot].waiter = waiter;
         }
         snapshot
     };
@@ -146,35 +144,7 @@ fn copy_selected(
         release_message(snapshot);
         return Err(error.into_raw());
     }
-    let committed = {
-        let mut boxes = lock_mailboxes();
-        if !endpoint_is_valid(endpoint) {
-            Err(Error::NotFound.into_raw())
-        } else {
-            (|| {
-                // Reserve reply authority before consuming the message. Failure
-                // leaves it queued; snapshot attachments are released below.
-                let added = if reply.is_none() && snapshot.expects_reply {
-                    let (caller_slot, generation) =
-                        crate::task::ipc_slot_index_and_generation_by_u64(caller)
-                            .filter(|(slot, _)| *slot < MAX_THREADS)
-                            .ok_or_else(|| Error::NotReady.into_raw())?;
-                    boxes[caller_slot]
-                        .add_reply_target(snapshot.from, snapshot.call_id, (caller, generation))?
-                        .map(|target| (caller_slot, target))
-                } else {
-                    None
-                };
-                let result = boxes[slot].commit_receive(message_slot, snapshot.message_id);
-                if result.is_err() {
-                    if let Some((slot, target)) = added {
-                        boxes[slot].remove_reply_target(target);
-                    }
-                }
-                result
-            })()
-        }
-    };
+    let committed = commit_snapshot(endpoint, caller, message_slot, &snapshot, reply.is_none());
     let copy_len = snapshot.len;
     release_message(snapshot);
     let mut message = committed?;
@@ -192,6 +162,38 @@ fn copy_selected(
     Ok(Some(received))
 }
 
+fn commit_snapshot(
+    endpoint: IpcEndpoint,
+    caller: u64,
+    message_slot: usize,
+    snapshot: &Message,
+    allow_reply: bool,
+) -> Result<Box<Message>, u64> {
+    let mut boxes = lock_mailboxes();
+    if !endpoint_is_valid(endpoint) {
+        return Err(Error::NotFound.into_raw());
+    }
+
+    // メッセージの消費前に返信権限を予約する。失敗時はキューに残し、
+    // 追加した返信先だけを取り消す。
+    let added = if allow_reply && snapshot.expects_reply {
+        let (caller_slot, generation) = crate::task::ipc_slot_index_and_generation_by_u64(caller)
+            .filter(|(slot, _)| *slot < MAX_THREADS)
+            .ok_or_else(|| Error::NotReady.into_raw())?;
+        boxes[caller_slot]
+            .add_reply_target(snapshot.from, snapshot.call_id, (caller, generation))?
+            .map(|target| (caller_slot, target))
+    } else {
+        None
+    };
+
+    let result = boxes[endpoint.slot as usize].commit_receive(message_slot, snapshot.message_id);
+    if let (Err(_), Some((slot, target))) = (&result, added) {
+        boxes[slot].remove_reply_target(target);
+    }
+    result
+}
+
 fn clear_waiter(endpoint: IpcEndpoint, caller: u64) {
     let mut boxes = lock_mailboxes();
     if endpoint_is_valid(endpoint) && boxes[endpoint.slot as usize].waiter == caller {
@@ -199,8 +201,8 @@ fn clear_waiter(endpoint: IpcEndpoint, caller: u64) {
     }
 }
 
-/// Wait on the same queue used by nonblocking receive. A destination lifetime
-/// observation is owned by the caller of a synchronous RPC, not by this loop.
+/// 非ブロッキング受信と同じキューで待つ。
+/// 同期 RPC の宛先の寿命は呼び出し元が監視する。
 pub(super) fn wait_message(
     endpoint: IpcEndpoint,
     caller: u64,
@@ -212,29 +214,27 @@ pub(super) fn wait_message(
     if endpoint.slot as usize >= MAX_THREADS {
         return Err(Error::BackingFailure.into_raw());
     }
+    let receive = || {
+        copy_selected(
+            endpoint,
+            caller,
+            output,
+            max_copy,
+            accept_handles,
+            reply.map(|(sender, call_id, _)| (sender, call_id)),
+            Some(caller),
+        )
+    };
     loop {
-        // Recheck after publishing the waiter before parking. A later sender
-        // latches its wake through sleep_thread_unless_woken's native protocol.
-        for _ in 0..2 {
-            match copy_selected(
-                endpoint,
-                caller,
-                output,
-                max_copy,
-                accept_handles,
-                reply.map(|(sender, call_id, _)| (sender, call_id)),
-                Some(caller),
-            ) {
-                Ok(None) => {}
-                Ok(Some(receive)) => {
-                    clear_waiter(endpoint, caller);
-                    return Ok(receive);
-                }
-                Err(error) => {
-                    clear_waiter(endpoint, caller);
-                    return Err(error);
-                }
-            }
+        // 待機者を公開してから休眠前に再確認する。以降の送信による起床は
+        // sleep_thread_unless_woken の仕組みで記録される。
+        let result = match receive() {
+            Ok(None) => receive(),
+            other => other,
+        };
+        if let Some(receive) = result.transpose() {
+            clear_waiter(endpoint, caller);
+            return receive;
         }
         if reply.is_some_and(|(_, _, destination)| !endpoint_is_valid(destination)) {
             clear_waiter(endpoint, caller);

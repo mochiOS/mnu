@@ -36,8 +36,7 @@ pub fn print(args: fmt::Arguments) {
     });
 }
 
-/// Native early console output. ARM requires the boot-provided hypervisor
-/// channel; it never assumes a board UART address or fabricates a COM1 device.
+/// 起動初期のコンソール出力。ARM では起動時に渡されたハイパーバイザー経路を使い、UART アドレスや COM1 を仮定しない。
 pub fn early_write(text: &str) -> Result<(), mnu_abi::status::Error> {
     if crate::hypervisor_guest::is_active() {
         use core::fmt::Write;
@@ -53,22 +52,17 @@ pub fn early_write(text: &str) -> Result<(), mnu_abi::status::Error> {
     Err(mnu_abi::status::Error::Unsupported)
 }
 
-/// Best-effort direct UART output, after capability admission and usercopy.
-/// The hypervisor channel is handled by the shared caller when available.
+/// 権限確認とユーザー領域からのコピー後に UART 出力を試みる。利用可能なハイパーバイザー経路は共通の呼び出し側が扱う。
 pub fn try_write_direct(bytes: &[u8]) -> Result<usize, mnu_abi::status::Error> {
     #[cfg(target_arch = "x86_64")]
     return crate::arch::interrupts::without_interrupts(|| {
         let Some(mut serial) = SERIAL.try_lock() else {
             return Err(mnu_abi::status::Error::NotReady);
         };
-        let mut written = 0;
-        for &byte in bytes {
-            if !serial.try_send_byte(byte) {
-                break;
-            }
-            written += 1;
-        }
-        Ok(written)
+        Ok(bytes
+            .iter()
+            .take_while(|&&byte| serial.try_send_byte(byte))
+            .count())
     });
     #[cfg(target_arch = "aarch64")]
     {
@@ -96,32 +90,35 @@ impl HypervisorConsole {
         }
         let mut offset = 0;
         while offset < self.len {
-            let address = self.bytes.as_ptr() as u64 + offset as u64;
-            let count = (self.len - offset).min(4096 - (address as usize & 4095));
-            #[cfg(target_arch = "aarch64")]
-            let physical = match crate::arch::memory::current_guest_physical(
-                crate::arch::memory::VirtAddr::new(address),
-            ) {
-                Some(physical) => physical.as_u64(),
-                None => return Err(mnu_abi::status::Error::BackingFailure),
-            };
-            // The existing x86 System Domain diagnostic ABI uses identity
-            // addresses. ARM's independently mapped EL1 stack needs AT above.
-            #[cfg(target_arch = "x86_64")]
-            let physical = address;
-            if crate::hypervisor_guest::invoke(
-                mnu_abi::hypervisor::HypercallNumber::ConsoleWrite,
-                physical,
-                count as u64,
-                0,
-            ) != mnu_abi::hypervisor::HYPERCALL_SUCCESS
-            {
-                return Err(mnu_abi::status::Error::BackingFailure);
-            }
-            offset += count;
+            offset += self.flush_page(offset)?;
         }
         self.len = 0;
         Ok(())
+    }
+
+    fn flush_page(&self, offset: usize) -> Result<usize, mnu_abi::status::Error> {
+        let address = self.bytes.as_ptr() as u64 + offset as u64;
+        let count = (self.len - offset).min(4096 - (address as usize & 4095));
+        #[cfg(target_arch = "aarch64")]
+        let physical = match crate::arch::memory::current_guest_physical(
+            crate::arch::memory::VirtAddr::new(address),
+        ) {
+            Some(physical) => physical.as_u64(),
+            None => return Err(mnu_abi::status::Error::BackingFailure),
+        };
+        // x86 の System Domain 診断 ABI は恒等アドレスを使う。ARM の EL1 スタックは独立してマップされるため上の AT が必要。
+        #[cfg(target_arch = "x86_64")]
+        let physical = address;
+        if crate::hypervisor_guest::invoke(
+            mnu_abi::hypervisor::HypercallNumber::ConsoleWrite,
+            physical,
+            count as u64,
+            0,
+        ) != mnu_abi::hypervisor::HYPERCALL_SUCCESS
+        {
+            return Err(mnu_abi::status::Error::BackingFailure);
+        }
+        Ok(count)
     }
 }
 

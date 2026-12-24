@@ -1,19 +1,16 @@
-//! EL1 translation registers. TTBR1 retains the privileged upper half while
-//! process switches replace only TTBR0; neither register contains VM policy.
+//! EL1 変換レジスタ。TTBR1 で特権上位領域を維持しプロセス切り替え時には TTBR0 だけを置換する。VM 方針は別に管理する。
 use super::{paging::PhysFrame, PhysAddr, VirtAddr};
 use core::arch::asm;
 
 const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 
-/// Resolve the current EL1 stage-1 mapping without the VM's page-table lock.
-/// The result is a guest physical address under EL2, never a host physical
-/// address. The caller retains the mapped kernel buffer for its entire use.
+/// VM のページテーブルロックを取らず、現在の EL1 ステージ 1 変換を調べる。EL2 下ではゲスト物理アドレスを返す。
+/// 呼び出し元は使用中のカーネルバッファのマッピングを保持する。
 pub(crate) fn current_guest_physical(address: VirtAddr) -> Option<PhysAddr> {
     crate::arch::interrupts::without_interrupts(|| {
         let previous: u64;
         let translated: u64;
-        // SAFETY: EL1 may translate its current mappings. IRQ exclusion keeps
-        // PAR_EL1's temporary result CPU-local; preserve its previous value.
+        // EL1 自身のマッピングを変換する。IRQ を禁止して PAR_EL1 の一時値を現 CPU に限定し、元の値を復元する。
         unsafe {
             asm!(
                 "mrs {previous}, par_el1",
@@ -54,24 +51,21 @@ pub fn is_root_active(physical: u64) -> bool {
         || active_kernel_root().start_address().as_u64() == physical
 }
 
-/// # Safety
-/// EL1 must use the configured 4-KiB/48-bit regime with TCR.A1 == 0. The VM
-/// retains a valid lower root within the CPU's PA range and excludes local
-/// context changes. Kernel code/stack/vectors remain mapped in TTBR1.
+/// # 安全条件
+/// EL1 が 4 KiB、48 ビット、TCR.A1 == 0 の構成を使うこと。VM は物理アドレス範囲内に有効な下位ルートを保持し、ローカルな状態変更を排除する。
+/// カーネルコード、スタック、ベクターは TTBR1 で維持する。
 pub unsafe fn activate_user_root(frame: PhysFrame) {
-    // The shared scheduler does not yet allocate ASIDs. Use ASID 0 and discard
-    // every old local context (including global entries) before returning.
-    // Config::switch_lower_root is the separate explicitly owned-ASID API.
+    // 共通スケジューラは ASID を割り当てないため、ASID 0 を使いグローバル項目を含む旧ローカル状態を破棄する。
+    // ASID を明示的に所有する場合は Config::switch_lower_root を使う。
     unsafe {
         asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", in(reg) frame.start_address().as_u64(), options(nostack, preserves_flags));
     }
     flush_all_local();
 }
 
-/// # Safety
-/// The retained root must preserve the executing upper-half code, stack and
-/// vectors with suitable permissions. Other CPUs may retain the old root; VM
-/// ownership must keep it and its walk frames alive until they are quiescent.
+/// # 安全条件
+/// 上位領域の実行中コード、スタック、ベクターを適切な権限で維持すること。
+/// 他 CPU が古いルートを使い終わるまで VM がそのルートと中間テーブルを保持する。
 pub unsafe fn activate_kernel_root(frame: PhysFrame) {
     unsafe {
         asm!("dsb ishst", "msr ttbr1_el1, {}", "isb", in(reg) frame.start_address().as_u64(), options(nostack, preserves_flags));
@@ -79,7 +73,7 @@ pub unsafe fn activate_kernel_root(frame: PhysFrame) {
     flush_all_local();
 }
 
-/// Invalidate this VA for every local ASID, including global translations.
+/// グローバル変換を含め、全ローカル ASID でこの仮想アドレスを無効化する。
 pub fn flush_page_local(address: VirtAddr) {
     unsafe {
         asm!("dsb ishst", "tlbi vaae1, {}", "dsb ish", "isb",
@@ -87,7 +81,7 @@ pub fn flush_page_local(address: VirtAddr) {
     }
 }
 
-/// Complete local stage-1 invalidation. The caller keeps CPU context stable.
+/// ローカルなステージ 1 無効化を完了する。呼び出し元は CPU の実行状態を維持する。
 pub fn flush_all_local() {
     unsafe {
         asm!(

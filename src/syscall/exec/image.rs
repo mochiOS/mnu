@@ -48,15 +48,25 @@ fn deferred_zero_range(
         return None;
     }
 
-    let overlaps_another_segment = segments.iter().enumerate().any(|(other_index, other)| {
-        if other_index == index || other.p_memsz == 0 {
-            return false;
-        }
-        segment_page_range(other)
-            .map(|(other_start, other_end)| start < other_end && other_start < end)
-            .unwrap_or(true)
-    });
-    (!overlaps_another_segment).then_some((start, end - start))
+    disjoint_pages(index, segments, start, end).then_some((start, end - start))
+}
+
+// ページ範囲を確定できない LOAD も重複の可能性があるものとして扱う。
+fn disjoint_pages(index: usize, segments: &[crate::elf::Elf64Phdr], start: u64, end: u64) -> bool {
+    segments.iter().enumerate().all(|(i, other)| {
+        i == index
+            || other.p_memsz == 0
+            || segment_page_range(other).is_some_and(|(lo, hi)| end <= lo || hi <= start)
+    })
+}
+
+fn can_map_verified(index: usize, segments: &[crate::elf::Elf64Phdr]) -> bool {
+    let segment = &segments[index];
+    segments.len() <= 1024
+        && (segment.p_flags == PF_READ || segment.p_flags == (PF_READ | PF_EXECUTE))
+        && segment.p_filesz >= PAGE_SIZE
+        && segment_page_range(segment)
+            .is_some_and(|(start, end)| disjoint_pages(index, segments, start, end))
 }
 
 #[inline(never)]
@@ -149,8 +159,8 @@ fn parse_load_segments(
     Ok((header, segments))
 }
 
-/// Select actual file-backed metadata, or a disjoint read-only copy. Do not
-/// infer a readable address from an unmapped file prefix / load bias.
+/// 実際にファイルに裏付けられたメタデータか、独立した読み取り専用コピーを選ぶ。
+/// 未マップのファイル先頭部分やロードバイアスから読み取り可能なアドレスを推定しない。
 struct ProgramHeaders {
     address: u64,
     copy: Option<core::ops::Range<usize>>,
@@ -189,8 +199,7 @@ fn program_headers(
                 .ok_or(Error::InvalidFormat)?,
         )
         .ok_or(Error::InvalidFormat)?;
-        // A later LOAD may replace permissions or bytes on a shared page.
-        // Keep the exported view independent in that case, too.
+        // 後続の LOAD が共有ページの権限や内容を上書きする場合も、公開用の領域を分離する。
         let shared_page = segments.iter().enumerate().any(|(other_index, other)| {
             other_index != index
                 && other.p_memsz != 0
@@ -213,8 +222,8 @@ fn program_headers(
         last_page = last_page.max(end);
     }
     let pages = align_page_up(length as u64).ok_or(Error::InvalidFormat)?;
-    // Use the same user-image window as LOAD segments. Lower canonical
-    // addresses can still contain supervisor mappings in a fresh target root.
+    // LOAD セグメントと同じユーザー領域に限定する。新しいルートでも
+    // 低位の正規アドレスに特権マッピングが存在し得る。
     let address = first_page
         .checked_sub(pages)
         .filter(|&address| address >= USER_EXEC_ADDRESS_MIN)
@@ -239,9 +248,9 @@ pub(super) fn map_elf_image(
     identity: Option<&crate::task::process::ApplicationIdentity>,
 ) -> Result<ElfImageLayout, Error> {
     use crate::task::process::ApplicationProvenance;
-    // The launch permit has already covered the complete kernel snapshot.
-    // Built-ins have a verified System manifest and use the reserved zero
-    // subject ID. Never treat an empty package key as System provenance.
+    // 起動許可はカーネルのスナップショット全体を検証済み。組み込みイメージは
+    // 検証済みの System マニフェストと予約済みの主体 ID 0 を使う。
+    // 空のパッケージキーを System 由来の証拠にしてはならない。
     let domain = identity.and_then(|id| {
         let key = id.subject_key_id();
         match (id.provenance(), *key == [0; 32]) {
@@ -254,7 +263,7 @@ pub(super) fn map_elf_image(
     let headers = program_headers(data, &header, &segments)?;
     let phdr_vaddr = headers.address;
     let mut deferred_zero_regions = Vec::new();
-    // Finish metadata allocation before the first page-table mutation.
+    // 最初のページテーブル変更前にメタデータの確保を済ませる。
     deferred_zero_regions
         .try_reserve_exact(segments.len())
         .map_err(|_| Error::ResourceUnavailable)?;
@@ -282,20 +291,8 @@ pub(super) fn map_elf_image(
         let eager_memory_size = deferred
             .map(|(start, _)| start - segment.p_vaddr)
             .unwrap_or(segment.p_memsz);
-        let immutable = domain.filter(|_| {
-            // Leave overlapping LOADs to the ordinary ordered copy path.
-            segments.len() <= 1024
-                && (segment.p_flags == PF_READ || segment.p_flags == (PF_READ | PF_EXECUTE))
-                && segment.p_filesz >= PAGE_SIZE
-                && segment_page_range(segment).is_some_and(|(start, end)| {
-                    segments.iter().enumerate().all(|(i, other)| {
-                        i == index
-                            || other.p_memsz == 0
-                            || segment_page_range(other)
-                                .is_some_and(|(lo, hi)| end <= lo || hi <= start)
-                    })
-                })
-        });
+        // 重なる LOAD は通常の順次コピーに任せる。
+        let immutable = domain.filter(|_| can_map_verified(index, &segments));
         let mapped = measurement.load(|| {
             if let Some((signer, builtin)) = immutable {
                 return edit.map_verified_readonly(

@@ -1,4 +1,5 @@
-//! Native byte-stream state; independent of usercopy and syscall selectors.
+//! ユーザー空間とのコピーやシステムコール番号に依存しないバイトストリームの状態。
+
 use super::{FileHandle, ThreadId};
 use alloc::vec::Vec;
 use mnu_abi::status::Error;
@@ -19,22 +20,23 @@ impl PipeState {
     }
 
     fn signals_with_capacity(&self, write_end: bool, minimum: usize) -> u64 {
-        let mut signals = 0;
-        if write_end {
-            if self.readers == 0 {
-                signals |= mnu_abi::HANDLE_SIGNAL_PEER_CLOSED;
-            } else if PIPE_BUFFER_CAP.saturating_sub(self.data.len()) >= minimum {
-                signals |= mnu_abi::HANDLE_SIGNAL_WRITABLE;
-            }
-        } else {
-            if !self.data.is_empty() || self.writers == 0 {
-                signals |= mnu_abi::HANDLE_SIGNAL_READABLE;
-            }
-            if self.writers == 0 {
-                signals |= mnu_abi::HANDLE_SIGNAL_PEER_CLOSED;
-            }
+        if write_end && self.readers == 0 {
+            return mnu_abi::HANDLE_SIGNAL_PEER_CLOSED;
         }
-        signals
+        if write_end && PIPE_BUFFER_CAP.saturating_sub(self.data.len()) >= minimum {
+            return mnu_abi::HANDLE_SIGNAL_WRITABLE;
+        }
+        if write_end {
+            return 0;
+        }
+
+        if self.writers == 0 {
+            return mnu_abi::HANDLE_SIGNAL_READABLE | mnu_abi::HANDLE_SIGNAL_PEER_CLOSED;
+        }
+        if self.data.is_empty() {
+            return 0;
+        }
+        mnu_abi::HANDLE_SIGNAL_READABLE
     }
 }
 
@@ -43,40 +45,35 @@ static PIPE_TABLE: crate::interrupt::spinlock::SpinLock<[Option<PipeState>; MAX_
 
 pub(crate) fn alloc_stream_state() -> Option<usize> {
     let mut table = PIPE_TABLE.lock();
-    for (index, slot) in table.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = Some(PipeState {
-                data: Vec::new(),
-                readers: 1,
-                writers: 1,
-                waiters: Vec::new(),
-            });
-            return Some(index);
-        }
-    }
-    None
+    let index = table.iter().position(Option::is_none)?;
+    table[index] = Some(PipeState {
+        data: Vec::new(),
+        readers: 1,
+        writers: 1,
+        waiters: Vec::new(),
+    });
+    Some(index)
 }
 
 pub fn close_pipe_endpoint_from_kernel(pipe_id: usize, write_end: bool) {
-    let waiters = {
-        let mut table = PIPE_TABLE.lock();
-        let Some(slot) = table.get_mut(pipe_id) else {
-            return;
-        };
-        let Some(pipe) = slot.as_mut() else {
-            return;
-        };
-        if write_end {
-            pipe.writers = pipe.writers.saturating_sub(1);
-        } else {
-            pipe.readers = pipe.readers.saturating_sub(1);
-        }
-        let waiters = core::mem::take(&mut pipe.waiters);
-        if pipe.readers == 0 && pipe.writers == 0 {
-            *slot = None;
-        }
-        waiters
+    let mut table = PIPE_TABLE.lock();
+    let Some(slot) = table.get_mut(pipe_id) else {
+        return;
     };
+    let Some(pipe) = slot.as_mut() else {
+        return;
+    };
+    if write_end {
+        pipe.writers = pipe.writers.saturating_sub(1);
+    } else {
+        pipe.readers = pipe.readers.saturating_sub(1);
+    }
+    let waiters = core::mem::take(&mut pipe.waiters);
+    if pipe.readers == 0 && pipe.writers == 0 {
+        *slot = None;
+    }
+    drop(table);
+
     wake_stream_waiters(waiters);
 }
 
@@ -119,12 +116,14 @@ pub(crate) fn register_stream_waiter(
     let Some(Some(stream)) = table.get_mut(stream_id) else {
         return Err(Error::InvalidArgument.into_raw());
     };
-    if !stream.waiters.contains(&waiter) {
-        if stream.waiters.try_reserve(1).is_err() {
-            return Err(mnu_abi::status::Error::ResourceUnavailable.into_raw());
-        }
-        stream.waiters.push(waiter);
+    if stream.waiters.contains(&waiter) {
+        return Ok(stream_id);
     }
+    stream
+        .waiters
+        .try_reserve(1)
+        .map_err(|_| mnu_abi::status::Error::ResourceUnavailable.into_raw())?;
+    stream.waiters.push(waiter);
     Ok(stream_id)
 }
 
@@ -135,17 +134,19 @@ pub(crate) fn remove_stream_waiter(stream_id: usize, waiter: crate::task::Thread
     }
 }
 
-/// Wakeups run after releasing stream and caller-output locks.
+/// ストリームと呼び出し側の出力先のロックを解放してから起床通知を送る。
 pub(crate) struct Completed {
     count: usize,
     waiters: Vec<ThreadId>,
 }
+
 impl Completed {
     pub(crate) fn finish(self) -> usize {
         wake_stream_waiters(self.waiters);
         self.count
     }
 }
+
 fn register(pipe: &mut PipeState, current: ThreadId) -> Result<(), Error> {
     if !pipe.waiters.contains(&current) {
         pipe.waiters
@@ -155,6 +156,7 @@ fn register(pipe: &mut PipeState, current: ThreadId) -> Result<(), Error> {
     }
     Ok(())
 }
+
 pub(crate) fn read_ready(
     id: usize,
     maximum: usize,
@@ -177,6 +179,7 @@ pub(crate) fn read_ready(
     }
     Err(Error::NotReady)
 }
+
 pub(crate) fn consume(
     id: usize,
     maximum: usize,
@@ -200,6 +203,7 @@ pub(crate) fn consume(
         waiters: core::mem::take(&mut pipe.waiters),
     }))
 }
+
 pub(crate) fn write_ready(
     id: usize,
     bytes: &[u8],

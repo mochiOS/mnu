@@ -1,9 +1,8 @@
-//! Local maskable interrupt control. This is not an inter-CPU memory barrier.
+//! ローカルのマスク可能割り込みを制御する。CPU 間のメモリ障壁としては使えない。
 
 pub use super::selected::interrupts::{are_enabled, disable, enable};
 
-/// Run a closure with local interrupts disabled, retaining the entry state.
-/// The closure must not enable interrupts itself. Nested calls are supported.
+/// 元の割り込み状態を保ち、ローカル割り込みを禁止してクロージャを実行する。入れ子は許すが、内部で割り込みを許可してはならない。
 #[inline]
 pub fn without_interrupts<F: FnOnce() -> R, R>(f: F) -> R {
     let enabled = are_enabled();
@@ -17,8 +16,7 @@ pub fn without_interrupts<F: FnOnce() -> R, R>(f: F) -> R {
     result
 }
 
-/// The idle thread owns the local interrupt mask. On x86, keep wake IPIs
-/// pending from the ready-queue check through the transition into halt.
+/// アイドルスレッドがローカル割り込みマスクを管理する。x86 では実行待ちキュー確認から停止に入るまで起床 IPI を保留する。
 #[inline]
 pub(crate) fn idle_once(schedule: impl FnOnce() -> bool) {
     #[cfg(target_arch = "x86_64")]

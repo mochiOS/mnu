@@ -1,4 +1,4 @@
-//! Firmware framebuffer metadata for device discovery and mapping.
+//! デバイス探索とマッピングに使うファームウェアのフレームバッファ情報。
 
 use spin::Once;
 
@@ -17,7 +17,7 @@ pub fn get_info() -> Option<FramebufferInfo> {
     FB_INFO.get().copied()
 }
 
-/// Register the firmware framebuffer without writing to its pixels.
+/// 画素を書き換えずにファームウェアのフレームバッファを登録する。
 pub fn init(addr: u64, size: usize, width: usize, height: usize, stride: usize) {
     let required = stride
         .checked_mul(height)

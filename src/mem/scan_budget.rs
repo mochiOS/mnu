@@ -1,5 +1,5 @@
-//! Bound discovery work while a shared VM lock disables local interrupts.
-//! Charge inspected entries/intervals, never the size of a virtual reservation.
+//! 共有ロックで割り込みを禁止している間の走査量を制限する。
+//! 予約した領域の大きさにかかわらず、実際に調べたエントリーや区間を数える。
 pub(crate) struct Budget(usize);
 
 impl Budget {

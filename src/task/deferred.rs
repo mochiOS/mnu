@@ -1,9 +1,10 @@
-//! Preallocated ownership transfer to a caller-selected cleanup context.
-//! Push/pop/reverse never allocate or run payload cleanup. Detach a batch
-//! before acquiring the resource's locks or dropping any queued payload.
+//! 事前に確保した領域を使い、呼び出し側が選ぶ解放処理の実行環境に所有権を渡す。
+//! 追加、取り出し、順序反転ではメモリを確保せず、ペイロードも解放しない。
+//! 資源のロック取得やペイロードの破棄に先立ち、処理対象をまとめて切り離す。
+
+use crate::interrupt::spinlock::SpinLock;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, Ordering};
-use crate::interrupt::spinlock::SpinLock;
 
 struct Node<T> {
     value: Option<T>,
@@ -13,11 +14,10 @@ struct Node<T> {
 pub(crate) struct Ticket<T>(Box<Node<T>>);
 
 impl<T> Ticket<T> {
-    /// Reserve before publishing resources which will need deferred cleanup.
-    /// On failure ownership of the value is returned to the caller.
+    /// 遅延解放が必要な資源を公開する前に予約する。失敗時は値の所有権を呼び出し側に返す。
     pub(crate) fn new(value: T) -> Result<Self, T> {
-        // Allocate an empty node first so allocation failure cannot destroy a
-        // payload which already requires a particular cleanup context.
+        // 特定の実行環境で解放する必要があるペイロードを確保失敗時に破棄しないよう、
+        // 先に空のノードを確保する。
         let node = Box::try_new(Node {
             value: None,
             next: None,
@@ -32,7 +32,7 @@ impl<T> Ticket<T> {
     }
 
     pub(crate) fn value(&self) -> &T {
-        // Only construction and consuming extraction change this Option.
+        // この Option を変更するのは構築時と所有権を消費して取り出すときだけ。
         self.0.value.as_ref().unwrap()
     }
 
@@ -44,8 +44,8 @@ impl<T> Ticket<T> {
         self.0.value.take().unwrap()
     }
 
-    /// Destruction of the returned owner only enqueues this reserved node.
-    /// It does not drop the payload or acquire that payload's resource lock.
+    /// 返された所有者の破棄時は予約済みノードをキューに追加するだけ。
+    /// ペイロードの破棄も、その資源のロック取得も行わない。
     pub(crate) fn defer_on_drop(self, queue: &Queue<T>) -> Deferred<'_, T> {
         Deferred {
             ticket: Some(self),
@@ -54,8 +54,8 @@ impl<T> Ticket<T> {
     }
 }
 
-/// Producers and consumers publish the hint under the same lock. A racing
-/// push either joins this batch or leaves the next drain marked as pending.
+/// 追加側と回収側は同じロックの下で処理待ちの印を更新する。
+/// 並行する追加は今回の回収に含まれるか、次回の回収が必要なことを示す印を残す。
 pub(crate) struct Queue<T> {
     pending: SpinLock<Pending<T>>,
     ready: AtomicBool,
@@ -124,14 +124,13 @@ impl<T> Pending<T> {
 
 impl<T> Drop for Pending<T> {
     fn drop(&mut self) {
-        // Detach each link before dropping it, even for a large batch.
+        // 大量の項目でも、リンクを一つずつ切り離してから破棄する。
         while self.pop().is_some() {}
     }
 }
 
-/// The queue's lifetime outlives the owner. A caller must drain its detached
-/// batch in the payload's required cleanup context. This wrapper does not
-/// make borrowed native PTE journals valid outside their original VM lock.
+/// キューは所有者より長く存続する。切り離した項目はペイロードが要求する実行環境で回収する。
+/// この型で包んでも、借用した PTE の変更記録を元の仮想メモリのロック外で使えるようにはならない。
 #[must_use = "dropping transfers cleanup to the queue"]
 pub(crate) struct Deferred<'a, T> {
     ticket: Option<Ticket<T>>,
@@ -143,8 +142,8 @@ impl<T> Deferred<'_, T> {
         self.ticket.as_mut().unwrap().value_mut()
     }
 
-    /// Explicit completion takes responsibility back from the queue. Only
-    /// call this within the payload's required resource/VM cleanup context.
+    /// 明示的に完了させると、キューから解放の責任を取り戻す。
+    /// ペイロードの資源や仮想メモリを解放できる実行環境でのみ呼び出す。
     pub(crate) fn into_ticket(mut self) -> Ticket<T> {
         self.ticket.take().unwrap()
     }

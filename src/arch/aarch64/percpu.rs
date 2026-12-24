@@ -1,4 +1,4 @@
-//! EL1 CPU-local state, indexed by admitted logical slots, never raw MPIDR.
+//! EL1 の CPU 固有状態。生の MPIDR に代えて検証済み論理スロットを使う。
 use super::{PerCpuState, CPU_STATES, MAX_CPUS};
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -10,7 +10,7 @@ static ENTRY_READY: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; 
 
 pub fn hardware_id() -> u64 {
     let value: u64;
-    // SAFETY: MPIDR_EL1 is read at EL1; retain all four affinity levels.
+    // EL1 で MPIDR_EL1 を読み、全 4 階層のアフィニティを保持する。
     unsafe {
         asm!("mrs {}, mpidr_el1", out(reg) value, options(nomem, nostack, preserves_flags));
     }
@@ -27,12 +27,11 @@ fn bind_current_cpu() {
         .iter()
         .position(|id| id.load(Ordering::Relaxed) == hardware)
     else {
-        // A firmware/guest CPU not admitted by the boot topology gets no slot.
+        // 起動構成にない CPU にはスロットを割り当てない。
         crate::arch::halt();
     };
     let base = &CPU_STATES[slot] as *const PerCpuState as u64;
-    // SAFETY: Static kernel-owned state, selected from validated boot metadata.
-    // IRQs remain masked until this CPU's vectors and scheduling state exist.
+    // 検証済みの起動情報でカーネル所有の静的状態を選択する。ベクターとスケジュール状態の準備まで IRQ を禁止する。
     unsafe {
         asm!("msr tpidr_el1, {}", "isb", in(reg) base, options(nostack, preserves_flags));
     }
@@ -59,8 +58,7 @@ pub(crate) fn configure_boot_cpu(info: &crate::BootInfo) {
     bind_current_cpu();
 }
 
-/// Secondary entry must bind its own privileged register before using any
-/// allocator, logger or scheduling state. Topology is published once by BSP.
+/// 副 CPU はアロケーター、ログ、スケジュール状態を使う前に特権レジスタを設定すること。構成は BSP が一度だけ公開する。
 pub(crate) fn enable_multiple_cpus() {
     bind_current_cpu();
 }
@@ -68,8 +66,7 @@ pub(crate) fn enable_multiple_cpus() {
 #[inline]
 pub fn current_cpu_id() -> usize {
     let base: u64;
-    // SAFETY: A userspace thread cannot write TPIDR_EL1. Never dereference its
-    // reset/firmware contents before checking the statically owned array.
+    // ユーザーは TPIDR_EL1 を書き換えられない。静的配列と照合するまで初期値やファームウェア由来の値を参照しない。
     unsafe {
         asm!("mrs {}, tpidr_el1", out(reg) base, options(nomem, nostack, preserves_flags));
     }
@@ -107,8 +104,7 @@ pub fn init_current_cpu(kernel_stack_top: u64) {
     ENTRY_READY[cpu].store(true, Ordering::Release);
 }
 
-/// Physical root zero is valid in a Domain. Readiness is separate from its
-/// address, and is published only after the complete entry state is installed.
+/// Domain ではルートの物理アドレス 0 も有効。準備完了は全入口状態の設定後にアドレスと別に公開する。
 pub(crate) fn kernel_page_table_ready() -> bool {
     ENTRY_READY[current_cpu_id()].load(Ordering::Acquire)
 }

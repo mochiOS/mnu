@@ -1,5 +1,5 @@
-//! Private update ownership for a provider endpoint's memory namespace. Only
-//! the endpoint RECEIVE capability selects authority; identifiers are opaque.
+//! プロバイダのエンドポイントに属するメモリ名前空間の更新所有権。
+//! 認可にはエンドポイントの RECEIVE 権限だけを用い、識別子の内容は解釈しない。
 use crate::interrupt::spinlock::SpinLock;
 use crate::mem::{
     extent_transaction::ExtentTransaction,
@@ -14,8 +14,8 @@ fn provider_key(endpoint: u64, identity: u64) -> Result<ObjectKey, Error> {
     if identity == 0 {
         return Err(Error::InvalidArgument);
     }
-    // The resolver enforces caller-table RECEIVE and exact live
-    // thread/slot/generation. Client FileHandle CONTROL is not owner authority.
+    // 呼び出し元の表で RECEIVE と有効なスレッド・スロット・世代の完全一致を確認する。
+    // クライアントの FileHandle の CONTROL では所有者権限を得られない。
     let (endpoint_thread_id, endpoint_slot, endpoint_generation) =
         crate::syscall::ipc::resolve_provider_endpoint_native(endpoint)?;
     Ok(ObjectKey::Provider {
@@ -64,8 +64,8 @@ pub fn create(endpoint: u64, identity: u64, old_length: u64, length: u64, admiss
             else {
                 return Err(Error::InvalidArgument.into_raw());
             };
-            // Consumption drops the intent lock BEFORE VM/process exclusion.
-            // The acquired guard itself carries its authenticated backing key.
+            // 要求を消費して意図ロックを解放してから VM・プロセスの排他に入る。
+            // 取得したガードが認証済みの裏付けキーを保持する。
             let guard = admission
                 .acquire(key)
                 .map_err(mnu_abi::status::Error::into_raw)?;
@@ -80,8 +80,8 @@ pub fn create(endpoint: u64, identity: u64, old_length: u64, length: u64, admiss
         Ok(update) => update,
         Err(_) => return Error::ResourceUnavailable.into_raw(),
     };
-    // Failed insertion drops a still-prepared owner into the reserved cleanup
-    // queue; it never needs to reacquire VM exclusion from this table lock.
+    // 挿入失敗時は準備済み所有者を予約済みの後処理キューに移す。
+    // この表のロック中に VM の排他を取り直す必要はない。
     crate::task::with_process_mut(process_id, |process| {
         process
             .object_handles_mut()
@@ -107,9 +107,9 @@ pub(super) fn admission_endpoint(
 }
 
 pub(super) struct AdmissionWaiter {
-    // A sleeping kernel frame must not own the queue position. In particular,
-    // closing the final Handle (or tearing down its process) must cancel it
-    // even if that frame never resumes to run Rust destructors.
+    // 休眠するカーネルフレームにキュー位置を所有させない。
+    // フレームが再開せずデストラクタが走らない場合も、最後のハンドルの
+    // クローズやプロセス破棄で取り消せるようにする。
     admission: Weak<ProviderAdmission>,
     waiter: crate::task::ThreadId,
 }
@@ -155,8 +155,8 @@ pub(super) fn control(
     ) {
         return Error::InvalidArgument.into_raw();
     }
-    // A concurrent caller must not spin with interrupts disabled while an
-    // earlier operation is acquiring VM exclusion. No IPC occurs under either.
+    // 先行操作が VM の排他を取得中に、割り込み禁止のままスピンしない。
+    // どちらのロック下でも IPC は行わない。
     let Some(mut update) = update.try_lock() else {
         return Error::NotReady.into_raw();
     };

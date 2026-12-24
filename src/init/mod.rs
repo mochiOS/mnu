@@ -83,8 +83,7 @@ pub fn kinit(boot_info: &'static BootInfo) -> Result<&'static [MemoryRegion]> {
     }
     crate::config::init();
     if crate::hypervisor_guest::is_active() {
-        // A platform backend can become ready after the kernel. Keep optional
-        // device discovery out of the single-threaded boot path.
+        // プラットフォームの準備がカーネルより遅れる場合がある。任意のデバイス探索を単一スレッドの起動処理から外す。
         crate::cext::init_runtime_config();
     } else {
         crate::cext::init_runtime_config();
@@ -93,8 +92,7 @@ pub fn kinit(boot_info: &'static BootInfo) -> Result<&'static [MemoryRegion]> {
 
     task::init_scheduler();
     crate::performance::mark_boot(crate::performance::BootMilestone::SchedulerStarted);
-    // Publish the native entry stack and CPU-local state before IRQ handlers
-    // can schedule a thread or observe an incompletely initialized entry.
+    // IRQ ハンドラーがスケジュールや初期化途中の状態の参照を行う前に、入口スタックと CPU 固有の状態を公開する。
     crate::syscall::syscall_entry::init_syscall();
     interrupt::init_scheduler_timer(boot_info)?;
     crate::arch::interrupts::enable();

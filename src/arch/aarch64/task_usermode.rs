@@ -1,20 +1,19 @@
-//! Task-owned address-space and exception-stack selection for native EL0 entry.
+//! EL0 入口でタスクが所有するアドレス空間と例外スタックを選ぶ。
 use crate::arch::exception::SyscallUserContext;
 use mnu_abi::status::Error;
 
 fn current_user_root() -> Option<u64> {
     let id = crate::task::current_thread_id()?;
     let process = crate::task::with_thread(id, |thread| thread.process_id())?;
-    // Never retain the thread-queue lock across the process lookup or entry.
+    // プロセスの検索や遷移の前にスレッドキューのロックを解放する。
     crate::task::with_process(process, |process| process.page_table())?
         .filter(|root| *root != 0 && root & 4095 == 0)
 }
 
-/// Enter a newly created thread with only x0 and TLS initialized.
+/// x0 と TLS だけを初期化して新規スレッドに入る。
 ///
-/// # Safety
-/// The current thread must retain this process and its kernel stack. `entry`
-/// and `user_stack` must name executable/writable mappings in that process.
+/// # 安全条件
+/// 現スレッドがこのプロセスとカーネルスタックを保持すること。entry は実行可能領域、user_stack は書き込み可能領域を指すこと。
 pub unsafe fn jump_to_usermode(entry: u64, user_stack: u64, argument: u64) -> ! {
     crate::arch::interrupts::disable();
     let Some(tls) = crate::task::current_thread_id()
@@ -25,16 +24,15 @@ pub unsafe fn jump_to_usermode(entry: u64, user_stack: u64, argument: u64) -> ! 
     let mut context = SyscallUserContext::empty();
     context.instruction_pointer = entry;
     context.stack_pointer = user_stack;
-    // SAFETY: The caller retains the selected process and both stack mappings.
+    // 呼び出し元が選択したプロセスと両スタックのマッピングを保持している。
     unsafe { resume_usermode(context, argument, tls) }
 }
 
-/// Resume the current thread's complete native register image.
+/// 現スレッドの全レジスタを復元して再開する。
 ///
-/// # Safety
-/// Retain the current process and its owned kernel stack, exclude scheduling
-/// and hold no locks through the terminal transition. The selected PC/SP must
-/// have already passed the VM layer's executable/writable mapping checks.
+/// # 安全条件
+/// 現プロセスとそのカーネルスタックを保持し、スケジュールを禁止し、ロックをすべて解放してから遷移すること。
+/// PC と SP は VM の実行・書き込み権限の検証を通過済みであること。
 pub unsafe fn resume_usermode(context: SyscallUserContext, result: u64, tls: u64) -> ! {
     crate::arch::interrupts::disable();
     let Some(root) = current_user_root() else {
@@ -48,8 +46,7 @@ pub unsafe fn resume_usermode(context: SyscallUserContext, result: u64, tls: u64
     {
         crate::task::scheduler::exit_current_process(Error::InvalidArgument.into_raw());
     }
-    // SAFETY: The current process owns this TTBR0 root. TTBR1 keeps the kernel
-    // code, retained register image, exception vectors and trusted stack mapped.
+    // 現プロセスが TTBR0 のルートを所有する。TTBR1 はカーネルコード、保存レジスタ、例外ベクター、信頼済みスタックを維持する。
     unsafe {
         crate::cpu::reassert_runtime_hardening();
         crate::mem::paging::switch_page_table(root);

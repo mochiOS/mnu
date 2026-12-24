@@ -5,10 +5,10 @@ pub const fn supported(transport: Transport) -> bool {
     matches!(transport, Transport::IntelVmx | Transport::AmdSvm)
 }
 
-/// Read the active hypervisor's CPUID calibration leaf, not host wall time.
+/// 稼働中のハイパーバイザーから CPUID の較正情報を読む。ホストの実時刻は扱わない。
 pub fn virtual_tsc_frequency_khz() -> Option<u32> {
     let value: u64;
-    // SAFETY: CPUID is available on x86_64; preserve LLVM's reserved RBX.
+    // x86_64 では CPUID が使える。LLVM が予約する RBX は保持する。
     unsafe {
         asm!(
             "mov {saved:r}, rbx",
@@ -23,11 +23,11 @@ pub fn virtual_tsc_frequency_khz() -> Option<u32> {
     u32::try_from(value).ok().filter(|value| *value != 0)
 }
 
-/// # Safety
-/// Run at CPL0 under the selected active VMX/SVM hypercall transport.
+/// # 安全条件
+/// 指定された VMX/SVM ハイパーコール経路が有効な状態で CPL0 から実行する。
 pub unsafe fn invoke(transport: Transport, number: u64, arguments: [u64; 3]) -> Option<u64> {
     let result;
-    // SAFETY: The caller guarantees the active transport and privilege level.
+    // 呼び出し元が通信経路と特権レベルを保証している。
     unsafe {
         match transport {
             Transport::IntelVmx => asm!(

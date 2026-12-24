@@ -1,13 +1,14 @@
-//! Immutable caller-table references for later explicit, attenuated delegation.
-//! This is separate from VM images and contains no FD or launch policy.
+//! 後で明示的に権限を制限して委譲するため、呼び出し元の表から取得した参照を不変に保つ。
+//! 仮想メモリのイメージとは独立しており、ファイル記述子や起動のポリシーは扱わない。
+
 use super::handle_table::{HandleRights, ObjectHandle, ObjectHandleEntry};
 use alloc::vec::Vec;
 
 struct CapturedHandle {
     handle: ObjectHandle,
     rights: HandleRights,
-    // Non-transferable objects contribute metadata only. In particular, a
-    // private capture container must never retain nested capture containers.
+    // 転送できないオブジェクトはメタデータだけを残す。
+    // 特に、非公開のスナップショット内に別のスナップショットを保持させない。
     exportable: Option<ObjectHandleEntry>,
 }
 
@@ -22,7 +23,7 @@ pub enum ExportError {
 }
 
 impl HandleSnapshot {
-    /// Input is the caller's ordered table under its normal table lock.
+    /// 呼び出し側が通常のロックを保持したソート済みの表を渡す。
     pub(super) fn capture(
         entries: impl ExactSizeIterator<Item = (ObjectHandle, ObjectHandleEntry)>,
     ) -> Result<Self, ()> {
@@ -62,21 +63,31 @@ impl HandleSnapshot {
         let mut done = 0;
         while done < count {
             let position = offset + done;
-            let (record, within) = if position < wire::HEADER_LEN {
-                (header, position)
-            } else {
-                let position = position - wire::HEADER_LEN;
-                let entry = &self.entries[position / wire::RECORD_LEN];
-                let mut record = [0u8; wire::RECORD_LEN];
-                record[..4].copy_from_slice(&entry.handle.raw().to_le_bytes());
-                record[8..].copy_from_slice(&entry.rights.bits().to_le_bytes());
-                (record, position % wire::RECORD_LEN)
-            };
+            let (record, within) = self.record_at(position, header);
             let chunk = (record.len() - within).min(count - done);
             output[done..done + chunk].copy_from_slice(&record[within..within + chunk]);
             done += chunk;
         }
         count
+    }
+
+    fn record_at(
+        &self,
+        position: usize,
+        header: [u8; mnu_abi::handle_snapshot::HEADER_LEN],
+    ) -> ([u8; mnu_abi::handle_snapshot::RECORD_LEN], usize) {
+        use mnu_abi::handle_snapshot as wire;
+
+        if position < wire::HEADER_LEN {
+            return (header, position);
+        }
+
+        let position = position - wire::HEADER_LEN;
+        let entry = &self.entries[position / wire::RECORD_LEN];
+        let mut record = [0u8; wire::RECORD_LEN];
+        record[..4].copy_from_slice(&entry.handle.raw().to_le_bytes());
+        record[8..].copy_from_slice(&entry.rights.bits().to_le_bytes());
+        (record, position % wire::RECORD_LEN)
     }
 
     pub fn describe(&self) -> impl ExactSizeIterator<Item = mnu_abi::HandleInfo> + '_ {
@@ -87,10 +98,9 @@ impl HandleSnapshot {
         })
     }
 
-    /// Resolves the captured reference, never a possibly reused live slot.
-    /// TRANSFER is required even for empty requested rights; DUPLICATE does
-    /// not substitute for delegation authority. Requested rights may only
-    /// shrink the captured rights, exactly as for a live-table export.
+    /// 再利用され得る元のスロットは参照せず、取得済みの参照を解決する。
+    /// 要求権限が空でも TRANSFER が必要で、DUPLICATE では代用できない。
+    /// 元の表から転送する場合と同様に、要求権限は取得時の権限の範囲に限る。
     pub fn export_restricted(
         &self,
         source: ObjectHandle,

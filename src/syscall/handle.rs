@@ -20,7 +20,7 @@ pub use context::{
 
 use crate::ipc::provider::{
     call as provider_call, endpoint as provider_endpoint, memory_object as provider_memory_object,
-    read_at as provider_read_at, sync as provider_sync, write_at as provider_write_at,
+    read_at as provider_read_at, write_at as provider_write_at,
 };
 use alloc::sync::{Arc, Weak};
 
@@ -40,8 +40,8 @@ use crate::task::{HandleRights, KernelObject, ObjectHandle, ObjectHandleEntry, P
 
 use super::SUCCESS;
 
-/// Retain only a caller-owned reference with the required authority. Invalid
-/// Handle selectors are native InvalidArgument, not compatibility FD errors.
+/// 必要な権限を持つ呼び出し元の参照だけを保持する。
+/// 無効なハンドル指定はネイティブの InvalidArgument として扱う。
 pub(crate) fn object_native(
     raw: u64,
     required_right: HandleRights,
@@ -49,8 +49,8 @@ pub(crate) fn object_native(
     object_with_rights_native(raw, required_right).map(|(object, _)| object)
 }
 
-/// Return the retained object and its exact granted rights under the same
-/// caller-table access, so later permission ceilings need no second lookup.
+/// 同じ表への一度のアクセスでオブジェクトと正確な付与権限を返し、
+/// 後で権限上限を決める際の再検索を避ける。
 pub(crate) fn object_with_rights_native(
     raw: u64,
     required_right: HandleRights,
@@ -206,16 +206,11 @@ fn positioned_io(raw: u64, buffer: u64, length: u64, offset: u64, write: bool) -
         None
     };
     if !write && length > mnu_abi::provider::MAX_DATA_LEN as u64 {
-        if let (KernelObject::Provider(provider), Some(identity)) = (&object, identity) {
-            if provider.memory_features() & mnu_abi::provider::MEMORY_FEATURE_READ_AT_SHARED != 0 {
-                if let Some(result) =
-                    provider_read_shared_at(provider, identity, buffer, length as usize, offset)
-                {
-                    return result;
-                }
-            }
+        if let Some(result) = try_shared_read(&object, identity, buffer, length as usize, offset) {
+            return result;
         }
     }
+
     let capacity = (length as usize).min(mnu_abi::provider::MAX_DATA_LEN);
     let mut data = alloc::vec::Vec::new();
     let direct = match &object {
@@ -229,130 +224,42 @@ fn positioned_io(raw: u64, buffer: u64, length: u64, offset: u64, write: bool) -
     let mut done = 0usize;
     while done < length as usize {
         let chunk = (length as usize - done).min(capacity);
-        let address = match buffer.checked_add(done as u64) {
-            Some(address) => address,
-            None => {
-                return if done == 0 {
-                    Error::InvalidAddress.into_raw()
-                } else {
-                    done as u64
-                };
-            }
+        let Some(address) = buffer.checked_add(done as u64) else {
+            return positioned_progress(done, Error::InvalidAddress.into_raw());
         };
         let position = offset + done as u64;
-        if chunk == PAGE_BYTES {
-            if let Some(memory) = direct {
-                match memory::try_write_pages(memory, position, address, length as usize - done) {
-                    Ok(0) => {}
-                    Ok(copied) => {
-                        done += copied;
-                        continue;
-                    }
-                    Err((copied, error)) => {
-                        done += copied;
-                        return if done == 0 {
-                            error.into_raw()
-                        } else {
-                            done as u64
-                        };
-                    }
-                }
+
+        let copied = direct
+            .filter(|_| chunk == PAGE_BYTES)
+            .map(|memory| {
+                memory::try_write_pages(memory, position, address, length as usize - done)
+            })
+            .unwrap_or(Ok(0));
+        match copied {
+            Ok(0) => {}
+            Ok(copied) => {
+                done += copied;
+                continue;
             }
+            Err((copied, error)) => return positioned_progress(done + copied, error.into_raw()),
         }
-        if data.is_empty() {
-            if data.try_reserve_exact(capacity).is_err() {
-                return if done == 0 {
-                    Error::ResourceUnavailable.into_raw()
-                } else {
-                    done as u64
-                };
-            }
-            data.resize(capacity, 0);
+
+        if let Err(error) = prepare_positioned_buffer(&mut data, capacity) {
+            return positioned_progress(done, error);
         }
-        // A source/destination fault can load the same backing object. User
-        // copies must never execute while its provider I/O guard is held.
-        if write {
-            if let Err(error) = crate::syscall::copy_from_user_native(address, &mut data[..chunk]) {
-                return if done == 0 {
-                    error.into_raw()
-                } else {
-                    done as u64
-                };
-            }
-        }
-        let result = match &object {
-            KernelObject::Provider(provider) => {
-                let _guard = match identity
-                    .map(|identity| crate::mem::vm_object::lock_provider_io(provider, identity))
-                    .transpose()
-                    .map_err(mnu_abi::status::Error::into_raw)
-                {
-                    Ok(guard) => guard,
-                    Err(error) => return if done == 0 { error } else { done as u64 },
-                };
-                if write {
-                    provider_write_at(provider, position, &data[..chunk])
-                        .map_err(crate::result::OperationError::into_raw)
-                        .and_then(|count| {
-                            if count > chunk {
-                                return Err(Error::BackingFailure.into_raw());
-                            }
-                            if let Some(guard) = &_guard {
-                                crate::mem::vm_object::update_provider_range(
-                                    guard,
-                                    position,
-                                    &data[..count],
-                                );
-                            }
-                            Ok(count)
-                        })
-                } else {
-                    provider_read_at(provider, position, &mut data[..chunk])
-                        .map_err(crate::result::OperationError::into_raw)
-                        .and_then(|count| {
-                            if count > chunk {
-                                return Err(Error::BackingFailure.into_raw());
-                            }
-                            if let Some(identity) = identity {
-                                crate::mem::vm_object::overlay_provider_range(
-                                    provider,
-                                    identity,
-                                    position,
-                                    &mut data[..count],
-                                )?;
-                            }
-                            Ok(count)
-                        })
-                }
-            }
-            KernelObject::VmObject(object) if write => object.write_at(position, &data[..chunk]),
-            KernelObject::VmObject(object) => object.read_at(position, &mut data[..chunk]),
-            KernelObject::HandleSnapshot(snapshot) => {
-                Ok(snapshot.read_at(position, &mut data[..chunk]))
-            }
-            KernelObject::Completion(receipt) => Ok(receipt.read_at(position, &mut data[..chunk])),
-            _ => return Error::InvalidArgument.into_raw(),
-        };
+
+        let result = positioned_chunk(
+            &object,
+            identity,
+            write,
+            position,
+            address,
+            &mut data[..chunk],
+        );
         let count = match result {
-            Ok(count) if count <= chunk => count,
-            Ok(_) => {
-                return if done == 0 {
-                    Error::BackingFailure.into_raw()
-                } else {
-                    done as u64
-                };
-            }
-            Err(error) => return if done == 0 { error } else { done as u64 },
+            Ok(count) => count,
+            Err(error) => return positioned_progress(done, error),
         };
-        if !write {
-            if let Err(error) = crate::syscall::copy_to_user_native(address, &data[..count]) {
-                return if done == 0 {
-                    error.into_raw()
-                } else {
-                    done as u64
-                };
-            }
-        }
         done += count;
         if count < chunk {
             break;
@@ -361,10 +268,117 @@ fn positioned_io(raw: u64, buffer: u64, length: u64, offset: u64, write: bool) -
     done as u64
 }
 
-/// Controls a native update owner, or sends an opaque bounded control request
-/// to a user-space-backed object.
-/// The kernel enforces handle rights and memory safety but does not interpret
-/// the provider-owned control code or payload.
+// 全ページを直接書き込めたときは作業領域を確保しない。
+fn prepare_positioned_buffer(data: &mut alloc::vec::Vec<u8>, capacity: usize) -> Result<(), u64> {
+    if data.is_empty() {
+        data.try_reserve_exact(capacity)
+            .map_err(|_| mnu_abi::status::Error::ResourceUnavailable.into_raw())?;
+        data.resize(capacity, 0);
+    }
+    Ok(())
+}
+
+fn positioned_progress(done: usize, error: u64) -> u64 {
+    if done == 0 {
+        error
+    } else {
+        done as u64
+    }
+}
+
+fn try_shared_read(
+    object: &KernelObject,
+    identity: Option<u64>,
+    buffer: u64,
+    length: usize,
+    offset: u64,
+) -> Option<u64> {
+    let KernelObject::Provider(provider) = object else {
+        return None;
+    };
+    let identity = identity?;
+    if provider.memory_features() & mnu_abi::provider::MEMORY_FEATURE_READ_AT_SHARED == 0 {
+        return None;
+    }
+    provider_read_shared_at(provider, identity, buffer, length, offset)
+}
+
+fn positioned_chunk(
+    object: &KernelObject,
+    identity: Option<u64>,
+    write: bool,
+    position: u64,
+    address: u64,
+    data: &mut [u8],
+) -> Result<usize, u64> {
+    use mnu_abi::status::Error;
+
+    // コピー元・先のフォルトで同じ裏付けを読み込む場合がある。
+    // プロバイダの I/O ガードを保持したままユーザーコピーを行わない。
+    if write {
+        crate::syscall::copy_from_user_native(address, data).map_err(Error::into_raw)?;
+    }
+
+    let count = match object {
+        KernelObject::Provider(provider) => {
+            provider_positioned_chunk(provider, identity, write, position, data)?
+        }
+        KernelObject::VmObject(object) if write => object.write_at(position, data)?,
+        KernelObject::VmObject(object) => object.read_at(position, data)?,
+        KernelObject::HandleSnapshot(snapshot) => snapshot.read_at(position, data),
+        KernelObject::Completion(receipt) => receipt.read_at(position, data),
+        _ => return Err(Error::InvalidArgument.into_raw()),
+    };
+    if count > data.len() {
+        return Err(Error::BackingFailure.into_raw());
+    }
+
+    if !write {
+        crate::syscall::copy_to_user_native(address, &data[..count]).map_err(Error::into_raw)?;
+    }
+    Ok(count)
+}
+
+fn provider_positioned_chunk(
+    provider: &ProviderObject,
+    identity: Option<u64>,
+    write: bool,
+    position: u64,
+    data: &mut [u8],
+) -> Result<usize, u64> {
+    use mnu_abi::status::Error;
+
+    let guard = identity
+        .map(|identity| crate::mem::vm_object::lock_provider_io(provider, identity))
+        .transpose()
+        .map_err(Error::into_raw)?;
+    let count = if write {
+        provider_write_at(provider, position, data)
+    } else {
+        provider_read_at(provider, position, data)
+    }
+    .map_err(crate::result::OperationError::into_raw)?;
+    if count > data.len() {
+        return Err(Error::BackingFailure.into_raw());
+    }
+
+    match (write, &guard, identity) {
+        (true, Some(guard), _) => {
+            crate::mem::vm_object::update_provider_range(guard, position, &data[..count])
+        }
+        (false, _, Some(identity)) => crate::mem::vm_object::overlay_provider_range(
+            provider,
+            identity,
+            position,
+            &mut data[..count],
+        )?,
+        _ => {}
+    }
+    Ok(count)
+}
+
+/// ネイティブの更新所有者を制御するか、ユーザー側のオブジェクトへ長さを制限した制御要求を送る。
+/// カーネルはハンドル権限とメモリ安全性を検証し、プロバイダの制御コードやペイロードは解釈しない。
 pub fn control(
     raw: u64,
     control_code: u64,
@@ -403,7 +417,7 @@ pub fn control(
     )
 }
 
-/// A provider query is explicitly READ-authorized, not a weaker control call.
+/// プロバイダの照会は READ 権限を明示的に要求し、制御操作とは区別する。
 pub fn query(
     raw: u64,
     code: u64,
@@ -534,8 +548,7 @@ pub fn options_set(raw: u64, options: u64) -> u64 {
 
 pub fn provider_object_create(endpoint: u64, object_id: u64, requested_rights: u64) -> u64 {
     use mnu_abi::status::Error;
-    // Object IDs are returned directly by ProviderObjectIdentify, so keep the
-    // syscall's negative range unambiguous.
+    // ProviderObjectIdentify が ID を直接返すため、負のエラー値と区別できるようにする。
     if object_id > i64::MAX as u64 {
         return Error::InvalidArgument.into_raw();
     }
@@ -578,8 +591,7 @@ pub fn provider_object_create(endpoint: u64, object_id: u64, requested_rights: u
     .unwrap_or(Error::NotReady.into_raw())
 }
 
-/// Returns the opaque identifier of a provider object only to the exact
-/// endpoint thread that created it.
+/// オブジェクトを作成したエンドポイントのスレッドに限り、不透明なプロバイダオブジェクト ID を返す。
 pub fn provider_object_identify(raw: u64) -> u64 {
     use mnu_abi::status::Error;
     let provider = match object_native(raw, HandleRights::empty()) {
@@ -602,9 +614,8 @@ pub fn provider_object_identify(raw: u64) -> u64 {
     provider.object_id
 }
 
-/// Updates native readiness signals for an object owned by the caller's
-/// provider endpoint. The object identifier is meaningful only inside that
-/// endpoint and cannot address objects owned by another provider.
+/// 呼び出し元のプロバイダエンドポイントが所有するオブジェクトの準備状態を更新する。
+/// 識別子は当該エンドポイント内でのみ有効で、他のプロバイダのオブジェクトを指定できない。
 pub fn provider_object_signal(object_id: u64, set: u64, clear: u64) -> u64 {
     use mnu_abi::status::Error;
     let supported = mnu_abi::HANDLE_SIGNAL_READABLE
@@ -688,8 +699,8 @@ pub fn duplicate(raw: u64, requested_rights: u64) -> u64 {
     .unwrap_or(Error::NotReady.into_raw())
 }
 
-/// Compares two process-local handles without disclosing a globally reusable
-/// object identifier. Possession of both valid handles is sufficient.
+/// 大域的に再利用できる識別子を公開せず、プロセス内の二つのハンドルを比較する。
+/// 両方の有効なハンドルを持っていればよい。
 pub fn same_object(left_raw: u64, right_raw: u64) -> u64 {
     use mnu_abi::status::Error;
     let process_id = match crate::syscall::security::current_process_id() {
@@ -732,9 +743,8 @@ pub fn rights_get(raw: u64) -> u64 {
     .unwrap_or(Error::NotReady.into_raw())
 }
 
-/// Creates a native unidirectional byte stream as two object handles.
-/// Descriptor numbering and POSIX descriptor flags are intentionally left to
-/// user space.
+/// 単方向のバイトストリームを二つのオブジェクトハンドルとして作成する。
+/// 記述子の番号付けと POSIX フラグはユーザー側に委ねる。
 pub fn stream_pair_create(output: u64) -> u64 {
     use mnu_abi::status::Error;
 

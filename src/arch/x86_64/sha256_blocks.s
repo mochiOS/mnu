@@ -1,5 +1,5 @@
-// Four rounds at a time. XMM1 and XMM2 hold the two halves of the state.
-// The low pair of XMM0 feeds each SHA256RNDS2.
+// 4 ラウンドずつ処理する。XMM1 と XMM2 に状態を半分ずつ保持する。
+// 各 SHA256RNDS2 は XMM0 の下位 2 要素を使う。
 .macro sha_rounds w, off
     movdqu xmm0, [{keys} + \off]
     paddd xmm0, \w

@@ -1,5 +1,5 @@
-//! Provider-owner lifetime observation. No client identity, FD, resource policy
-//! or reference graph is interpreted by this native mechanism.
+//! プロバイダ所有者の寿命を観測する。クライアントの識別情報、FD、
+//! 資源ポリシー、参照グラフは解釈しない。
 use alloc::sync::Arc;
 use mnu_abi::status::Error;
 
@@ -21,7 +21,6 @@ pub fn count(object_id: u64) -> u64 {
     ) else {
         return Error::InvalidArgument.into_raw();
     };
-    // Registry entries are Weak. provider_object acquired exactly one local
-    // strong reference; remove that observation from the conservative sample.
+    // レジストリは弱参照を保持する。provider_object が取得した観測用の強参照 1 件を差し引く。
     (Arc::strong_count(&provider) - 1) as u64
 }

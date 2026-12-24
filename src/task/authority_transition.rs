@@ -1,5 +1,6 @@
-//! Serialize authority mutation with the final phase of an image commit.
-//! The state lives in the existing process object; admission never allocates.
+//! 権限の変更とイメージ確定の最終段階を直列化する。
+//! 既存のプロセスオブジェクトに状態を保持し、受け入れ時にメモリを確保しない。
+
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use mnu_abi::status::Error;
@@ -44,8 +45,8 @@ impl Activity {
 pub(crate) struct Mutation(Arc<ProcessObject>);
 pub(crate) struct Commit(Arc<ProcessObject>);
 
-/// Retain the process object, then acquire outside the process-table borrow.
-/// Busy final commits are retryable; never wait while holding that table.
+/// プロセスオブジェクトを保持し、プロセス表の借用を終えてから取得する。
+/// 最終確定と競合した場合は再試行できる。表を保持したまま待たない。
 pub(crate) fn begin_mutation(process: ProcessId) -> Result<Mutation, Error> {
     let owner =
         super::with_process(process, |process| process.process_object()).ok_or(Error::NotReady)?;

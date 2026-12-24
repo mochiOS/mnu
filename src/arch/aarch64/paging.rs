@@ -1,5 +1,5 @@
-//! AArch64 EL1 stage-1 mechanism: 4-KiB pages, 48-bit VAs, base FP/SIMD CPUs.
-//! Allocation, mapping ownership, backing objects and admission stay in mem/.
+//! AArch64 EL1 のステージ 1 変換。4 KiB ページ、48 ビット仮想アドレス、基本 FP/SIMD を使う。
+//! 割り当て、マッピングの所有権、裏付けオブジェクト、許可判定は mem が担う。
 pub use super::memory::paging::PageTable;
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
@@ -67,14 +67,13 @@ impl Access {
     }
 }
 
-/// Memory access to exclusively owned page-table frames.
+/// 排他的に所有するページテーブル用フレームへのアクセス。
 ///
-/// # Safety
-/// Allocated frames must be unique, zeroed, aligned and pinned until freed.
-/// `table_ptr` must resolve every allocated/live root or child to valid writable
-/// kernel memory, without aliasing unrelated frames. Mutations require the VM
-/// layer's mapping lock and quiescence of affected users. It must not free a
-/// table still in use by any CPU, hardware walker or another address space.
+/// # 安全条件
+/// 各フレームを重複なく割り当て、ゼロ初期化、整列、解放までの固定を保証する。
+/// 各ルートと子テーブルを table_ptr で書き込み可能なカーネル領域に変換でき、無関係なフレームと重ならないこと。
+/// 変更時には VM のマッピングロックを保持し、対象の利用を停止する。
+/// CPU、ハードウェアのテーブルウォーカー、別のアドレス空間が使用中のテーブルを解放してはならない。
 pub unsafe trait TableMemory {
     fn allocate_table(&mut self) -> Result<u64, Error>;
     unsafe fn free_table(&mut self, physical: u64);
@@ -88,10 +87,10 @@ pub struct Config {
 }
 
 impl Config {
-    /// Detect a supported 4-KiB stage-1 configuration on this privileged CPU.
+    /// この CPU で利用可能な 4 KiB のステージ 1 変換設定を調べる。
     pub fn detect() -> Result<Self, Error> {
         let features: u64;
-        // SAFETY: Architecture initialization runs at EL1, not from EL0.
+        // アーキテクチャの初期化は EL1 で実行する。
         unsafe {
             asm!("mrs {}, id_aa64mmfr0_el1", out(reg) features, options(nomem, nostack));
         }
@@ -121,13 +120,12 @@ impl Config {
         Ok(())
     }
 
-    /// Enable a fresh stage-1 regime. Does not discover platform memory/devices.
+    /// ステージ 1 変換を新たに有効にする。メモリやデバイスの探索は行わない。
     ///
-    /// # Safety
-    /// Run at EL1h with exceptions masked and MMU off. Both roots and all walk
-    /// frames must remain pinned. The current PC, stack, vectors and all memory
-    /// used after enabling must have suitable mappings at their current VAs.
-    /// All CPUs sharing these tables must use the same MAIR/TCR configuration.
+    /// # 安全条件
+    /// 例外をマスクし MMU を無効にした EL1h で実行する。両ルートと全中間テーブルを固定すること。
+    /// 現在の PC、スタック、ベクターと有効化後に使う全メモリが現在の仮想アドレスに適切にマップされていること。
+    /// テーブルを共有する全 CPU で MAIR と TCR の設定を統一する。
     pub unsafe fn enable(self, lower_root: u64, upper_root: u64) -> Result<(), Error> {
         self.check_frame(lower_root)?;
         self.check_frame(upper_root)?;
@@ -141,7 +139,7 @@ impl Config {
         if control & ((1 << 24) | (1 << 25)) != 0 {
             return Err(Error::UnsupportedCpu);
         }
-        // 48-bit TTBR0/TTBR1, 4 KiB, inner-shareable WBWA walks, 8-bit ASIDs.
+        // TTBR0/TTBR1 は 48 ビット、ページは 4 KiB、テーブル参照は内部共有 WBWA、ASID は 8 ビット。
         let tcr = 16u64
             | (1 << 8)
             | (1 << 10)
@@ -152,8 +150,8 @@ impl Config {
             | (3 << 28)
             | (2 << 30)
             | (self.ips << 32);
-        // Preserve architectural RES1 and existing control bits. Enforce WXN,
-        // aligned stacks, and trap EL0 WFI/WFE/cache maintenance by default.
+        // RES1 と既存の制御ビットを保ち、WXN とスタック整列を強制する。
+        // 既定で EL0 の WFI、WFE、キャッシュ操作をトラップする。
         control |= 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 12) | (1 << 19);
         control &= !((1 << 16) | (1 << 18) | (1 << 26));
         unsafe {
@@ -169,12 +167,12 @@ impl Config {
         Ok(())
     }
 
-    /// Switch TTBR0 without invalidating other live ASIDs.
+    /// 他の有効な ASID を無効化せず TTBR0 を切り替える。
     ///
-    /// # Safety
-    /// All current kernel mappings and the executing stack must remain valid.
-    /// The caller owns this root and ASID; reuse requires completed invalidation
-    /// on every sharing CPU. Mapping ownership/lifetimes are a VM-layer duty.
+    /// # 安全条件
+    /// カーネルの現在のマッピングと実行中のスタックを維持する。
+    /// ルートと ASID を所有する呼び出し元は、共有する全 CPU で無効化が終わってから再利用する。
+    /// マッピングの所有権と寿命は VM が管理する。
     pub unsafe fn switch_lower_root(self, root: u64, asid: u8) -> Result<(), Error> {
         self.check_frame(root)?;
         unsafe {
@@ -196,9 +194,9 @@ fn indices(address: u64) -> Result<[usize; 4], Error> {
     ])
 }
 
-/// Broadcast completion of a leaf removal/replacement, including global entries.
-/// # Safety
-/// Must execute at EL1 in the same inner-shareable translation domain as users.
+/// 末端の削除・置換後にグローバル項目を含めて一斉に無効化し、完了を待つ。
+/// # 安全条件
+/// 利用側と同じ内部共有ドメインの EL1 で実行する。
 pub unsafe fn invalidate_page(address: u64) {
     unsafe {
         asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb",
@@ -206,8 +204,8 @@ pub unsafe fn invalidate_page(address: u64) {
     }
 }
 
-/// # Safety
-/// The caller must prevent new uses of this ASID until invalidation completes.
+/// # 安全条件
+/// 無効化完了まで、この ASID の新たな利用を禁止すること。
 pub unsafe fn invalidate_asid(asid: u8) {
     unsafe {
         asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb",
@@ -215,7 +213,7 @@ pub unsafe fn invalidate_asid(asid: u8) {
     }
 }
 
-/// Page-table editing over the VM layer's allocation/mapping ownership.
+/// VM が割り当てとマッピングを所有するページテーブルの編集機構。
 pub struct Mapper<'a, M: TableMemory> {
     root: u64,
     config: Config,
@@ -223,9 +221,9 @@ pub struct Mapper<'a, M: TableMemory> {
 }
 
 impl<'a, M: TableMemory> Mapper<'a, M> {
-    /// # Safety
-    /// The root is a live, exclusively editable table owned through `memory`.
-    /// Callers must quiesce affected mappings and retain all frame lifetimes.
+    /// # 安全条件
+    /// ルートは memory が所有し、排他的に編集できる有効なテーブルであること。
+    /// 呼び出し元は対象の利用を止め、全フレームを保持する。
     pub unsafe fn new(root: u64, config: Config, memory: &'a mut M) -> Result<Self, Error> {
         config.check_frame(root)?;
         Ok(Self {
@@ -236,8 +234,7 @@ impl<'a, M: TableMemory> Mapper<'a, M> {
     }
 
     fn entry(&self, table: u64, index: usize) -> *mut u64 {
-        // SAFETY: The trait contract resolves owned tables. Every index comes
-        // from a 9-bit VA component and is within the 512-entry table.
+        // 所有するテーブルを契約に従って解決する。添字は仮想アドレスの 9 ビット分で、512 項目の範囲内に収まる。
         unsafe { PageTable::raw_entry(self.memory.table_ptr(table), index) }
     }
 
@@ -252,7 +249,7 @@ impl<'a, M: TableMemory> Mapper<'a, M> {
         Ok(address)
     }
 
-    /// Install one 4-KiB leaf. Failed allocation publishes no partial path.
+    /// 4 KiB の末端を追加する。割り当て失敗時には途中の経路を公開しない。
     pub fn map(&mut self, address: u64, physical: u64, access: Access) -> Result<(), Error> {
         let index = indices(address)?;
         self.config.check_frame(physical)?;
@@ -260,57 +257,10 @@ impl<'a, M: TableMemory> Mapper<'a, M> {
         let mut table = self.root;
         for level in 0..3 {
             let slot = self.entry(table, index[level]);
-            // SAFETY: The VM lock and TableMemory contract exclude writers.
+            // VM ロックと TableMemory の契約で他の書き込みを排除している。
             let value = unsafe { read_volatile(slot) };
             if value == 0 {
-                let mut allocated = [None; 3];
-                for next in allocated.iter_mut().take(3 - level) {
-                    match self.memory.allocate_table() {
-                        Ok(frame) => {
-                            *next = Some(frame);
-                            if let Err(error) = self.config.check_frame(frame) {
-                                for frame in allocated.into_iter().flatten() {
-                                    unsafe { self.memory.free_table(frame) };
-                                }
-                                return Err(error);
-                            }
-                        }
-                        Err(error) => {
-                            for frame in allocated.into_iter().flatten() {
-                                // SAFETY: These unpublished tables have no users.
-                                unsafe { self.memory.free_table(frame) };
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
-                for offset in 0..3 - level {
-                    let frame = allocated[offset].ok_or(Error::OutOfMemory)?;
-                    let value = if offset + 1 == 3 - level {
-                        leaf
-                    } else {
-                        allocated[offset + 1].ok_or(Error::OutOfMemory)?
-                            | VALID_TABLE_OR_PAGE
-                            | AF
-                            | INNER_SHAREABLE
-                    };
-                    // SAFETY: Build the entire private path before publishing.
-                    unsafe {
-                        write_volatile(self.entry(frame, index[level + offset + 1]), value);
-                    }
-                }
-                unsafe {
-                    asm!("dsb ishst", options(nostack));
-                    write_volatile(
-                        slot,
-                        allocated[0].ok_or(Error::OutOfMemory)?
-                            | VALID_TABLE_OR_PAGE
-                            | AF
-                            | INNER_SHAREABLE,
-                    );
-                    invalidate_page(address);
-                }
-                return Ok(());
+                return self.install_path(slot, &index[level + 1..], leaf, address);
             }
             table = self.child(value)?;
         }
@@ -323,6 +273,66 @@ impl<'a, M: TableMemory> Mapper<'a, M> {
             invalidate_page(address);
         }
         Ok(())
+    }
+
+    fn install_path(
+        &mut self,
+        slot: *mut u64,
+        indices: &[usize],
+        leaf: u64,
+        address: u64,
+    ) -> Result<(), Error> {
+        let first = self.build_path(indices, leaf)?;
+        // 親の空きスロットを公開する前に下位テーブルへの書き込みを完了する。
+        unsafe {
+            asm!("dsb ishst", options(nostack));
+            write_volatile(slot, first);
+            invalidate_page(address);
+        }
+        Ok(())
+    }
+
+    /// 未公開の経路を完成させ、親に書き込む記述子を返す。
+    fn build_path(&mut self, indices: &[usize], leaf: u64) -> Result<u64, Error> {
+        let mut frames = [0; 3];
+        let frames = &mut frames[..indices.len()];
+        let mut allocated = 0;
+        let result = self.allocate_path(frames, &mut allocated);
+        if let Err(error) = result {
+            // 検証に失敗した最後のフレームも未公開のまま返す。
+            self.release_path(&frames[..allocated]);
+            return Err(error);
+        }
+
+        for (offset, &part) in indices.iter().enumerate() {
+            let value = frames
+                .get(offset + 1)
+                .copied()
+                .map(table_descriptor)
+                .unwrap_or(leaf);
+            unsafe { write_volatile(self.entry(frames[offset], part), value) };
+        }
+
+        frames
+            .first()
+            .copied()
+            .map(table_descriptor)
+            .ok_or(Error::OutOfMemory)
+    }
+
+    fn allocate_path(&mut self, frames: &mut [u64], allocated: &mut usize) -> Result<(), Error> {
+        for frame in frames {
+            *frame = self.memory.allocate_table()?;
+            *allocated += 1;
+            self.config.check_frame(*frame)?;
+        }
+        Ok(())
+    }
+
+    fn release_path(&mut self, frames: &[u64]) {
+        for &frame in frames {
+            unsafe { self.memory.free_table(frame) };
+        }
     }
 
     fn leaf(&self, address: u64) -> Result<*mut u64, Error> {
@@ -342,7 +352,7 @@ impl<'a, M: TableMemory> Mapper<'a, M> {
         Ok(slot)
     }
 
-    /// Change permissions with break-before-make and completed broadcast TLBI.
+    /// 旧記述子を無効にし、全 CPU の TLBI 完了後に新しい権限を設定する。
     pub fn protect(&mut self, address: u64, access: Access) -> Result<(), Error> {
         let slot = self.leaf(address)?;
         let old = unsafe { read_volatile(slot) };
@@ -356,7 +366,7 @@ impl<'a, M: TableMemory> Mapper<'a, M> {
         Ok(())
     }
 
-    /// Remove a leaf; the VM layer retains responsibility for the data frame.
+    /// 末端を削除する。データフレームの管理は VM に残す。
     pub fn unmap(&mut self, address: u64) -> Result<u64, Error> {
         let slot = self.leaf(address)?;
         let old = unsafe { read_volatile(slot) };
@@ -372,3 +382,7 @@ const _: () = {
     assert!(core::mem::size_of::<PageTable>() == PAGE_SIZE as usize);
     assert!(core::mem::align_of::<PageTable>() == PAGE_SIZE as usize);
 };
+
+fn table_descriptor(frame: u64) -> u64 {
+    frame | VALID_TABLE_OR_PAGE | AF | INNER_SHAREABLE
+}

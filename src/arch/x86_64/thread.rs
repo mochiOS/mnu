@@ -1,7 +1,7 @@
-//! Native initial register conversion, independent of process/Handle policy.
+//! プロセスやハンドルの方針から独立した初期レジスタ変換。
 use super::exception::SyscallUserContext;
 
-/// Convert validated creation metadata; privilege flags remain kernel-owned.
+/// 検証済みの作成情報を変換する。特権フラグはカーネルが管理する。
 pub(crate) fn initial_context(input: &mnu_abi::ThreadCreateContext) -> (SyscallUserContext, u64) {
     let registers = input.registers;
     (

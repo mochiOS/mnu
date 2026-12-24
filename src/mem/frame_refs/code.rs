@@ -1,6 +1,5 @@
-//! Weak index for complete, authenticated, immutable executable pages.
-//! Only the kernel ELF installer can publish frames. The index and ownership
-//! counts are protected by the same lock. No entry keeps a page resident.
+//! 認証済みの変更できない実行ページを一ページ単位で探す弱参照の索引。
+//! 登録できるのはカーネルの ELF 配置処理だけ。索引と所有数を同じロックで保護し、索引だけでページを常駐させない。
 use super::FrameReferenceTable;
 
 const WAYS: usize = 4;
@@ -33,8 +32,7 @@ pub(in crate::mem) struct CodePage<'a> {
 
 impl<'a> CodePage<'a> {
     pub(in crate::mem) fn new(bytes: &'a [u8; 4096], signer: &'a [u8; 32], builtin: bool) -> Self {
-        // Sampling only selects candidates. Even a deliberately colliding
-        // input must match the domain and all 4096 bytes before it is used.
+        // 抜き出した値は候補の選択にだけ使う。衝突してもドメインと全 4096 バイトが一致しない限り再利用しない。
         let mut tag = 0x9e37_79b9u32;
         for at in [0, 48, 512, 1024, 2048, 3072, 4000, 4092] {
             let word = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
@@ -55,7 +53,7 @@ impl<'a> CodePage<'a> {
 }
 
 impl FrameReferenceTable {
-    /// Retain one real mapping before dropping the caller's frame lock.
+    /// 呼び出し元がフレームのロックを外す前に実際のマッピング用の参照を一つ取得する。
     pub(in crate::mem) fn reuse_code(
         &mut self,
         page: &CodePage<'_>,
@@ -77,16 +75,15 @@ impl FrameReferenceTable {
         Some(phys)
     }
 
-    /// Publish a newly allocated and fully initialized frame. Refuse a full
-    /// set or failed allocation without affecting the private mapping.
+    /// 初期化済みフレームを登録する。索引の満杯や領域確保の失敗で専用マッピングを変更しない。
     pub(in crate::mem) fn index_code(&mut self, page: &CodePage<'_>, phys: u64) -> bool {
         if phys == 0 || phys & 4095 != 0 {
             return false;
         }
+        if self.code.is_empty() && self.code.try_reserve_exact(SLOTS).is_err() {
+            return false;
+        }
         if self.code.is_empty() {
-            if self.code.try_reserve_exact(SLOTS).is_err() {
-                return false;
-            }
             self.code.resize(SLOTS, Entry::EMPTY);
         }
         let Some(slot) = page.set().find(|&i| self.code[i].phys == 0) else {

@@ -7,8 +7,8 @@ use super::handle_table::ObjectHandle;
 pub const PROCESS_MAX_INHERITED_HANDLES: usize = 256;
 pub const PROCESS_MAX_INHERITED_VALUES: usize = 256;
 
-/// Small sorted maps allow fallible reservation before an image transition.
-/// No node allocation is hidden in the subsequent context commit.
+/// 小さなソート済みの表を使い、イメージ切り替え前に領域の確保失敗を検出する。
+/// 以降のコンテキスト確定時に暗黙のノード確保は発生しない。
 #[derive(Clone, Debug)]
 struct Entries<T>(Vec<(u64, T)>);
 
@@ -16,39 +16,50 @@ impl<T: Copy> Entries<T> {
     fn new() -> Self {
         Self(Vec::new())
     }
+
     fn len(&self) -> usize {
         self.0.len()
     }
+
     fn index(&self, key: &u64) -> Result<usize, usize> {
         self.0.binary_search_by_key(key, |entry| entry.0)
     }
+
     fn get(&self, key: &u64) -> Option<&T> {
         self.index(key).ok().map(|index| &self.0[index].1)
     }
+
     fn contains_key(&self, key: &u64) -> bool {
         self.index(key).is_ok()
     }
+
     fn insert(&mut self, key: u64, value: T) -> bool {
-        match self.index(&key) {
-            Ok(index) => self.0[index].1 = value,
-            Err(index) => {
-                if self.0.try_reserve(1).is_err() {
-                    return false;
-                }
-                self.0.insert(index, (key, value));
+        let index = match self.index(&key) {
+            Ok(index) => {
+                self.0[index].1 = value;
+                return true;
             }
+            Err(index) => index,
+        };
+        if self.0.try_reserve(1).is_err() {
+            return false;
         }
+        self.0.insert(index, (key, value));
         true
     }
+
     fn remove(&mut self, key: &u64) -> Option<T> {
         self.index(key).ok().map(|index| self.0.remove(index).1)
     }
+
     fn retain(&mut self, mut keep: impl FnMut(&u64, &T) -> bool) {
         self.0.retain(|(key, value)| keep(key, value));
     }
+
     fn values(&self) -> impl Iterator<Item = &T> {
         self.0.iter().map(|entry| &entry.1)
     }
+
     fn try_copy(&self, capacity: usize) -> Result<Self, Error> {
         let mut copy = Vec::new();
         copy.try_reserve_exact(capacity.max(self.len()))
@@ -58,8 +69,8 @@ impl<T: Copy> Entries<T> {
     }
 }
 
-/// Opaque launch metadata mapping user-space-defined keys to process-local
-/// kernel object handles. The kernel never assigns meaning to a key.
+/// ユーザー空間で定義したキーをプロセス内のカーネルオブジェクトのハンドルに対応付ける起動情報。
+/// カーネルはキーの意味を解釈しない。
 #[derive(Clone, Debug)]
 pub struct LaunchContext {
     inherited_handles: Entries<ObjectHandle>,
@@ -149,9 +160,8 @@ impl LaunchContext {
         self.inherited_values.remove(&key)
     }
 
-    /// Prepare a replacement off to the side. Call with sibling execution
-    /// quiesced and the process locked, so selected owned labels cannot change.
-    /// Keys are opaque; Handle association never duplicates or elevates rights.
+    /// 置換用の表を別に用意する。選択したラベルが変化しないよう、同じプロセスの他スレッドを停止し、
+    /// プロセスをロックして呼び出す。キーの意味は解釈せず、ハンドルの関連付けで権限を複製・拡大しない。
     pub(crate) fn patched<I>(
         &self,
         updates: I,
@@ -161,38 +171,12 @@ impl LaunchContext {
         I: Iterator<Item = mnu_abi::process_image::ContextUpdate> + Clone,
     {
         use mnu_abi::process_image::ContextUpdate as U;
-        let mut handles = self.inherited_handles.len();
-        let mut values = self.inherited_values.len();
+        let mut sizes = (self.inherited_handles.len(), self.inherited_values.len());
         for update in updates.clone() {
-            match update.kind {
-                U::SET_HANDLE => {
-                    let handle = u32::try_from(update.value)
-                        .ok()
-                        .and_then(ObjectHandle::from_raw)
-                        .ok_or(Error::InvalidArgument)?;
-                    if !valid_handle(handle) {
-                        return Err(Error::InvalidArgument);
-                    }
-                    handles += usize::from(!self.inherited_handles.contains_key(&update.key));
-                }
-                U::REMOVE_HANDLE => {
-                    handles = handles
-                        .checked_sub(usize::from(
-                            self.inherited_handles.contains_key(&update.key),
-                        ))
-                        .ok_or(Error::InvalidArgument)?
-                }
-                U::SET_VALUE => {
-                    values += usize::from(!self.inherited_values.contains_key(&update.key))
-                }
-                U::REMOVE_VALUE => {
-                    values = values
-                        .checked_sub(usize::from(self.inherited_values.contains_key(&update.key)))
-                        .ok_or(Error::InvalidArgument)?
-                }
-                _ => return Err(Error::InvalidArgument),
-            }
+            sizes = self.updated_sizes(sizes, update, &mut valid_handle)?;
         }
+
+        let (handles, values) = sizes;
         if handles > PROCESS_MAX_INHERITED_HANDLES || values > PROCESS_MAX_INHERITED_VALUES {
             return Err(Error::ResourceUnavailable);
         }
@@ -200,17 +184,12 @@ impl LaunchContext {
             inherited_handles: self.inherited_handles.try_copy(handles)?,
             inherited_values: self.inherited_values.try_copy(values)?,
         };
-        // Remove first: replacing a full context with a different key set must
-        // not fail merely because the serialized edits list additions first.
+        // 表が満杯でも異なるキー集合に置き換えられるよう、入力で追加が先に指定されていても削除から行う。
         for update in updates.clone() {
-            match update.kind {
-                U::REMOVE_HANDLE => {
-                    prepared.take(update.key);
-                }
-                U::REMOVE_VALUE => {
-                    prepared.remove_value(update.key);
-                }
-                _ => {}
+            if update.kind == U::REMOVE_HANDLE {
+                prepared.take(update.key);
+            } else if update.kind == U::REMOVE_VALUE {
+                prepared.remove_value(update.key);
             }
         }
         for update in updates {
@@ -227,6 +206,41 @@ impl LaunchContext {
             }
         }
         Ok(prepared)
+    }
+
+    fn updated_sizes(
+        &self,
+        (mut handles, mut values): (usize, usize),
+        update: mnu_abi::process_image::ContextUpdate,
+        valid_handle: &mut impl FnMut(ObjectHandle) -> bool,
+    ) -> Result<(usize, usize), Error> {
+        use mnu_abi::process_image::ContextUpdate as U;
+
+        match update.kind {
+            U::SET_HANDLE => {
+                u32::try_from(update.value)
+                    .ok()
+                    .and_then(ObjectHandle::from_raw)
+                    .filter(|handle| valid_handle(*handle))
+                    .ok_or(Error::InvalidArgument)?;
+                handles += usize::from(!self.inherited_handles.contains_key(&update.key));
+            }
+            U::REMOVE_HANDLE => {
+                handles = handles
+                    .checked_sub(usize::from(
+                        self.inherited_handles.contains_key(&update.key),
+                    ))
+                    .ok_or(Error::InvalidArgument)?;
+            }
+            U::SET_VALUE => values += usize::from(!self.inherited_values.contains_key(&update.key)),
+            U::REMOVE_VALUE => {
+                values = values
+                    .checked_sub(usize::from(self.inherited_values.contains_key(&update.key)))
+                    .ok_or(Error::InvalidArgument)?;
+            }
+            _ => return Err(Error::InvalidArgument),
+        }
+        Ok((handles, values))
     }
 }
 

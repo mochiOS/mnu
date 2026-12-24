@@ -1,22 +1,20 @@
-//! Variant-I user thread pointer, independent of EL1 CPU-local state.
+//! EL1 の CPU 固有状態から独立した Variant-I ユーザースレッドポインタ。
 use core::arch::asm;
 
-/// # Safety
-/// Run at EL1 on the selected thread's CPU. The caller must validate `base`
-/// against that thread's userspace address space and exclude scheduling.
+/// # 安全条件
+/// 選択スレッドの CPU で EL1 から実行する。base をそのユーザー空間で検証し、スケジュールを禁止すること。
 pub unsafe fn write_user_base(base: u64) {
-    // SAFETY: Only this CPU's EL0-visible TLS register is updated. EL1's
-    // TPIDR_EL1 and exception stack are never taken from a userspace value.
+    // 現 CPU の EL0 向け TLS だけを更新する。TPIDR_EL1 と例外スタックにユーザー値を使わない。
     unsafe {
         asm!("msr tpidr_el0, {}", in(reg) base, options(nostack, preserves_flags));
     }
 }
 
-/// # Safety
-/// Run at EL1 on the thread's CPU, excluding migration and context changes.
+/// # 安全条件
+/// 対象 CPU の EL1 で移動とコンテキスト変更を禁止して実行する。
 pub unsafe fn read_user_base() -> u64 {
     let value;
-    // SAFETY: Reading TLS does not dereference the user-controlled address.
+    // TLS の読み取りはユーザー指定アドレスを参照しない。
     unsafe {
         asm!("mrs {}, tpidr_el0", out(reg) value, options(nomem, nostack, preserves_flags));
     }

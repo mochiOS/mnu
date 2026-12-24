@@ -1,5 +1,4 @@
-//! Privileged CPU transport only. Call numbers, Domain ownership and resource
-//! policy belong to the caller and the hypervisor, not this instruction bridge.
+//! 特権 CPU による呼び出し経路。番号、Domain の所有権、資源の方針は呼び出し元とハイパーバイザーが担う。
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {

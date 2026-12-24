@@ -5,14 +5,12 @@
 //!
 //! SYSCALL 時のレジスタ:
 //!   RAX = syscall 番号
-//!   RDI = arg0, RSI = arg1, RDX = arg2, R10 = arg3, R8 = arg4, R9 = arg5
+//! 引数 0～5 を順に RDI、RSI、RDX、R10、R8、R9 に置く。
 //!   RCX = ユーザーの RIP (SYSCALL が自動保存)
 //!   R11 = ユーザーの RFLAGS (SYSCALL が自動保存)
 //!   RSP = まだユーザースタック
 
-use crate::syscall::syscall_entry::{
-    current_thread_user_page_table, switch_to_current_thread_user_page_table,
-};
+use crate::syscall::syscall_entry::switch_to_current_thread_user_page_table;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static PRE_RUST_ENTRY_CHECK_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -20,12 +18,12 @@ static PRE_RUST_ENTRY_CHECK_LOGGED: AtomicBool = AtomicBool::new(false);
 /// SYSCALL/SYSRET に必要な MSR を初期化する
 ///
 /// カーネル GDT 構成 (x86_64-unknown-uefi / MS ABI):
-///   index 0: null
+/// インデックス 0 はヌル記述子
 ///   index 1: kernel code (CS)   → selector = 0x08
 ///   index 2: kernel data (SS)   → selector = 0x10
 ///   index 3: user data (SS)     → selector = 0x18
 ///   index 4: user code (CS)     → selector = 0x20
-///   index 5: TSS (2 entries)
+/// インデックス 5 は TSS（2 項目）
 ///
 /// STAR MSR レイアウト:
 ///   [47:32] = SYSCALL CS (カーネル CS, SS は CS+8)
@@ -35,10 +33,10 @@ pub fn init_syscall_current_cpu() {
     const IA32_EFER: u32 = 0xC000_0080;
     const SCE_BIT: u64 = 1;
 
-    // IA32_STAR: [47:32] = kernel CS selector, [63:48] = user CS selector - 16
+    // IA32_STAR の [47:32] にカーネル CS セレクタ、[63:48] にユーザー CS セレクタから 16 を引いた値を入れる。
     // カーネル: CS=0x08, SS=0x10
     // ユーザー: CS=0x23 (0x20|3), SS=0x1b (0x18|3)
-    // STAR[47:32] = 0x0008 (kernel CS)
+    // STAR[47:32] = 0x0008（カーネル CS）
     // STAR[63:48] = 0x0010 (= user_cs - 16 で SYSRET時に +16 される → 0x20, RPL=3 付与で 0x23)
     const IA32_STAR: u32 = 0xC000_0081;
     let star_val: u64 = ((0x0008u64) << 32) | ((0x0010u64) << 48);
@@ -48,8 +46,7 @@ pub fn init_syscall_current_cpu() {
     let lstar_val = syscall_entry as *const () as u64;
 
     // IA32_FMASK: SYSCALL 時に RFLAGS からクリアするビット
-    // Mask user debugging, direction, privilege and access-check state before
-    // the first entry instruction. The saved user flags remain in R11.
+    // 入口の最初の命令までにユーザーのデバッグ、方向、特権、アクセス検査の各状態をマスクする。元のフラグは R11 に残る。
     const IA32_FMASK: u32 = 0xC000_0084;
     let fmask_val: u64 = (1 << 8) | (1 << 9) | (1 << 10) | (3 << 12) | (1 << 14) | (1 << 18);
 
@@ -83,7 +80,7 @@ pub fn update_kernel_rsp(rsp: u64) {
     crate::percpu::set_syscall_kernel_rsp(rsp);
 }
 
-/// Select both hardware interrupt and SYSCALL entry stacks for this thread.
+/// 現スレッドのハードウェア割り込みと SYSCALL の入口スタックを選ぶ。
 pub fn install_kernel_stack(stack: u64) {
     crate::mem::tss::set_rsp0(stack);
     update_kernel_rsp(stack);
@@ -192,13 +189,13 @@ pub fn verify_kernel_page_table_before_rust() {
 ///   RDI/RSI/RDX/R10/R8/R9 = 引数
 ///   割り込み: 禁止 (FMASK で IF クリア済み)
 ///
-/// # Safety
+/// # 安全条件
 /// CPU が SYSCALL エントリ規約どおりのレジスタ状態でこの関数へ入ることを前提とする。
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
-        // user GS -> kernel GS
+        // ユーザー GS からカーネル GS に切り替える。
         "swapgs",
 
         // ユーザーRSPを退避し、専用の trampoline stack へ切り替える
@@ -206,22 +203,22 @@ pub unsafe extern "C" fn syscall_entry() {
         "mov rsp, qword ptr gs:[{trampoline_rsp_off}]",
 
         // 保存順:
-        // [rsp+120] syscall num / return value
-        // [rsp+112] arg0 rdi
-        // [rsp+104] arg1 rsi
-        // [rsp+96]  arg2 rdx
-        // [rsp+88]  arg3 r10 / later user_cr3
-        // [rsp+80]  arg4 r8
-        // [rsp+72]  arg5 r9
-        // [rsp+64]  user RIP rcx
-        // [rsp+56]  user RFLAGS r11
+        // [rsp+120] システムコール番号または戻り値
+        // [rsp+112] 引数 0（rdi）
+        // [rsp+104] 引数 1（rsi）
+        // [rsp+96]  引数 2（rdx）
+        // [rsp+88]  引数 3（r10）、後で user_cr3
+        // [rsp+80]  引数 4（r8）
+        // [rsp+72]  引数 5（r9）
+        // [rsp+64]  ユーザー RIP（rcx）
+        // [rsp+56]  ユーザー RFLAGS（r11）
         // [rsp+48]  rbp
         // [rsp+40]  rbx
         // [rsp+32]  r12
         // [rsp+24]  r13
         // [rsp+16]  r14
         // [rsp+8]   r15
-        // [rsp+0]   user RSP
+        // [rsp+0]   ユーザー RSP
         "push rax",
         "push rdi",
         "push rsi",
@@ -239,7 +236,7 @@ pub unsafe extern "C" fn syscall_entry() {
         "push r15",
         "push qword ptr gs:[{user_rsp_tmp_off}]",
 
-        // Switch to the kernel page table before the first Rust call.
+        // 最初の Rust 呼び出し前にカーネルページテーブルへ切り替える。
         "mov rax, cr3",
         "mov r10, qword ptr gs:[{kernel_cr3_off}]",
         "test r10, r10",
@@ -265,7 +262,7 @@ pub unsafe extern "C" fn syscall_entry() {
         "mov ds, ax",
         "mov es, ax",
 
-        // Assert that the assembly entry switched CR3 before any Rust code runs.
+        // Rust コードの実行前に入口で CR3 を切り替えたことを確認する。
         "call {verify_kernel_page_table}",
 
         // fork/spawn 用に、直近のユーザー文脈と callee-saved registers を保存する。
@@ -290,8 +287,7 @@ pub unsafe extern "C" fn syscall_entry() {
         "mov rcx, [rsp + 96]",
         "mov r8,  [rsp + 88]",
         "mov r9,  [rsp + 80]",
-        // The seventh System V argument is passed on the stack. Reserve an
-        // aligned pair of slots so the saved syscall frame stays untouched.
+        // System V の第 7 引数はスタックで渡す。整列した 2 スロットを確保して保存フレームを保護する。
         "mov rax, [rsp + 72]",
         "sub rsp, 16",
         "mov [rsp], rax",
@@ -303,8 +299,7 @@ pub unsafe extern "C" fn syscall_entry() {
         // syscall戻り値を保存
         "mov [rsp + 120], rax",
 
-        // A native thread upcall may replace this return context. Returning
-        // from an upcall restores the complete saved context here as well.
+        // スレッドのアップコールが復帰状態を置き換える場合がある。アップコールからの復帰でもここで全保存状態を復元する。
         "mov rdi, rsp",
         "call {prepare_thread_upcall}",
 
@@ -325,15 +320,15 @@ pub unsafe extern "C" fn syscall_entry() {
         "wrmsr",
 
         // 保存したユーザーコンテキストを復元
-        "pop rax",              // user RSP
+        "pop rax",              // ユーザー RSP
         "pop r15",
         "pop r14",
         "pop r13",
         "pop r12",
         "pop rbx",
         "pop rbp",
-        "pop r11",              // user RFLAGS
-        "pop rcx",              // user RIP
+        "pop r11",              // ユーザー RFLAGS
+        "pop rcx",              // ユーザー RIP
 
         // user RSP を per-CPU tmp に戻す
         "mov qword ptr gs:[{user_rsp_tmp_off}], rax",
@@ -342,19 +337,19 @@ pub unsafe extern "C" fn syscall_entry() {
         "test rcx, rcx",
         "jz 2f",
 
-        // canonical check: user RSP
+        // ユーザー RSP の正準アドレス検査
         "mov rax, qword ptr gs:[{user_rsp_tmp_off}]",
         "sar rax, 47",
         "test rax, rax",
         "jnz 2f",
 
-        // canonical check: user RIP
+        // ユーザー RIP の正準アドレス検査
         "mov rdx, rcx",
         "sar rdx, 47",
         "test rdx, rdx",
         "jnz 2f",
 
-        // user data segment
+        // ユーザーデータセグメント
         "mov ax, 0x1b",
         "mov ds, ax",
         "mov es, ax",
@@ -366,7 +361,7 @@ pub unsafe extern "C" fn syscall_entry() {
         "pop rdx",
         "pop rsi",
         "pop rdi",
-        "pop rax",              // syscall return value
+        "pop rax",              // システムコールの戻り値
 
         // user_cr3 が 0 なら SYSRET しない
         "test r10, r10",
@@ -379,7 +374,7 @@ pub unsafe extern "C" fn syscall_entry() {
         "swapgs",
         "sysretq",
 
-        // kill path
+        // 強制終了処理
         "2:",
         "mov ax, 0x10",
         "mov ds, ax",

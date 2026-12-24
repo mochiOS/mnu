@@ -1,4 +1,4 @@
-//! x86 KPTI mappings needed before SWAPGS/CR3 switch. ARM uses TTBR1 instead.
+//! x86 で SWAPGS と CR3 切り替えの前に必要な KPTI マッピング。ARM では TTBR1 を使う。
 use super::*;
 use core::arch::asm;
 
@@ -23,6 +23,20 @@ fn clone_kernel_l1_table_without_user_entries(src_l1_phys: u64, phys_off: u64) -
     Ok(new_l1_phys)
 }
 
+fn discard_partial_l2(new_l2: &PageTable, new_l2_phys: u64) {
+    for cloned_entry in new_l2.iter() {
+        let cloned_flags = cloned_entry.flags();
+        if !cloned_entry.is_unused()
+            && cloned_flags.contains(PageTableFlags::PRESENT)
+            && cloned_flags.contains(PageTableFlags::USER_ACCESSIBLE)
+            && !cloned_flags.contains(PageTableFlags::HUGE_PAGE)
+        {
+            deallocate_4k_frame_by_phys(cloned_entry.addr().as_u64());
+        }
+    }
+    deallocate_4k_frame_by_phys(new_l2_phys);
+}
+
 fn clone_kernel_l2_table_without_user_entries(src_l2_phys: u64, phys_off: u64) -> Result<u64> {
     let src_l2 = unsafe { &*((src_l2_phys + phys_off) as *const PageTable) };
     let new_l2_frame = allocate_zeroed_page_table()?;
@@ -36,10 +50,11 @@ fn clone_kernel_l2_table_without_user_entries(src_l2_phys: u64, phys_off: u64) -
             continue;
         }
 
+        if flags.contains(PageTableFlags::HUGE_PAGE | PageTableFlags::USER_ACCESSIBLE) {
+            continue;
+        }
         if flags.contains(PageTableFlags::HUGE_PAGE) {
-            if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
-                new_l2[i] = entry;
-            }
+            new_l2[i] = entry;
             continue;
         }
 
@@ -47,17 +62,7 @@ fn clone_kernel_l2_table_without_user_entries(src_l2_phys: u64, phys_off: u64) -
             match clone_kernel_l1_table_without_user_entries(entry.addr().as_u64(), phys_off) {
                 Ok(phys) => phys,
                 Err(error) => {
-                    for cloned_entry in new_l2.iter() {
-                        let cloned_flags = cloned_entry.flags();
-                        if !cloned_entry.is_unused()
-                            && cloned_flags.contains(PageTableFlags::PRESENT)
-                            && cloned_flags.contains(PageTableFlags::USER_ACCESSIBLE)
-                            && !cloned_flags.contains(PageTableFlags::HUGE_PAGE)
-                        {
-                            deallocate_4k_frame_by_phys(cloned_entry.addr().as_u64());
-                        }
-                    }
-                    deallocate_4k_frame_by_phys(new_l2_phys);
+                    discard_partial_l2(new_l2, new_l2_phys);
                     return Err(error);
                 }
             };
@@ -67,6 +72,26 @@ fn clone_kernel_l2_table_without_user_entries(src_l2_phys: u64, phys_off: u64) -
         );
     }
 
+    Ok(new_l2_phys)
+}
+
+fn split_kernel_gib(
+    kernel_l3: &PageTable,
+    phys_off: u64,
+    kernel_l3_flags: PageTableFlags,
+) -> Result<u64> {
+    let new_l2_frame = allocate_zeroed_page_table()?;
+    let new_l2_phys = new_l2_frame.start_address().as_u64();
+    let new_l2 = unsafe { &mut *((new_l2_phys + phys_off) as *mut PageTable) };
+    let huge_phys = kernel_l3[0].addr().as_u64();
+    let mut leaf_flags = kernel_l3_flags;
+    leaf_flags.remove(PageTableFlags::USER_ACCESSIBLE);
+    for (index, entry) in new_l2.iter_mut().enumerate() {
+        entry.set_addr(
+            PhysAddr::new(huge_phys + (index as u64 * 2 * 1024 * 1024)),
+            leaf_flags,
+        );
+    }
     Ok(new_l2_phys)
 }
 
@@ -100,19 +125,7 @@ pub(super) fn initialize_user_root(new_l4_phys: u64, phys_off: u64) -> Result<()
         if !kernel_l3[0].is_unused() {
             let kernel_l3_flags = kernel_l3[0].flags();
             let new_l2_phys = if kernel_l3_flags.contains(PageTableFlags::HUGE_PAGE) {
-                let new_l2_frame = allocate_zeroed_page_table()?;
-                let new_l2_phys = new_l2_frame.start_address().as_u64();
-                let new_l2 = unsafe { &mut *((new_l2_phys + phys_off) as *mut PageTable) };
-                let huge_phys = kernel_l3[0].addr().as_u64();
-                let mut leaf_flags = kernel_l3_flags;
-                leaf_flags.remove(PageTableFlags::USER_ACCESSIBLE);
-                for (index, entry) in new_l2.iter_mut().enumerate() {
-                    entry.set_addr(
-                        PhysAddr::new(huge_phys + (index as u64 * 2 * 1024 * 1024)),
-                        leaf_flags,
-                    );
-                }
-                new_l2_phys
+                split_kernel_gib(kernel_l3, phys_off, kernel_l3_flags)?
             } else {
                 clone_kernel_l2_table_without_user_entries(kernel_l3[0].addr().as_u64(), phys_off)?
             };
@@ -184,103 +197,103 @@ pub(super) fn initialize_user_root(new_l4_phys: u64, phys_off: u64) -> Result<()
     Ok(())
 }
 
+fn map_descriptor_page_supervisor_only(table_phys: u64, page: u64) -> Result<()> {
+    use crate::arch::memory::paging::PageTableFlags as Flags;
+
+    let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
+    let vaddr = VirtAddr::new(page);
+    let l4 = unsafe { &mut *((table_phys + phys_off) as *mut PageTable) };
+
+    let l4e = &mut l4[vaddr.p4_index()];
+    if l4e.is_unused() || !l4e.flags().contains(Flags::PRESENT) {
+        crate::kernel::early_serial("paging: descriptor L4 missing\n");
+        return Err(Kernel::Memory(Memory::NotMapped));
+    }
+    l4e.set_addr(l4e.addr(), l4e.flags() | Flags::USER_ACCESSIBLE);
+
+    let l3 = unsafe { &mut *((l4e.addr().as_u64() + phys_off) as *mut PageTable) };
+    let l3e = &mut l3[vaddr.p3_index()];
+    if l3e.is_unused() || !l3e.flags().contains(Flags::PRESENT) {
+        crate::kernel::early_serial("paging: descriptor L3 missing\n");
+        return Err(Kernel::Memory(Memory::NotMapped));
+    }
+    if l3e.flags().contains(Flags::HUGE_PAGE) {
+        crate::kernel::early_serial("paging: descriptor L3 huge\n");
+        return Err(Kernel::Memory(Memory::InvalidAddress));
+    }
+    l3e.set_addr(l3e.addr(), l3e.flags() | Flags::USER_ACCESSIBLE);
+
+    let l2 = unsafe { &mut *((l3e.addr().as_u64() + phys_off) as *mut PageTable) };
+    let l2e = &mut l2[vaddr.p2_index()];
+    if l2e.is_unused() {
+        let new_l1_frame = allocate_zeroed_page_table()?;
+        l2e.set_addr(
+            new_l1_frame.start_address(),
+            Flags::PRESENT | Flags::WRITABLE | Flags::USER_ACCESSIBLE,
+        );
+    } else if !l2e.flags().contains(Flags::PRESENT) {
+        crate::kernel::early_serial("paging: descriptor L2 not present\n");
+        return Err(Kernel::Memory(Memory::NotMapped));
+    }
+
+    if l2e.flags().contains(Flags::HUGE_PAGE) {
+        let huge_phys = l2e.addr().as_u64();
+        let mut base_flags = l2e.flags();
+        base_flags.remove(Flags::HUGE_PAGE | Flags::USER_ACCESSIBLE);
+
+        let new_l1_frame = allocate_zeroed_page_table()?;
+        let new_l1_phys = new_l1_frame.start_address().as_u64();
+        let new_l1 = unsafe { &mut *((new_l1_phys + phys_off) as *mut PageTable) };
+        for i in 0..512 {
+            new_l1[i].set_addr(PhysAddr::new(huge_phys + (i as u64 * 4096)), base_flags);
+        }
+
+        l2e.set_addr(
+            PhysAddr::new(new_l1_phys),
+            (base_flags | Flags::USER_ACCESSIBLE) & !Flags::NO_EXECUTE,
+        );
+    } else {
+        l2e.set_addr(l2e.addr(), l2e.flags() | Flags::USER_ACCESSIBLE);
+    }
+
+    let l1 = unsafe { &mut *((l2e.addr().as_u64() + phys_off) as *mut PageTable) };
+    let l1e = &mut l1[vaddr.p1_index()];
+    if l1e.is_unused() || !l1e.flags().contains(Flags::PRESENT) {
+        let Some(phys) = translate_addr(vaddr).map(|address| address.as_u64() & !0xfff) else {
+            crate::kernel::early_serial("paging: descriptor translation missing\n");
+            return Err(Kernel::Memory(Memory::NotMapped));
+        };
+        l1e.set_addr(
+            PhysAddr::new(phys),
+            Flags::PRESENT | Flags::NO_EXECUTE | KERNEL_MAPPING,
+        );
+    } else {
+        let mut flags = l1e.flags();
+        flags.remove(Flags::WRITABLE | Flags::USER_ACCESSIBLE);
+        flags |= Flags::NO_EXECUTE | KERNEL_MAPPING;
+        l1e.set_addr(l1e.addr(), flags);
+    }
+
+    Ok(())
+}
+
+fn map_current_range(table_phys: u64, base: u64, limit: u16) -> Result<()> {
+    let start = base & !0xfff;
+    let end = base
+        .checked_add(u64::from(limit))
+        .ok_or(Kernel::Memory(Memory::OutOfMemory))?
+        | 0xfff;
+    let mut page = start;
+    while page <= end {
+        map_descriptor_page_supervisor_only(table_phys, page)?;
+        page = page
+            .checked_add(4096)
+            .ok_or(Kernel::Memory(Memory::OutOfMemory))?;
+    }
+    Ok(())
+}
+
 fn map_cpu_descriptor_tables_in_user_table(table_phys: u64) -> Result<()> {
-    fn map_descriptor_page_supervisor_only(table_phys: u64, page: u64) -> Result<()> {
-        use crate::arch::memory::paging::PageTableFlags as Flags;
-
-        let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-        let vaddr = VirtAddr::new(page);
-        let l4 = unsafe { &mut *((table_phys + phys_off) as *mut PageTable) };
-
-        let l4e = &mut l4[vaddr.p4_index()];
-        if l4e.is_unused() || !l4e.flags().contains(Flags::PRESENT) {
-            crate::kernel::early_serial("paging: descriptor L4 missing\n");
-            return Err(Kernel::Memory(Memory::NotMapped));
-        }
-        l4e.set_addr(l4e.addr(), l4e.flags() | Flags::USER_ACCESSIBLE);
-
-        let l3 = unsafe { &mut *((l4e.addr().as_u64() + phys_off) as *mut PageTable) };
-        let l3e = &mut l3[vaddr.p3_index()];
-        if l3e.is_unused() || !l3e.flags().contains(Flags::PRESENT) {
-            crate::kernel::early_serial("paging: descriptor L3 missing\n");
-            return Err(Kernel::Memory(Memory::NotMapped));
-        }
-        if l3e.flags().contains(Flags::HUGE_PAGE) {
-            crate::kernel::early_serial("paging: descriptor L3 huge\n");
-            return Err(Kernel::Memory(Memory::InvalidAddress));
-        }
-        l3e.set_addr(l3e.addr(), l3e.flags() | Flags::USER_ACCESSIBLE);
-
-        let l2 = unsafe { &mut *((l3e.addr().as_u64() + phys_off) as *mut PageTable) };
-        let l2e = &mut l2[vaddr.p2_index()];
-        if l2e.is_unused() {
-            let new_l1_frame = allocate_zeroed_page_table()?;
-            l2e.set_addr(
-                new_l1_frame.start_address(),
-                Flags::PRESENT | Flags::WRITABLE | Flags::USER_ACCESSIBLE,
-            );
-        } else if !l2e.flags().contains(Flags::PRESENT) {
-            crate::kernel::early_serial("paging: descriptor L2 not present\n");
-            return Err(Kernel::Memory(Memory::NotMapped));
-        }
-
-        if l2e.flags().contains(Flags::HUGE_PAGE) {
-            let huge_phys = l2e.addr().as_u64();
-            let mut base_flags = l2e.flags();
-            base_flags.remove(Flags::HUGE_PAGE | Flags::USER_ACCESSIBLE);
-
-            let new_l1_frame = allocate_zeroed_page_table()?;
-            let new_l1_phys = new_l1_frame.start_address().as_u64();
-            let new_l1 = unsafe { &mut *((new_l1_phys + phys_off) as *mut PageTable) };
-            for i in 0..512 {
-                new_l1[i].set_addr(PhysAddr::new(huge_phys + (i as u64 * 4096)), base_flags);
-            }
-
-            l2e.set_addr(
-                PhysAddr::new(new_l1_phys),
-                (base_flags | Flags::USER_ACCESSIBLE) & !Flags::NO_EXECUTE,
-            );
-        } else {
-            l2e.set_addr(l2e.addr(), l2e.flags() | Flags::USER_ACCESSIBLE);
-        }
-
-        let l1 = unsafe { &mut *((l2e.addr().as_u64() + phys_off) as *mut PageTable) };
-        let l1e = &mut l1[vaddr.p1_index()];
-        if l1e.is_unused() || !l1e.flags().contains(Flags::PRESENT) {
-            let Some(phys) = translate_addr(vaddr).map(|address| address.as_u64() & !0xfff) else {
-                crate::kernel::early_serial("paging: descriptor translation missing\n");
-                return Err(Kernel::Memory(Memory::NotMapped));
-            };
-            l1e.set_addr(
-                PhysAddr::new(phys),
-                Flags::PRESENT | Flags::NO_EXECUTE | KERNEL_MAPPING,
-            );
-        } else {
-            let mut flags = l1e.flags();
-            flags.remove(Flags::WRITABLE | Flags::USER_ACCESSIBLE);
-            flags |= Flags::NO_EXECUTE | KERNEL_MAPPING;
-            l1e.set_addr(l1e.addr(), flags);
-        }
-
-        Ok(())
-    }
-
-    fn map_current_range(table_phys: u64, base: u64, limit: u16) -> Result<()> {
-        let start = base & !0xfff;
-        let end = base
-            .checked_add(u64::from(limit))
-            .ok_or(Kernel::Memory(Memory::OutOfMemory))?
-            | 0xfff;
-        let mut page = start;
-        while page <= end {
-            map_descriptor_page_supervisor_only(table_phys, page)?;
-            page = page
-                .checked_add(4096)
-                .ok_or(Kernel::Memory(Memory::OutOfMemory))?;
-        }
-        Ok(())
-    }
-
     let mut gdtr = [0u8; 10];
     let mut idtr = [0u8; 10];
     unsafe {

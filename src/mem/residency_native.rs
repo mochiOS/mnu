@@ -1,4 +1,4 @@
-//! One counter per physical root generation. Counter retention owns no tables.
+//! 物理ルートの世代ごとに一つのカウンターを持つ。カウンターはテーブルの寿命を延ばさない。
 use super::residency::{Counter, Snapshot};
 use crate::interrupt::spinlock::SpinLock;
 use alloc::{
@@ -36,22 +36,25 @@ struct State {
 impl State {
     fn notify(&mut self, root: u64) {
         let value = self.counter.snapshot();
-        self.observers.retain(|observer| {
-            let Some(observer) = observer.upgrade() else {
-                return false;
-            };
-            let mut observer = observer.lock();
-            if observer.root != root {
-                return false;
-            }
-            observer.observe(value);
-            true
-        });
+        self.observers.retain(|observer| notify_observer(observer, root, value));
+
     }
 }
 
-/// One observer follows its process across root replacement. Shared roots
-/// have independent observers; a new observer never inherits older peaks.
+fn notify_observer(observer: &Weak<SpinLock<Watch>>, root: u64, value: Option<Snapshot>) -> bool {
+    let Some(observer) = observer.upgrade() else {
+        return false;
+    };
+    let mut observer = observer.lock();
+    if observer.root != root {
+        return false;
+    }
+    observer.observe(value);
+    true
+}
+
+/// ルートを置換してもプロセスごとの監視を継続する。ルートを共有していても監視は独立し、
+/// 新しい監視に過去の最大値を引き継がない。
 pub(crate) struct ProcessStats(Option<Arc<SpinLock<Watch>>>);
 
 impl core::fmt::Debug for ProcessStats {
@@ -78,7 +81,7 @@ impl ProcessStats {
         (observer.started && observer.valid).then_some(observer.value)
     }
 
-    /// Execution ownership ended, even if independent VM pins retain tables.
+    /// 別の参照がテーブルを保持していても実行側の所有は終了している。
     pub(crate) fn detach(&self) {
         if let Some(observer) = &self.0 {
             let mut observer = observer.lock();
@@ -121,8 +124,7 @@ impl Stats {
     }
 }
 
-/// Register before publishing a newly-created root. Allocation is fallible;
-/// no leaf transition allocates or scans the address space afterwards.
+/// 新規ルートの公開前に登録する。確保に失敗することがあるが、登録後の変更は追加確保や全域走査を伴わない。
 pub(crate) fn register(root: u64) -> Result<(), ()> {
     if root == 0 || root & 4095 != 0 {
         return Err(());
@@ -155,8 +157,8 @@ pub(crate) fn transition(root: u64, before: u64, after: u64) {
     transition_run(root, before, after, 1);
 }
 
-/// One committed, monotonic run under VM exclusion. Preserve the per-leaf
-/// overflow checks, but acquire the observer locks only for the final peak.
+/// 仮想メモリの排他中に同じ方向へ変化する一連の更新を反映する。
+/// ページごとにあふれを検査し、最後の最大値の反映時だけ監視のロックを取る。
 pub(crate) fn transition_run(root: u64, before: u64, after: u64, count: u64) {
     if count == 0 || super::residency::is_resident(before) == super::residency::is_resident(after) {
         return;
@@ -170,9 +172,8 @@ pub(crate) fn transition_run(root: u64, before: u64, after: u64, count: u64) {
     }
 }
 
-/// After destroying user leaves and before returning the root frame for reuse.
-/// Also used by deferred root-pin cleanup.
-/// Previously retained stats keep their peak and cannot alias a reused root.
+/// ユーザー側の末端を破棄した後、ルートフレームを返却する前に呼ぶ。遅延解放でも使用する。
+/// 保持中の統計は最大値を維持し、再利用されたルートの統計と混同しない。
 pub(crate) fn retire(root: u64) {
     let stats = {
         let mut roots = ROOTS.lock();

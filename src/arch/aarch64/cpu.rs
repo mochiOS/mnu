@@ -1,5 +1,4 @@
-//! EL1 feature admission and local access protections. No board registers or
-//! device discovery are used here. EL2 owns the firmware mitigation conduit.
+//! EL1 の機能確認とローカルなアクセス保護。ボードのレジスタやデバイス探索に依存しない。ファームウェアの緩和処理は EL2 が仲介する。
 use core::arch::asm;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -32,15 +31,14 @@ fn features() -> u8 {
 
 fn pfr0() -> u64 {
     let value;
-    // SAFETY: Called only by the admitted EL1 CPU.
+    // 確認済みの EL1 CPU だけが呼び出す。
     unsafe {
         asm!("mrs {}, id_aa64pfr0_el1", out(reg) value, options(nomem, nostack, preserves_flags))
     };
     value
 }
 
-/// Admit the base register set before installing vectors or copying userspace
-/// memory. This alone does not authorize scheduling or EL0 entry.
+/// ベクター設定やユーザーメモリのコピー前に基本レジスタを確認する。この確認だけではスケジュールや EL0 遷移を許可しない。
 pub(crate) fn prepare_local() -> Result<(), InitError> {
     let level: u64;
     let mut control: u64;
@@ -64,17 +62,16 @@ pub(crate) fn prepare_local() -> Result<(), InitError> {
     }
     let pan = matches!((mmfr1 >> 20) & 15, 1..=3);
     let mut access: u64;
-    // SAFETY: Only the preserved FP/AdvSIMD register set is enabled. SVE/SME
-    // remain trapped because their state is not part of the thread ABI.
+    // 保存対象の FP/AdvSIMD だけを有効にする。スレッド ABI に含まれない SVE/SME はトラップさせる。
     unsafe {
         asm!("mrs {}, cpacr_el1", out(reg) access, options(nomem, nostack, preserves_flags));
         access = (access & !((3 << 16) | (3 << 24))) | (3 << 20);
         asm!("msr cpacr_el1, {}", "isb", in(reg) access, options(nostack, preserves_flags));
     }
-    control |= (1 << 3) | (1 << 4); // SP alignment in EL1 and EL0.
+    control |= (1 << 3) | (1 << 4); // EL1 と EL0 の SP 整列を検査する。
     control &= !((1 << 9) | (1 << 14) | (1 << 15) | (1 << 26));
     if pan {
-        control &= !(1 << 23); // SPAN=0 restores PAN on every exception entry.
+        control &= !(1 << 23); // SPAN=0 で例外入口ごとに PAN を復元する。
     }
     unsafe {
         asm!("msr sctlr_el1, {}", "isb", in(reg) control, options(nostack, preserves_flags));
@@ -87,8 +84,7 @@ pub(crate) fn prepare_local() -> Result<(), InitError> {
     Ok(())
 }
 
-/// The SMCCC response is signed 32-bit: only success (0) and explicitly
-/// unaffected (1) are admissible. Unknown/unsupported is never a no-op barrier.
+/// SMCCC の応答は符号付き 32 ビット。成功（0）と影響なし（1）だけを許可し、不明・未対応ならバリアを省略しない。
 pub(crate) fn mitigation_calls(first: u64, third: u64) -> Option<u8> {
     fn required(status: u64, bit: u8) -> Option<u8> {
         match status as u32 as i32 {
@@ -100,19 +96,16 @@ pub(crate) fn mitigation_calls(first: u64, third: u64) -> Option<u8> {
     Some(required(first, WORKAROUND_1)? | required(third, WORKAROUND_3)?)
 }
 
-/// Whether this CPU still needs the real firmware mitigation conduit.
-/// Cortex-A53 is unaffected by Meltdown, Spectre-v2 and Spectre-BHB even on
-/// revisions predating CSV fields. Match implementer, architecture and part;
-/// neither a board name nor an absent firmware response identifies a CPU.
-/// Sources: Arm TF-A speculative vulnerabilities v1.6; Linux arm64
-/// cpufeature.c (kpti_safe_list) and proton-pack.c (spectre_bhb_safe_list):
+/// この CPU がファームウェアの緩和処理を必要とするかを判定する。
+/// Cortex-A53 は CSV フィールド導入前でも Meltdown、Spectre-v2、Spectre-BHB の影響を受けない。
+/// ボード名や応答の有無では識別せず、実装者、アーキテクチャ、部品番号を照合する。
+/// 参照元は Arm TF-A speculative vulnerabilities v1.6 と Linux arm64 の cpufeature.c（kpti_safe_list）、proton-pack.c（spectre_bhb_safe_list）。
 /// https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/proton-pack.c
 pub(crate) fn requires_firmware_mitigation(midr: u64, pfr0: u64) -> Result<bool, InitError> {
     if midr & 0xffff_ffff_ff0f_fff0 == 0x410f_d030 {
         return Ok(false);
     }
-    // TTBR1 remains mapped in EL0. Other CPUs without architectural read
-    // isolation need KPTI; PXN alone is not a substitute.
+    // EL0 でも TTBR1 を維持する。読み取り分離のない他 CPU には KPTI が必要であり PXN だけでは代替できない。
     if (pfr0 >> 60) & 15 != 1 {
         return Err(InitError::MissingReadIsolation);
     }
@@ -131,7 +124,7 @@ pub fn init() {
 fn initialize() -> Result<(), InitError> {
     prepare_local()?;
     let midr: u64;
-    // SAFETY: This admitted EL1 CPU reads its real CPU identification.
+    // 確認済みの EL1 CPU が自身の識別情報を読む。
     unsafe {
         asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags));
     }
@@ -151,8 +144,7 @@ fn initialize() -> Result<(), InitError> {
 }
 
 fn smccc(function: u64, argument: u64) -> u64 {
-    // SAFETY: The production initializer verifies the native EL2 transport;
-    // only architected SMCCC feature/mitigation calls reach this helper.
+    // 初期化時に EL2 経路を確認する。ここには規定の SMCCC 機能確認と緩和呼び出しだけを渡す。
     unsafe {
         crate::arch::hypercall::invoke(
             crate::arch::hypercall::Transport::ArmEl2,
@@ -170,8 +162,7 @@ pub fn hw_random_u64() -> Option<u64> {
     for _ in 0..10 {
         let value;
         let ok: u64;
-        // SAFETY: RNDR was admitted on this CPU. Read the success condition,
-        // not its zeroed failure value; no flag-preservation claim is made.
+        // 現 CPU では RNDR が使える。失敗時のゼロ値に頼らず成功条件を読み、フラグの保存を仮定しない。
         unsafe {
             asm!("mrs {value}, S3_3_C2_C4_0", "cset {ok}, ne",
                 value = out(reg) value, ok = out(reg) ok, options(nomem, nostack));
@@ -195,8 +186,7 @@ pub fn is_smap_enabled() -> bool {
 }
 
 unsafe fn set_pan(enabled: bool) {
-    // The encodings keep this module usable with a baseline Armv8 assembler.
-    // Execution is guarded by this CPU's FEAT_PAN, never just the build target.
+    // 基本 Armv8 アセンブラでも使える符号を指定する。実行時に現 CPU の FEAT_PAN を確認する。
     if enabled {
         unsafe { asm!(".inst 0xd500419f", options(nostack, preserves_flags)) };
     } else {
@@ -204,26 +194,24 @@ unsafe fn set_pan(enabled: bool) {
     }
 }
 
-/// # Safety
-/// Exclude scheduling and restore the previous access scope before resuming
-/// interrupts. Prefer SmapSmepGuard for bounded userspace data copies.
+/// # 安全条件
+/// スケジュールを禁止し、割り込み再開前に直前のアクセス範囲を復元する。限定したユーザーデータのコピーには SmapSmepGuard を優先する。
 pub unsafe fn disable_smap() {
     if features() & PAN != 0 {
         unsafe { set_pan(false) };
     }
 }
 
-/// # Safety
-/// No user-memory copy may remain active on this CPU.
+/// # 安全条件
+/// この CPU でユーザーメモリのコピーを継続していないこと。
 pub unsafe fn enable_smap() {
     if features() & PAN != 0 {
         unsafe { set_pan(true) };
     }
 }
 
-/// CPU-local user-data access scope. Privileged execute-never remains intact.
-/// Do not schedule/yield while this guard lives. Nested scopes restore their
-/// exact PAN/IRQ state; an enabled timer cannot migrate the open access scope.
+/// 現 CPU でのみユーザーデータにアクセスし、特権実行禁止は維持する。ガードの生存中はスケジュールや実行権の譲渡をしない。
+/// 入れ子でも PAN と IRQ を正確に復元し、タイマーによる移動を防ぐ。
 pub struct SmapSmepGuard {
     pan: bool,
     interrupts: bool,
@@ -261,8 +249,7 @@ impl Drop for SmapSmepGuard {
 }
 
 pub fn speculation_barrier() {
-    // This stops speculation; it is deliberately not used as a substitute for
-    // flushing predictor/history state at a protection-domain transition.
+    // 投機実行を止める。保護ドメイン切り替え時の予測器や履歴の消去は別途必要。
     unsafe { asm!("dsb nsh", "isb", options(nostack, preserves_flags)) };
 }
 
@@ -286,8 +273,7 @@ pub fn reassert_runtime_hardening() {
     }
     unsafe { enable_smap() };
     let mut control: u64;
-    // The final VM mappings have read-only executable text. Never call this
-    // during an identity bootstrap with writable executable mappings.
+    // 最終マッピングでは実行コードは読み取り専用。書き込み可能なコードを恒等マップする起動中には呼ばない。
     unsafe {
         asm!("mrs {}, sctlr_el1", out(reg) control, options(nomem, nostack, preserves_flags));
         control |= (1 << 19) | (1 << 3) | (1 << 4); // WXN, SA, SA0.
@@ -304,8 +290,7 @@ pub use mnu_time_core::UtcDateTime as RtcDateTime;
 
 #[cfg(not(mnu_arch_probe))]
 pub fn rtc_utc() -> Option<RtcDateTime> {
-    // ARM has no architectural civil-time RTC. Platform time is supplied by
-    // the userland driver/service rather than probing an invented board port.
+    // ARM には標準の実時刻 RTC がない。ボード固有ポートを仮定せずユーザーランドのドライバーやサービスから時刻を得る。
     None
 }
 

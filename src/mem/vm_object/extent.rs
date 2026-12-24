@@ -1,6 +1,5 @@
-//! Cache-side extent publication. Preparation reserves backing I/O without
-//! waiting. The VM coordinator must additionally revoke affected PTEs and
-//! acknowledge remote TLBs before calling `commit`.
+//! キャッシュにサイズ変更を反映する。準備時には待機せずに裏付けの I/O を予約する。
+//! VM 側は commit の前に対象の PTE を無効化し、他 CPU の TLB 無効化完了を確認する。
 use super::*;
 use crate::mem::{byte_extent, shared_pages::SizeError};
 use mnu_abi::status::Error;
@@ -9,12 +8,11 @@ pub(crate) struct PreparedExtent {
     object: ObjectKey,
     epoch: u64,
     gate: super::super::object_io::IoLock,
-    // Keep I/O excluded until commit or cancellation, including delayed reply
-    // publication by an earlier writer. Never wait in a provider's request path.
+    // 確定または取り消しまで、先行する書き込みの遅延応答の公開も含めて I/O を排他する。
+    // 提供側の要求処理中には待機しない。
     _io_guard: super::super::object_io::Reservation,
-    // VM-origin preparation retains its provider through publication. An
-    // endpoint-owner update retains the canonical gate without fabricating an
-    // open description (and therefore without a synthetic OP_RELEASE).
+    // VM からの要求では公開まで提供元を保持する。エンドポイント所有者の更新では既存の排他機構を使い、
+    // 架空のオープン記述やそれに伴う OP_RELEASE を発生させない。
     _provider: Option<Arc<ProviderObject>>,
     old_length: u64,
     old_capacity: u64,
@@ -23,8 +21,8 @@ pub(crate) struct PreparedExtent {
     published: bool,
 }
 
-// The entry borrow binds this check to the caller's PAGE_CACHE guard. Never
-// retain a Vec index or an entry reference across external work/unlocking.
+// エントリーの借用により、検査結果の寿命を呼び出し側の PAGE_CACHE ガードに結び付ける。
+// 外部処理やロック解放をまたいで添字や参照を保持してはならない。
 struct BoundaryCheck<'a> {
     index: usize,
     entry: &'a CachedPage,
@@ -33,12 +31,48 @@ struct BoundaryCheck<'a> {
     within: usize,
 }
 
+impl BoundaryCheck<'_> {
+    fn replacement(
+        self,
+        boundary: &mut Arc<[u8; PAGE_BYTES]>,
+    ) -> Result<Arc<[u8; PAGE_BYTES]>, u64> {
+        let Self {
+            entry,
+            zero_start,
+            physical,
+            ..
+        } = self;
+        let bytes = Arc::get_mut(boundary).ok_or(Error::BackingFailure.into_raw())?;
+        if let Some(address) = physical {
+            for (offset, byte) in bytes.iter_mut().enumerate() {
+                // マッピングと共有する領域には Rust の参照を作らず 1 バイトずつ読む。
+                *byte = unsafe { core::ptr::read_volatile((address + offset as u64) as *const u8) };
+            }
+        } else {
+            bytes.copy_from_slice(entry.bytes.as_slice());
+        }
+        bytes[zero_start..].fill(0);
+
+        // Arc の複製では割り当てが発生しない。検査失敗時も再利用できるよう元の所有権を残す。
+        let replacement = boundary.clone();
+
+        let Some(address) = physical else {
+            return Ok(replacement);
+        };
+
+        // 全検査が完了し、呼び出し元がプライベート COW の別名を含めて PTE を停止し、TLB 無効化の応答を確認済み。
+        for offset in zero_start..PAGE_BYTES {
+            unsafe { core::ptr::write_volatile((address + offset as u64) as *mut u8, 0) };
+        }
+
+        Ok(replacement)
+    }
+}
+
 impl VmObject {
-    /// Reserve a unique boundary buffer before changing external storage or
-    /// mappings. Allocation policy stays with the native coordinator; tests
-    /// can inject failure without replacing the production cache algorithm.
-    /// The coordinator must hold its mapping/process lock during preparation
-    /// so admission checks for new/detached address spaces cannot race it.
+    /// 外部ストレージやマッピングの変更前に、境界ページ用のバッファを専有する。
+    /// 割り当て方法は呼び出し側で決めるため、テストではキャッシュ処理を差し替えずに割り当て失敗を再現できる。
+    /// 新規・切り離し済みアドレス空間の許可判定との競合を防ぐため、準備中は VM 側でマッピングとプロセスのロックを保持する。
     pub(crate) fn prepare_extent(
         &self,
         old_length: u64,
@@ -64,9 +98,8 @@ impl VmObject {
 }
 
 impl PreparedExtent {
-    /// Internal provider-owner path. The native caller must first resolve a
-    /// RECEIVE capability for this exact endpoint namespace. This does not
-    /// fabricate an open description or send a synthetic provider release.
+    /// 提供元の所有者用の内部経路。呼び出し元は対象エンドポイントの名前空間で RECEIVE 権限を確認しておくこと。
+    /// 架空のオープン記述を作らず、提供元への不要な解放通知を送らない。
     pub(crate) fn prepare_provider(
         key: ObjectKey,
         old_length: u64,
@@ -128,6 +161,7 @@ impl PreparedExtent {
         };
         let old_capacity = geometry(old_length)?.capacity;
         let plan = geometry(length)?;
+
         let io_guard = match admitted {
             Some(guard) => guard,
             None => gate
@@ -135,10 +169,10 @@ impl PreparedExtent {
                 .map_err(|_| Error::BackingFailure.into_raw())?
                 .ok_or(Error::NotReady.into_raw())?,
         };
+
         let boundary = if plan.zero.is_some() {
             let mut bytes = allocate([0; PAGE_BYTES])?;
-            // Nothing may obtain an alias after preparation: the buffer stays
-            // private inside this non-Clone transaction until publication.
+            // 公開までは複製できないこの処理だけがバッファを所有し、準備後の別名参照を禁止する。
             if Arc::get_mut(&mut bytes).is_none() {
                 return Err(Error::InvalidArgument.into_raw());
             }
@@ -146,12 +180,14 @@ impl PreparedExtent {
         } else {
             None
         };
-        // Serialize reservation with final PTE installation and cache writes.
-        // Allocation failure above must not invalidate any prepared pages.
+
+        // 最終的な PTE 設定とキャッシュ書き込みに対して予約を直列化する。
+        // 先に割り当てを済ませ、失敗時にも準備済みページを無効化しない。
         let cache = PAGE_CACHE.lock();
         let io_guard = io_guard.reserve();
         let epoch = gate.generation();
         drop(cache);
+
         Ok(PreparedExtent {
             object: key,
             epoch,
@@ -165,9 +201,9 @@ impl PreparedExtent {
             published: false,
         })
     }
-    /// The VM coordinator must already have suspended ALL mappings and
-    /// acknowledged all CPUs, not just the resize-affected subset. Retain
-    /// reservation until their records are discarded. No storage is queried.
+
+    /// VM 側でサイズ変更範囲外を含めた全マッピングを停止し、全 CPU の応答を確認しておくこと。
+    /// 記録を破棄するまで予約を維持する。ストレージへの問い合わせは行わない。
     pub(crate) fn mark_unavailable(&self) {
         let _cache = PAGE_CACHE.lock();
         self._io_guard.mark_unavailable();
@@ -184,9 +220,8 @@ impl PreparedExtent {
         self.old_length.min(self.plan.length)
     }
 
-    /// Validate without changing bytes, dirty ranges, epochs or buffer
-    /// ownership. This is not authorization to mutate external storage: the
-    /// coordinator still needs storage-outcome/owner-death handling.
+    /// データ、未書き戻し範囲、世代、バッファ所有権を変えずに検証する。
+    /// 外部ストレージの変更許可は別途必要であり、処理結果と所有者の終了も VM 側で扱う。
     pub(crate) fn preflight(&mut self) -> Result<(), u64> {
         let cache = PAGE_CACHE.lock();
         self.check(&cache).map(|_| ())
@@ -202,6 +237,7 @@ impl PreparedExtent {
         if self.gate.generation() != self.epoch {
             return Err(Error::NotReady.into_raw());
         }
+
         let Some(zero) = &self.plan.zero else {
             return Ok(None);
         };
@@ -211,12 +247,14 @@ impl PreparedExtent {
         }) else {
             return Ok(None);
         };
+
         let entry = &cache[index];
         let boundary = self
             .boundary
             .as_mut()
             .ok_or(Error::BackingFailure.into_raw())?;
         Arc::get_mut(boundary).ok_or(Error::BackingFailure.into_raw())?;
+
         let physical = entry
             .frame_phys
             .map(|frame| {
@@ -226,6 +264,7 @@ impl PreparedExtent {
                     .ok_or(Error::BackingFailure.into_raw())
             })
             .transpose()?;
+
         let page_start = entry
             .key
             .page_index
@@ -237,6 +276,7 @@ impl PreparedExtent {
             .checked_sub(page_start)
             .ok_or(Error::BackingFailure.into_raw())?
             .min(PAGE_BYTES as u64) as usize;
+
         Ok(Some(BoundaryCheck {
             index,
             entry,
@@ -246,17 +286,14 @@ impl PreparedExtent {
         }))
     }
 
-    /// No IPC or allocation occurs here. All fallible checks precede changes;
-    /// a rejected epoch leaves the cache/frame bytes/dirty ranges untouched.
-    /// This is only the cache commit, not an external-storage transaction.
+    /// IPC や割り当てを行わず、キャッシュだけを確定する。外部ストレージの確定は別に扱う。
+    /// 変更前に全検査を済ませるため、世代が一致しなければキャッシュ、フレーム内容、未書き戻し範囲を変えない。
     pub(crate) fn commit(mut self) -> Result<(), u64> {
         self.publish()
     }
 
-    /// Publish once without releasing admission. An enclosing journal must
-    /// retain this owner until its final PTE restore/release has completed.
-    /// Failure retains the reservation too, allowing PTE rollback first.
-    /// This is still a fallible local-cache operation, not storage commit.
+    /// 予約を保ったまま一度だけ公開する。PTE の復元または解放が終わるまで、上位の変更記録でこの所有者を保持すること。
+    /// 失敗時も予約を維持して PTE を先に復元できるようにする。ここではローカルキャッシュのみを変更する。
     pub(crate) fn publish(&mut self) -> Result<(), u64> {
         let mut cache = PAGE_CACHE.lock();
         let checked = self.check(&cache)?;
@@ -264,39 +301,17 @@ impl PreparedExtent {
             self.published = true;
             return Ok(());
         }
-        if let Some(BoundaryCheck {
-            index,
-            entry,
-            zero_start,
-            physical,
-            within,
-        }) = checked
-        {
+
+        if let Some(checked) = checked {
+            let index = checked.index;
+            let within = checked.within;
             let boundary = self
                 .boundary
                 .as_mut()
                 .ok_or(Error::BackingFailure.into_raw())?;
-            let bytes = Arc::get_mut(boundary).ok_or(Error::BackingFailure.into_raw())?;
-            if let Some(address) = physical {
-                for (offset, byte) in bytes.iter_mut().enumerate() {
-                    // No Rust references to storage also owned by mappings.
-                    *byte =
-                        unsafe { core::ptr::read_volatile((address + offset as u64) as *const u8) };
-                }
-            } else {
-                bytes.copy_from_slice(entry.bytes.as_slice());
-            }
-            bytes[zero_start..].fill(0);
-            // Cloning this private Arc cannot allocate. Retain ownership in
-            // self too: every failed check above leaves a reusable buffer.
-            let replacement = boundary.clone();
-            // Every check is complete. PTE suspension/TLB acknowledgement are
-            // the caller's exclusion contract, including private COW aliases.
-            if let Some(address) = physical {
-                for offset in zero_start..PAGE_BYTES {
-                    unsafe { core::ptr::write_volatile((address + offset as u64) as *mut u8, 0) };
-                }
-            }
+
+            let replacement = checked.replacement(boundary)?;
+
             let entry = &mut cache[index];
             entry.valid_len = if self.plan.length < self.old_length {
                 entry.valid_len.min(within)
@@ -310,8 +325,8 @@ impl PreparedExtent {
             entry.bytes = replacement;
             entry.version = entry.version.wrapping_add(1);
         }
-        // Growth must discard negative EOF cache entries too; otherwise newly
-        // present storage could remain permanently reported as outside backing.
+
+        // 拡張時にも古い終端以降のキャッシュを破棄する。新たに確保した範囲を裏付けなしと誤判定し続けるのを防ぐ。
         let keep_below = if self.plan.length < self.old_length {
             self.plan.capacity
         } else {
@@ -320,6 +335,7 @@ impl PreparedExtent {
         cache.retain(|entry| {
             entry.key.object != self.object || entry.key.page_index < keep_below / PAGE_BYTES as u64
         });
+
         bump_cache_mutation_epoch(self.object);
         self.published = true;
         Ok(())

@@ -1,9 +1,9 @@
-//! Owned syscall input, prepared before any destructive image transition.
+//! 既存イメージを破棄する前にシステムコール入力の所有権を確保する。
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Prepare text before creating or committing image state. Replacements whose
-/// authorization already owns this text move that ownership instead.
+/// イメージの作成・確定前に文字列を用意する。置換時に認可情報がすでに
+/// 文字列を所有している場合は、その所有権を移す。
 pub(super) fn text(value: &str) -> Result<String, mnu_abi::status::Error> {
     let mut owned = String::new();
     owned

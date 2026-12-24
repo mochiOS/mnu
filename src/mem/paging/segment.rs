@@ -1,4 +1,4 @@
-//! Install bounded runs of complete file pages in an inactive address space.
+//! 非アクティブなアドレス空間にファイルの完全なページをまとめて配置する。
 use super::{
     frame, release_user_frame, PageTable, PageTableFlags as Flags, PhysAddr, Result, COPY_ON_WRITE,
     COW_WRITE_DISABLED, SHARED_USER_FRAMES,
@@ -8,9 +8,8 @@ use crate::mem::frame_refs::CodePage;
 const RUN: usize = 16;
 const PAGE: usize = 4096;
 
-/// The caller has already admitted the segment, validated the source, and
-/// excluded concurrent edits to this inactive root. The first leaf is fresh.
-/// Never include a user overlap, a partial page, or the next leaf table.
+/// 呼び出し側でセグメントの許可と入力検証を済ませ、対象ルートの編集を排他する。
+/// 先頭は空きで、既存のユーザーページ、端数、次の末端表は含めない。
 pub(super) unsafe fn install(
     l1: &mut PageTable,
     first: usize,
@@ -28,60 +27,26 @@ pub(super) unsafe fn install(
     let mut storage = [None; RUN];
     let frames = &mut storage[..count];
     let mut shared = [false; RUN];
-    let mut misses = count;
-    if let Some((key, builtin)) = domain {
-        let mut owners = SHARED_USER_FRAMES.lock();
-        for (i, bytes) in pages.iter().enumerate() {
-            let page = CodePage::new(bytes, key, builtin);
-            frames[i] = owners.reuse_code(&page, |phys, expected| {
-                // SAFETY: keyed candidates are initialized immutable read-only frames.
-                // The owner lock excludes final release and COW promotion.
-                let resident = unsafe { &*((phys + offset) as *const [u8; PAGE]) };
-                resident == expected
-            });
-            if frames[i].is_some() {
-                shared[i] = true;
-                misses -= 1;
-            }
-        }
-    }
 
-    // No ownership lock while allocating or copying. Each populated slot
-    // owns exactly one retained reference or one new, private frame.
+    let misses = match domain {
+        Some(key) => unsafe { reuse_code(pages, frames, &mut shared, offset, key) },
+        None => count,
+    };
+
+    // 確保とコピー中は所有者をロックしない。各スロットが保持するのは
+    // 既存ページの参照か、新しい専用フレームのいずれか一つ。
     if misses != 0 {
-        if let Err(error) = frame::allocate_missing(frames) {
-            for &phys in frames.iter().flatten() {
-                release_user_frame(phys);
-            }
-            return Err(error);
+        unsafe {
+            populate_private(pages, frames, &shared, offset)?;
         }
-        for (i, bytes) in pages.iter().enumerate() {
-            if !shared[i] {
-                let phys = frames[i].unwrap();
-                // SAFETY: this fresh frame is private and disjoint from
-                // the kernel snapshot. Initialize all bytes before exposure.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        (phys + offset) as *mut u8,
-                        PAGE,
-                    );
-                }
-            }
-        }
-        if let Some((key, builtin)) = domain {
-            let mut owners = SHARED_USER_FRAMES.lock();
-            for (i, bytes) in pages.iter().enumerate() {
-                if !shared[i] {
-                    let page = CodePage::new(bytes, key, builtin);
-                    shared[i] = owners.index_code(&page, frames[i].unwrap());
-                }
-            }
+
+        if let Some(key) = domain {
+            index_private(pages, frames, &mut shared, key);
         }
     }
 
-    // Every operation that could fail has finished. Each leaf takes its
-    // reference, including unindexed frames when the weak index is full.
+    // 失敗し得る処理は完了した。弱参照の索引が満杯で登録できなかった
+    // フレームも含め、参照を各末端エントリに渡す。
     for (i, phys) in frames.iter().enumerate() {
         let leaf_flags = if shared[i] {
             flags | COPY_ON_WRITE | COW_WRITE_DISABLED
@@ -91,4 +56,71 @@ pub(super) unsafe fn install(
         l1[first + i].set_addr(PhysAddr::new(phys.unwrap()), leaf_flags);
     }
     Ok(count)
+}
+
+unsafe fn reuse_code(
+    pages: &[[u8; PAGE]],
+    frames: &mut [Option<u64>],
+    shared: &mut [bool],
+    offset: u64,
+    (key, builtin): (&[u8; 32], bool),
+) -> usize {
+    let mut misses = pages.len();
+    let mut owners = SHARED_USER_FRAMES.lock();
+    for (i, bytes) in pages.iter().enumerate() {
+        let page = CodePage::new(bytes, key, builtin);
+        frames[i] = owners.reuse_code(&page, |phys, expected| {
+            // 安全性: 候補は初期化済みで読み取り専用。所有者ロックが
+            // 最後の参照の解放と COW の昇格を防ぐ。
+            let resident = unsafe { &*((phys + offset) as *const [u8; PAGE]) };
+            resident == expected
+        });
+        if frames[i].is_some() {
+            shared[i] = true;
+            misses -= 1;
+        }
+    }
+    misses
+}
+
+unsafe fn populate_private(
+    pages: &[[u8; PAGE]],
+    frames: &mut [Option<u64>],
+    shared: &[bool],
+    offset: u64,
+) -> Result<()> {
+    if let Err(error) = frame::allocate_missing(frames) {
+        for &phys in frames.iter().flatten() {
+            release_user_frame(phys);
+        }
+        return Err(error);
+    }
+    for (i, bytes) in pages.iter().enumerate() {
+        if shared[i] {
+            continue;
+        }
+        let phys = frames[i].unwrap();
+        // 安全性: 新規フレームは非公開で入力と重ならない。
+        // 公開する前に全バイトを初期化する。
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), (phys + offset) as *mut u8, PAGE);
+        }
+    }
+    Ok(())
+}
+
+fn index_private(
+    pages: &[[u8; PAGE]],
+    frames: &[Option<u64>],
+    shared: &mut [bool],
+    (key, builtin): (&[u8; 32], bool),
+) {
+    let mut owners = SHARED_USER_FRAMES.lock();
+    for (i, bytes) in pages.iter().enumerate() {
+        if shared[i] {
+            continue;
+        }
+        let page = CodePage::new(bytes, key, builtin);
+        shared[i] = owners.index_code(&page, frames[i].unwrap());
+    }
 }

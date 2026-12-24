@@ -1,4 +1,4 @@
-//! Retained boot metadata and native CPU startup selection.
+//! 起動情報の保持と CPU 起動方式の選択。
 pub use crate::arch::smp::*;
 use crate::BootInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +14,7 @@ pub fn boot_info() -> Option<&'static BootInfo> {
     if address == 0 {
         None
     } else {
-        // The boot frontend retains its immutable kernel-owned BootInfo.
+        // 起動側がカーネル所有の不変な BootInfo を保持する。
         Some(unsafe { &*(address as *const BootInfo) })
     }
 }

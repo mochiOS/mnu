@@ -15,7 +15,7 @@ pub struct Pic {
 impl Pic {
     /// End of Interrupt信号を送信
     ///
-    /// # Safety
+    /// # 安全条件
     /// 呼び出し側は、PICポートアクセスが現在の実行環境で有効であることを保証する必要がある。
     pub unsafe fn end_of_interrupt(&self) {
         use x86_64::instructions::port::Port;
@@ -57,7 +57,7 @@ pub fn init() {
             core::hint::spin_loop();
         }
 
-        // ICW1: Initialize
+        // ICW1 で初期化
         Port::new(PIC_MASTER.command).write(0x11u8);
         for _ in 0..100 {
             core::hint::spin_loop();
@@ -67,7 +67,7 @@ pub fn init() {
             core::hint::spin_loop();
         }
 
-        // ICW2: Vector offset
+        // ICW2 でベクターのオフセットを指定
         Port::new(PIC_MASTER.data).write(PIC_MASTER.offset);
         for _ in 0..100 {
             core::hint::spin_loop();
@@ -77,17 +77,17 @@ pub fn init() {
             core::hint::spin_loop();
         }
 
-        // ICW3: Cascade
-        Port::new(PIC_MASTER.data).write(4u8); // Slave on IRQ2
+        // ICW3 でカスケード接続を設定
+        Port::new(PIC_MASTER.data).write(4u8); // IRQ2 に従属 PIC を接続
         for _ in 0..100 {
             core::hint::spin_loop();
         }
-        Port::new(PIC_SLAVE.data).write(2u8); // Cascade identity
+        Port::new(PIC_SLAVE.data).write(2u8); // カスケード識別子
         for _ in 0..100 {
             core::hint::spin_loop();
         }
 
-        // ICW4: 8086 mode
+        // ICW4 で 8086 モードに設定
         Port::new(PIC_MASTER.data).write(0x01u8);
         for _ in 0..100 {
             core::hint::spin_loop();
@@ -119,10 +119,10 @@ pub fn init() {
 pub fn send_eoi(interrupt_id: u8) {
     unsafe {
         if interrupt_id >= 40 {
-            // Slave PIC
+            // 従属 PIC
             PIC_SLAVE.end_of_interrupt();
         }
-        // Master PIC
+        // 主 PIC
         PIC_MASTER.end_of_interrupt();
     }
 }

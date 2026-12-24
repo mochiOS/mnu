@@ -1,10 +1,11 @@
-//! Submission/completion bridge for an explicitly installed native executor.
-//! The execution context and wake callbacks belong to the caller. This module
-//! neither spawns threads nor interprets services, paths or compatibility policy.
+//! 明示的に登録した実行担当への処理の投入と完了通知を仲介する。
+//! 実行環境と起床用コールバックは呼び出し側が管理する。
+//! スレッドの作成や、サービス、パス、互換性ポリシーの解釈は行わない。
+
 use super::owned_work::{Completion, Prepared, Queue};
 use crate::interrupt::spinlock::SpinLock;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use mnu_abi::status::Error;
 
 const MAX_WAITERS: usize = crate::task::ThreadQueue::MAX_THREADS;
@@ -15,15 +16,13 @@ struct ResultState {
     waiters: SpinLock<[Option<(u64, usize)>; MAX_WAITERS]>,
 }
 
-/// Pending and a terminal failure with value zero are distinct. The status is
-/// retained independently of the submitted payload and needs no allocation to
-/// publish or read. Cloning this receipt grants no resource or queue authority.
+/// 未完了と値がゼロの失敗を区別する。状態をペイロードとは独立して保持し、公開や読み取りで
+/// メモリを確保しない。受領票を複製しても資源やキューへの権限は得られない。
 #[derive(Clone)]
 pub struct Receipt(Arc<ResultState>);
 
-/// A subscription owns only a result reference, never execution authority.
-/// Duplicate registrations by a thread are reference counted so removing one
-/// wait item cannot remove another item's wakeup registration.
+/// 購読が持つのは結果への参照だけで、実行権限はない。
+/// 同一スレッドの重複登録は参照数で管理し、一つの待機項目を取り除いても他の起床登録を残す。
 pub(crate) struct Subscription {
     receipt: Receipt,
     slot: usize,
@@ -32,11 +31,12 @@ pub(crate) struct Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         let mut waiters = self.receipt.0.waiters.lock();
-        if let Some((_, count)) = &mut waiters[self.slot] {
-            *count -= 1;
-            if *count == 0 {
-                waiters[self.slot] = None;
-            }
+        let Some((_, count)) = &mut waiters[self.slot] else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            waiters[self.slot] = None;
         }
     }
 }
@@ -59,10 +59,9 @@ impl Receipt {
         count
     }
 
-    /// The caller must recheck readiness before sleeping and use the native
-    /// latched wake/sleep protocol. Registration and terminal publication share
-    /// exclusion; a racing completion either wakes this thread or is observed
-    /// here. No allocation is required after accepting the operation.
+    /// 呼び出し側は休眠前に状態を再確認し、起床通知を保持する待機手順を使う。
+    /// 登録と終了状態の公開は同じロックで保護する。完了と競合しても起床通知を受けるか、ここで完了を確認できる。
+    /// 処理を受理した後のメモリ確保は不要。
     pub(crate) fn subscribe(&self, thread: u64) -> Result<Option<Subscription>, Error> {
         if thread == 0 {
             return Err(Error::InvalidArgument);
@@ -119,13 +118,14 @@ struct Job<T> {
     receipt: Receipt,
 }
 
-/// Own all submission storage before entering a publication transaction.
+/// 公開処理に入る前に、投入に必要な領域をすべて確保する。
 pub(crate) struct Submission<T>(Prepared<Job<T>>);
 
 impl<T> Submission<T> {
     pub(crate) fn receipt(&self) -> Receipt {
         self.0.value().receipt.clone()
     }
+
     pub(crate) fn into_value(self) -> T {
         self.0.into_value().value
     }
@@ -144,8 +144,8 @@ impl<T, const N: usize> Executor<T, N> {
         }
     }
 
-    /// Internal bootstrap only: the caller must first create a persistent,
-    /// schedulable worker. No user-provided identity is authenticated here.
+    /// 内部の初期化専用。呼び出し側が事前に常駐の実行可能なワーカーを作成する。
+    /// ユーザーが提供する識別情報の認証はここでは行わない。
     pub(crate) fn install_worker(&self, worker: u64) -> Result<(), Error> {
         if worker == 0 {
             return Err(Error::InvalidArgument);
@@ -156,8 +156,8 @@ impl<T, const N: usize> Executor<T, N> {
             .map_err(|_| Error::AlreadyExists)
     }
 
-    /// The wake callback runs after publication and outside queue exclusion.
-    /// All rejected submissions return the original value to its owner.
+    /// 起床用コールバックは公開後にキューのロック外で実行する。
+    /// 投入を拒否した場合は元の値を所有者に返す。
     pub(crate) fn submit(&self, value: T, wake: impl FnOnce(u64)) -> Result<Receipt, (Error, T)> {
         if self.worker.load(Ordering::Acquire) == 0 {
             return Err((Error::NotReady, value));
@@ -192,8 +192,8 @@ impl<T, const N: usize> Executor<T, N> {
         Ok(Submission(prepared))
     }
 
-    /// Publication only: no allocation, destruction or wake callback. The
-    /// caller wakes the returned worker after its outer transaction unlocks.
+    /// 公開だけを行い、メモリ確保、破棄、起床通知は行わない。
+    /// 呼び出し側は外側の処理のロックを解放してから、返されたワーカーを起こす。
     pub(crate) fn admit(&self, submission: Submission<T>) -> Result<u64, (Error, Submission<T>)> {
         let worker = self.worker.load(Ordering::Acquire);
         if worker == 0 {
@@ -206,8 +206,8 @@ impl<T, const N: usize> Executor<T, N> {
         }
     }
 
-    /// Called by the installed execution context, not by a syscall caller.
-    /// The worker must use a latched wake/sleep protocol around an empty poll.
+    /// 登録した実行環境から呼び出す。システムコールの呼び出し元からは使わない。
+    /// ワーカーはキューが空でも起床通知を取りこぼさない待機手順を使う。
     pub(crate) fn run_one(
         &self,
         execute: impl FnOnce(&T) -> Result<(), u64>,
@@ -221,15 +221,13 @@ impl<T, const N: usize> Executor<T, N> {
         let retired = match completion {
             Ok(Completion::Retired(retired)) => retired,
             Ok(Completion::Failed { error, claim }) => {
-                // The worker has observed the terminal failure. Keep its
-                // receipt alive while retiring the payload; publish once,
-                // after cleanup, just as for a successful operation.
+                // ワーカーが最終的な失敗を確認した。ペイロードを破棄する間も受領票を保持し、
+                // 成功時と同様に解放後に一度だけ結果を公開する。
                 debug_assert_eq!(result, Err(error));
                 let acknowledged = self.pending.lock().acknowledge_failure(claim);
-                match acknowledged {
-                    Ok((_, retired)) => retired,
-                    Err(_) => unreachable!("executor owns its claim"),
-                }
+                acknowledged
+                    .unwrap_or_else(|_| unreachable!("executor owns its claim"))
+                    .1
             }
             Err(_) => unreachable!("executor owns its running claim"),
         };

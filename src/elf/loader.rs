@@ -65,10 +65,10 @@ pub const PT_LOAD: u32 = 1;
 
 /// ELFヘッダをパースする
 ///
-/// ## Arguments
+/// ## 引数
 /// - `data`: ELFファイルのバイト列
 ///
-/// ## Returns
+/// ## 戻り値
 /// ELFヘッダの構造体。パースに失敗した場合はNone
 pub fn parse_elf_header(data: &[u8]) -> Option<Elf64Ehdr> {
     if data.len() < 64 {
@@ -88,8 +88,7 @@ pub fn parse_elf_header(data: &[u8]) -> Option<Elf64Ehdr> {
     let e_type = u16::from_le_bytes(data[16..18].try_into().ok()?);
     let e_machine = u16::from_le_bytes(data[18..20].try_into().ok()?);
 
-    // Reject foreign-CPU images rather than interpreting their entry state as
-    // native code. This check is independent of executable authorization.
+    // 実行権限の判定とは別に、異なる CPU 向けのイメージを実行状態の解釈前に拒否する。
     if e_machine != mnu_abi::NATIVE_ELF_MACHINE {
         return None;
     }
@@ -126,11 +125,11 @@ pub fn parse_elf_header(data: &[u8]) -> Option<Elf64Ehdr> {
 
 /// プログラムヘッダをパースする
 ///
-/// ## Arguments
+/// ## 引数
 /// - `data`: ELFファイルのバイト列
 /// - `offset`: プログラムヘッダの開始オフセット
 ///
-/// ## Returns
+/// ## 戻り値
 /// プログラムヘッダの構造体。パースに失敗した場合はNone
 pub fn parse_phdr(data: &[u8], offset: usize) -> Option<Elf64Phdr> {
     if data.len() < offset + 56 {
@@ -160,10 +159,10 @@ pub fn parse_phdr(data: &[u8], offset: usize) -> Option<Elf64Phdr> {
 
 /// ロード可能セグメントのリストを取得する
 ///
-/// ## Arguments
+/// ## 引数
 /// - `data`: ELFファイルのバイト列
 ///
-/// ## Returns
+/// ## 戻り値
 /// セグメントのベクタ。各セグメントは (仮想アドレス, メモリサイズ, ファイルサイズ, オフセット, フラグ) のタプル。
 pub type LoadableSegment = (u64, u64, u64, u64, u32);
 
@@ -187,10 +186,10 @@ pub fn list_loadable_segments(data: &[u8]) -> Option<Vec<LoadableSegment>> {
 
 /// エントリポイントの仮想アドレスを取得する
 ///
-/// ## Arguments
+/// ## 引数
 /// - `data`: ELFファイルのバイト列
 ///
-/// ## Returns
+/// ## 戻り値
 /// エントリポイントの仮想アドレス。パースに失敗した場合はNone
 pub fn entry_point(data: &[u8]) -> Option<u64> {
     let eh = parse_elf_header(data)?;

@@ -60,7 +60,7 @@ pub use thread::{
 };
 pub use usermode::{jump_to_usermode, resume_usermode};
 
-/// Native execution identity, independent of syscall validation.
+/// システムコールの検証とは独立した実行主体の識別情報。
 pub(crate) fn current_process_id() -> Option<ProcessId> {
     current_thread_id().and_then(|id| with_thread(id, |thread| thread.process_id()))
 }

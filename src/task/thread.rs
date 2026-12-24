@@ -1,13 +1,15 @@
-pub use crate::cpu::context::{SyscallUserContext, UserUpcallContext};
-use crate::interrupt::spinlock::SpinLock;
-use core::sync::atomic::{AtomicU64, Ordering};
-use crate::arch::memory::VirtAddr;
-
 use super::context::Context;
 use super::ids::{ProcessId, ThreadId, ThreadState};
-mod stack_image;
-pub(crate) use stack_image::prepare_kernel_stack_user_table;
-pub use stack_image::PreparedKernelStack;
+pub use crate::cpu::context::{SyscallUserContext, UserUpcallContext};
+use crate::interrupt::spinlock::SpinLock;
+
+mod stack;
+pub use stack::{
+    allocate_kernel_stack, free_kernel_stack, kernel_stack_high_water_bytes,
+    kernel_stack_table_in_use, reclaim_current_cpu_kernel_stack, retire_current_kernel_stack,
+    PreparedKernelStack,
+};
+pub(crate) use stack::{allocate_kernel_stack_in_table, prepare_kernel_stack_user_table};
 
 const THREAD_UPCALL_QUEUE_CAPACITY: usize = 16;
 
@@ -188,8 +190,8 @@ impl ThreadUpcallState {
         context: UserUpcallContext,
         bytes: [u8; 512],
     ) -> Result<(), ThreadUpcallError> {
-        // An independent continuation must never discard a live delivery or
-        // authorize returning through somebody else's one-shot token.
+        // 独立した実行再開時に、配送中の通知を破棄したり、
+        // 別の通知の使い切りトークンで復帰を許したりしない。
         if self.active_token != 0 || self.restore_pending {
             return Err(ThreadUpcallError::Active);
         }
@@ -215,6 +217,70 @@ extern "C" fn thread_exit_handler() -> ! {
     crate::task::exit_current_task(0)
 }
 
+// ユーザーモードへジャンプするトランポリン関数を設定
+extern "C" fn usermode_entry_trampoline() -> ! {
+    // 初回実行時にスレッド固有のエントリーポイントとスタックを使う。
+    let Some(tid) = current_thread_id() else {
+        crate::warn!("usermode_entry_trampoline: No current thread");
+        crate::audit::log(
+            crate::audit::AuditEventKind::Fault,
+            "usermode_entry_trampoline without current thread",
+        );
+        crate::task::exit_current_task(mnu_abi::status::Error::NotReady.into_raw());
+    };
+
+    let Some((entry, stack)) =
+        with_thread(tid, |thread| (thread.user_entry(), thread.user_stack()))
+    else {
+        crate::warn!("usermode_entry_trampoline: Thread not found");
+        crate::audit::log(
+            crate::audit::AuditEventKind::Fault,
+            "usermode_entry_trampoline missing thread metadata",
+        );
+        crate::task::exit_current_task(mnu_abi::status::Error::NotFound.into_raw());
+    };
+
+    crate::debug!(
+        "Jumping to usermode: entry={:#x}, stack={:#x}",
+        entry,
+        stack
+    );
+    unsafe {
+        let arg0 = with_thread(tid, |thread| thread.user_arg0()).unwrap_or(0);
+        crate::task::jump_to_usermode(entry, stack, arg0);
+    }
+}
+
+extern "C" fn user_resume_trampoline() -> ! {
+    let Some(tid) = current_thread_id() else {
+        crate::warn!("user_resume_trampoline: No current thread");
+        crate::audit::log(
+            crate::audit::AuditEventKind::Fault,
+            "user_resume_trampoline without current thread",
+        );
+        crate::task::exit_current_task(mnu_abi::status::Error::NotReady.into_raw());
+    };
+
+    let Some((user_context, rax, fs_base)) = with_thread(tid, |thread| {
+        (
+            thread.syscall_user_context(),
+            thread.user_resume_rax,
+            thread.fs_base(),
+        )
+    }) else {
+        crate::warn!("user_resume_trampoline: Thread not found");
+        crate::audit::log(
+            crate::audit::AuditEventKind::Fault,
+            "user_resume_trampoline missing thread metadata",
+        );
+        crate::task::exit_current_task(mnu_abi::status::Error::NotFound.into_raw());
+    };
+
+    unsafe {
+        crate::task::usermode::resume_usermode(user_context, rax, fs_base);
+    }
+}
+
 /// スレッド構造体
 ///
 /// プロセス内で実行される軽量な実行単位。
@@ -224,7 +290,7 @@ pub struct Thread {
     id: ThreadId,
     /// 所属するプロセスID
     process_id: ProcessId,
-    /// Shared native execution accounting; no process-table lock on timer ticks.
+    /// プロセス表をロックせずにタイマー割り込みで更新できる共有の実行統計。
     process_object: Option<alloc::sync::Arc<super::process::ProcessObject>>,
     /// スレッド名 (固定長バッファ)
     name: [u8; 32],
@@ -232,13 +298,13 @@ pub struct Thread {
     name_len: usize,
     /// 現在の状態
     state: ThreadState,
-    /// Excludes this thread from scheduling without changing its wait state.
+    /// 待機状態を変えずにスケジュール対象から外す。
     scheduling_suspended: bool,
-    /// Temporary VM-image capture hold, independent of lifecycle suspension.
+    /// プロセスの一時停止とは独立した、仮想メモリのイメージ取得中の実行保留。
     image_held: bool,
-    /// Only the per-CPU idle loop may run when no ordinary work is ready.
+    /// 通常の実行可能な処理がないときは CPU ごとのアイドルループだけを実行する。
     idle: bool,
-    /// Preferred CPU for dispatch and wakeups.
+    /// 実行と起床通知で優先する CPU。
     cpu_affinity: Option<usize>,
     cpu_pinned: bool,
     user_preempted: bool,
@@ -269,7 +335,7 @@ pub struct Thread {
     /// IPC受信などで眠る前に起床要求が来たことを示すフラグ
     pending_wakeup: bool,
     /// 低遅延IPCの待機/受信状態
-    /// Image-scoped IPC identity, independent of native thread/slot lifetime.
+    /// スレッドやスロットの寿命とは独立した、イメージごとの IPC 識別情報。
     ipc_generation: u64,
     upcall: ThreadUpcallState,
     /// 直近の対話的な待機/起床の傾向
@@ -283,347 +349,13 @@ pub struct Thread {
     wakeup_started_cycles: u64,
 }
 
-const KSTACK_SLOT_BYTES: usize = 4096 * 16;
-const KSTACK_PAGE_BYTES: usize = 4096;
-const KSTACK_GUARD_BYTES: usize = KSTACK_PAGE_BYTES;
-const KSTACK_SLOT_STRIDE: usize = KSTACK_GUARD_BYTES + KSTACK_SLOT_BYTES;
-const KSTACK_SLOT_COUNT: usize = ThreadQueue::MAX_THREADS;
-const KSTACK_POOL_SIZE: usize = KSTACK_SLOT_STRIDE * KSTACK_SLOT_COUNT;
-const KSTACK_ARENA_BASE: u64 = 0xffff_9000_0000_0000;
-const KSTACK_SLOT_RESERVED: u8 = u8::MAX;
-
-// One bit per runnable slot. Per-process thread quotas are independent.
+// 実行可能なスロットごとに 1 ビットを使う。プロセスごとのスレッド上限とは独立している。
 type ReadyBitmap = u128;
-
-#[derive(Clone, Copy)]
-struct KernelStackSlot {
-    user_page_table: u64,
-    requested_bytes: u32,
-    mapped_pages: u8,
-    sampled: bool,
-}
-
-impl KernelStackSlot {
-    const EMPTY: Self = Self {
-        user_page_table: 0,
-        requested_bytes: 0,
-        mapped_pages: 0,
-        sampled: false,
-    };
-}
-
-static KSTACK_SLOTS: SpinLock<[KernelStackSlot; KSTACK_SLOT_COUNT]> =
-    SpinLock::new([KernelStackSlot::EMPTY; KSTACK_SLOT_COUNT]);
-#[cfg(feature = "performance-instrumentation")]
-static KSTACK_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
-static RETIRED_KERNEL_STACKS: [AtomicU64; crate::percpu::MAX_CPUS] =
-    [const { AtomicU64::new(0) }; crate::percpu::MAX_CPUS];
-
-/// 現在のCPUがまだ使用しているstackを、次のstackへ切り替わるまで保持します。
-pub fn retire_current_kernel_stack(base: u64) {
-    if base == 0 {
-        return;
-    }
-    // このスレッドはユーザー空間へ戻らない。プロセスのページテーブルが
-    // zombie回収で先に破棄されても、退役待ちstackがそれを参照しないようにする。
-    if !detach_kernel_stack_user_table(base) {
-        if let Some(slot_index) = stack_slot_index(base) {
-            KSTACK_SLOTS.lock()[slot_index].mapped_pages = KSTACK_SLOT_RESERVED;
-        }
-        crate::audit::log(
-            crate::audit::AuditEventKind::Quarantine,
-            "kernel stack user mapping detach failed",
-        );
-        return;
-    }
-    let retired = &RETIRED_KERNEL_STACKS[crate::percpu::current_cpu_id()];
-    let previous = retired.swap(base, Ordering::AcqRel);
-    if previous != 0 {
-        free_kernel_stack(previous);
-    }
-}
-
-pub fn kernel_stack_table_in_use(table: u64) -> bool {
-    table != 0
-        && KSTACK_SLOTS
-            .lock()
-            .iter()
-            .any(|slot| slot.user_page_table == table && slot.mapped_pages != 0)
-}
-
-pub fn kernel_stack_high_water_bytes() -> u32 {
-    #[cfg(feature = "performance-instrumentation")]
-    {
-        return KSTACK_HIGH_WATER
-            .load(Ordering::Relaxed)
-            .min(u64::from(u32::MAX)) as u32;
-    }
-    #[cfg(not(feature = "performance-instrumentation"))]
-    0
-}
-
-#[cfg(feature = "performance-instrumentation")]
-fn sample_kernel_stack(slot_index: usize, base: u64) {
-    const UNUSED: u8 = 0xa5;
-    let requested_bytes = {
-        let mut slots = KSTACK_SLOTS.lock();
-        let slot = &mut slots[slot_index];
-        if slot.sampled || slot.requested_bytes == 0 {
-            return;
-        }
-        slot.sampled = true;
-        slot.requested_bytes as usize
-    };
-    let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, requested_bytes) };
-    let untouched = bytes.iter().take_while(|byte| **byte == UNUSED).count();
-    let used = requested_bytes.saturating_sub(untouched) as u64;
-    let previous = KSTACK_HIGH_WATER.fetch_max(used, Ordering::Relaxed);
-    if used > previous {
-        crate::info!(
-            "kernel stack high-water: used={} allocated={}",
-            used,
-            requested_bytes
-        );
-    }
-}
-
-#[cfg(not(feature = "performance-instrumentation"))]
-#[inline]
-fn sample_kernel_stack(_slot_index: usize, _base: u64) {}
-
-/// 前回のcontext switchより前に退役したstackを回収します。
-pub fn reclaim_current_cpu_kernel_stack() {
-    let retired = &RETIRED_KERNEL_STACKS[crate::percpu::current_cpu_id()];
-    let base = retired.swap(0, Ordering::AcqRel);
-    if base != 0 {
-        free_kernel_stack(base);
-    }
-}
-
-fn stack_base_for_slot(slot_index: usize) -> u64 {
-    KSTACK_ARENA_BASE + (slot_index * KSTACK_SLOT_STRIDE + KSTACK_GUARD_BYTES) as u64
-}
-
-fn stack_slot_index(base: u64) -> Option<usize> {
-    let guard = base.checked_sub(KSTACK_GUARD_BYTES as u64)?;
-    let offset = guard.checked_sub(KSTACK_ARENA_BASE)? as usize;
-    if offset >= KSTACK_POOL_SIZE || offset % KSTACK_SLOT_STRIDE != 0 {
-        return None;
-    }
-    Some(offset / KSTACK_SLOT_STRIDE)
-}
-
-fn unmap_stack_from_table(table: u64, base: u64, page_count: usize) -> bool {
-    let mut success = true;
-    for page_index in 0..page_count {
-        let address = base + (page_index * KSTACK_PAGE_BYTES) as u64;
-        let Some(physical) = crate::mem::paging::translate_addr(VirtAddr::new(address)) else {
-            return false;
-        };
-        success &= crate::mem::paging::unmap_private_page_in_table(
-            table,
-            address,
-            physical.as_u64() & !0xfff,
-        )
-        .unwrap_or(false);
-    }
-    success
-}
-
-fn release_stack_pages(base: u64, page_count: usize, user_page_table: u64) -> bool {
-    use crate::arch::memory::paging::{Page, Size4KiB};
-
-    if user_page_table != 0 && !unmap_stack_from_table(user_page_table, base, page_count) {
-        return false;
-    }
-    let mut success = true;
-    for page_index in 0..page_count {
-        let address = base + (page_index * KSTACK_PAGE_BYTES) as u64;
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
-        match crate::mem::paging::unmap_kernel_page(page) {
-            Ok(Some(frame)) => {
-                if crate::mem::frame::deallocate_frame(frame).is_err() {
-                    success = false;
-                }
-            }
-            _ => success = false,
-        }
-    }
-    success
-}
-
-unsafe fn map_stack_page_in_user_table(table: u64, address: u64, physical: u64) -> bool {
-    table == 0
-        || (crate::mem::paging::translate_addr_in_table(table, VirtAddr::new(address)).is_none()
-            && crate::mem::paging::map_page_in_table(table, address, physical, true, false).is_ok())
-}
-
-fn detach_kernel_stack_user_table(base: u64) -> bool {
-    let slot_index = match stack_slot_index(base) {
-        Some(index) => index,
-        None => return true,
-    };
-    sample_kernel_stack(slot_index, base);
-    let (user_page_table, requested_bytes, page_count, sampled) = {
-        let mut slots = KSTACK_SLOTS.lock();
-        let slot = &mut slots[slot_index];
-        if slot.mapped_pages == 0 || slot.mapped_pages == KSTACK_SLOT_RESERVED {
-            return false;
-        }
-        if slot.user_page_table == 0 {
-            return true;
-        }
-        let state = (
-            slot.user_page_table,
-            slot.requested_bytes,
-            slot.mapped_pages as usize,
-            slot.sampled,
-        );
-        slot.mapped_pages = KSTACK_SLOT_RESERVED;
-        state
-    };
-    if !unmap_stack_from_table(user_page_table, base, page_count) {
-        KSTACK_SLOTS.lock()[slot_index] = KernelStackSlot {
-            user_page_table,
-            requested_bytes,
-            mapped_pages: page_count as u8,
-            sampled,
-        };
-        return false;
-    }
-    KSTACK_SLOTS.lock()[slot_index] = KernelStackSlot {
-        user_page_table: 0,
-        requested_bytes,
-        mapped_pages: page_count as u8,
-        sampled,
-    };
-    true
-}
-
-pub fn allocate_kernel_stack(size: usize) -> Option<u64> {
-    // SAFETY: zero requests no userspace-root alias.
-    unsafe { allocate_kernel_stack_in_table(size, 0) }
-}
-
-/// # Safety
-/// Retain the supplied root and exclude hierarchy writers until this returns.
-pub(crate) unsafe fn allocate_kernel_stack_in_table(
-    size: usize,
-    user_page_table: u64,
-) -> Option<u64> {
-    use crate::arch::memory::paging::{Page, PageTableFlags, Size4KiB};
-
-    reclaim_current_cpu_kernel_stack();
-    if size == 0 || size > KSTACK_SLOT_BYTES {
-        return None;
-    }
-    let (slot_index, base) = {
-        let mut slots = KSTACK_SLOTS.lock();
-        let slot_index = slots.iter().position(|slot| slot.mapped_pages == 0)?;
-        slots[slot_index] = KernelStackSlot {
-            user_page_table,
-            requested_bytes: size as u32,
-            mapped_pages: KSTACK_SLOT_RESERVED,
-            sampled: false,
-        };
-        (slot_index, stack_base_for_slot(slot_index))
-    };
-
-    let page_count = size.div_ceil(KSTACK_PAGE_BYTES);
-    let guard = base - KSTACK_GUARD_BYTES as u64;
-    let slot_is_unmapped = crate::mem::paging::translate_addr(VirtAddr::new(guard)).is_none()
-        && (0..page_count).all(|page_index| {
-            let address = base + (page_index * KSTACK_PAGE_BYTES) as u64;
-            crate::mem::paging::translate_addr(VirtAddr::new(address)).is_none()
-        });
-    if !slot_is_unmapped {
-        KSTACK_SLOTS.lock()[slot_index] = KernelStackSlot::EMPTY;
-        return None;
-    }
-    let phys_offset = match crate::mem::paging::physical_memory_offset() {
-        Some(offset) => offset,
-        None => {
-            KSTACK_SLOTS.lock()[slot_index] = KernelStackSlot::EMPTY;
-            return None;
-        }
-    };
-    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-    let mut mapped_pages = 0usize;
-    while mapped_pages < page_count {
-        let frame = match crate::mem::frame::allocate_frame() {
-            Ok(frame) => frame,
-            Err(_) => break,
-        };
-        unsafe {
-            core::ptr::write_bytes(
-                (frame.start_address().as_u64() + phys_offset) as *mut u8,
-                if cfg!(feature = "performance-instrumentation") {
-                    0xa5
-                } else {
-                    0
-                },
-                KSTACK_PAGE_BYTES,
-            );
-        }
-        let address = base + (mapped_pages * KSTACK_PAGE_BYTES) as u64;
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
-        if crate::mem::paging::map_page(page, frame, flags).is_err()
-            || !map_stack_page_in_user_table(
-                user_page_table,
-                address,
-                frame.start_address().as_u64(),
-            )
-        {
-            let _ = crate::mem::paging::unmap_kernel_page(page);
-            let _ = crate::mem::frame::deallocate_frame(frame);
-            break;
-        }
-        mapped_pages += 1;
-    }
-
-    if mapped_pages != page_count {
-        let _ = release_stack_pages(base, mapped_pages, user_page_table);
-        KSTACK_SLOTS.lock()[slot_index] = KernelStackSlot::EMPTY;
-        return None;
-    }
-    KSTACK_SLOTS.lock()[slot_index].mapped_pages = page_count as u8;
-    Some(base)
-}
-
-pub fn free_kernel_stack(base: u64) {
-    let slot_index = match stack_slot_index(base) {
-        Some(index) => index,
-        None => return,
-    };
-    sample_kernel_stack(slot_index, base);
-    let (page_count, user_page_table) = {
-        let mut slots = KSTACK_SLOTS.lock();
-        let slot = &mut slots[slot_index];
-        if slot.mapped_pages == 0 || slot.mapped_pages == KSTACK_SLOT_RESERVED {
-            crate::audit::log(
-                crate::audit::AuditEventKind::Quarantine,
-                "kernel stack double free detected",
-            );
-            return;
-        }
-        let state = (slot.mapped_pages as usize, slot.user_page_table);
-        slot.mapped_pages = KSTACK_SLOT_RESERVED;
-        state
-    };
-    if release_stack_pages(base, page_count, user_page_table) {
-        KSTACK_SLOTS.lock()[slot_index] = KernelStackSlot::EMPTY;
-    } else {
-        crate::audit::log(
-            crate::audit::AuditEventKind::Quarantine,
-            "kernel stack page release failed",
-        );
-    }
-}
 
 impl Thread {
     /// 新しいスレッドを作成
     ///
-    /// # Arguments
+    /// # 引数
     /// * `process_id` - 所属するプロセスID
     /// * `name` - スレッド名
     /// * `entry_point` - スレッドのエントリーポイント関数
@@ -642,8 +374,8 @@ impl Thread {
         name_buf[..len].copy_from_slice(&bytes[..len]);
 
         let stack_top = (kernel_stack + kernel_stack_size as u64) & !0xF;
-        // SAFETY: The caller supplies an exclusively owned kernel stack and
-        // both function addresses are kernel entry points.
+        // 安全性：呼び出し側が専有するカーネルスタックを渡しており、
+        // 二つの関数アドレスはいずれもカーネルのエントリーポイント。
         let context = unsafe {
             Context::for_kernel_entry(
                 entry_point as usize as u64,
@@ -701,7 +433,7 @@ impl Thread {
 
     /// 新しいユーザーモードスレッドを作成
     ///
-    /// # Arguments
+    /// # 引数
     /// * `process_id` - 所属するプロセスID
     /// * `name` - スレッド名
     /// * `user_entry` - ユーザーモードのエントリーポイント
@@ -725,47 +457,8 @@ impl Thread {
         // カーネルスタックを設定（ユーザーモードからシステムコール時に使用）
         let stack_top = (kernel_stack + kernel_stack_size as u64) & !0xF;
 
-        // ユーザーモードへジャンプするトランポリン関数を設定
-        extern "C" fn usermode_entry_trampoline() -> ! {
-            // この関数は各スレッドが最初に実行される
-            // スレッド固有のuser_entryとuser_stackを取得してジャンプする
-            let tid = match current_thread_id() {
-                Some(t) => t,
-                None => {
-                    crate::warn!("usermode_entry_trampoline: No current thread");
-                    crate::audit::log(
-                        crate::audit::AuditEventKind::Fault,
-                        "usermode_entry_trampoline without current thread",
-                    );
-                    crate::task::exit_current_task(mnu_abi::status::Error::NotReady.into_raw());
-                }
-            };
-            let (entry, stack) =
-                match with_thread(tid, |thread| (thread.user_entry(), thread.user_stack())) {
-                    Some(v) => v,
-                    None => {
-                        crate::warn!("usermode_entry_trampoline: Thread not found");
-                        crate::audit::log(
-                            crate::audit::AuditEventKind::Fault,
-                            "usermode_entry_trampoline missing thread metadata",
-                        );
-                        crate::task::exit_current_task(mnu_abi::status::Error::NotFound.into_raw());
-                    }
-                };
-
-            crate::debug!(
-                "Jumping to usermode: entry={:#x}, stack={:#x}",
-                entry,
-                stack
-            );
-            unsafe {
-                let arg0 = with_thread(tid, |thread| thread.user_arg0()).unwrap_or(0);
-                crate::task::jump_to_usermode(entry, stack, arg0);
-            }
-        }
-
-        // Reach the trampoline before an interrupt can observe a partial user
-        // transition. The architecture's user-return path enables interrupts.
+        // ユーザー空間への移行途中に割り込みが入らないよう、トランポリンまで進む。
+        // 割り込みはアーキテクチャ固有のユーザー復帰処理で有効にする。
         let context = unsafe {
             Context::for_kernel_entry(
                 usermode_entry_trampoline as *const () as u64,
@@ -856,40 +549,6 @@ impl Thread {
         kernel_stack_size: usize,
     ) -> Self {
         let stack_top = (kernel_stack + kernel_stack_size as u64) & !0xF;
-        extern "C" fn user_resume_trampoline() -> ! {
-            let tid = match current_thread_id() {
-                Some(t) => t,
-                None => {
-                    crate::warn!("user_resume_trampoline: No current thread");
-                    crate::audit::log(
-                        crate::audit::AuditEventKind::Fault,
-                        "user_resume_trampoline without current thread",
-                    );
-                    crate::task::exit_current_task(mnu_abi::status::Error::NotReady.into_raw());
-                }
-            };
-            let (user_context, rax, fs_base) = match with_thread(tid, |thread| {
-                (
-                    thread.syscall_user_context(),
-                    thread.user_resume_rax,
-                    thread.fs_base(),
-                )
-            }) {
-                Some(v) => v,
-                None => {
-                    crate::warn!("user_resume_trampoline: Thread not found");
-                    crate::audit::log(
-                        crate::audit::AuditEventKind::Fault,
-                        "user_resume_trampoline missing thread metadata",
-                    );
-                    crate::task::exit_current_task(mnu_abi::status::Error::NotFound.into_raw());
-                }
-            };
-            unsafe {
-                crate::task::usermode::resume_usermode(user_context, rax, fs_base);
-            }
-        }
-
         let context = unsafe {
             Context::for_kernel_entry(
                 user_resume_trampoline as *const () as u64,
@@ -1010,9 +669,8 @@ impl Thread {
         Ok(())
     }
 
-    /// Image-local addresses, queued payloads and saved return contexts cannot
-    /// survive replacement of the user address space. Keep token sequencing so
-    /// a stale token cannot authorize a return in the new image.
+    /// ユーザー空間を置き換える際は、イメージ固有のアドレス、待機中の通知、保存した復帰情報を破棄する。
+    /// 古いトークンで新しいイメージに復帰できないよう、トークンの連番は維持する。
     pub fn clear_upcall_for_image_replace(&mut self) {
         self.upcall = ThreadUpcallState {
             next_token: self.upcall.next_token,
@@ -1024,7 +682,7 @@ impl Thread {
         self.upcall.enqueue(payload)
     }
 
-    /// Whether returning to user mode can dispatch a queued generic upcall.
+    /// ユーザーモードへの復帰時に待機中の汎用アップコールを配送できるか判定する。
     pub fn has_deliverable_upcall(&self) -> bool {
         self.upcall.entry != 0
             && self.upcall.stack_top != 0
@@ -1218,37 +876,6 @@ impl Thread {
         self.kernel_stack
     }
 
-    pub fn is_kernel_stack_guard_intact(&self) -> bool {
-        use crate::arch::memory::paging::mapper::TranslateError;
-        use crate::arch::memory::paging::Mapper;
-        use crate::arch::memory::paging::{Page, Size4KiB};
-
-        let pool_start = KSTACK_ARENA_BASE;
-        let pool_end = KSTACK_ARENA_BASE + KSTACK_POOL_SIZE as u64;
-        let stack_end = match self.kernel_stack.checked_add(self.kernel_stack_size as u64) {
-            Some(v) => v,
-            None => return false,
-        };
-        let pooled_stack = self.kernel_stack >= pool_start + KSTACK_GUARD_BYTES as u64
-            && stack_end <= pool_end
-            && self.kernel_stack >= KSTACK_GUARD_BYTES as u64;
-        if !pooled_stack {
-            return true;
-        }
-        let guard_start = self.kernel_stack - KSTACK_GUARD_BYTES as u64;
-        let guard_page = Page::<Size4KiB>::containing_address(VirtAddr::new(guard_start));
-        let mut page_table_lock = crate::mem::paging::PAGE_TABLE.lock();
-        let Some(page_table) = page_table_lock.as_mut() else {
-            return true;
-        };
-        match page_table.translate_page(guard_page) {
-            Ok(_) => false,
-            Err(TranslateError::PageNotMapped) => true,
-            Err(TranslateError::ParentEntryHugePage) => false,
-            Err(_) => false,
-        }
-    }
-
     /// カーネルスタックのベースアドレス（フリーリスト返却用）
     pub fn kernel_stack_base(&self) -> u64 {
         self.kernel_stack
@@ -1302,7 +929,7 @@ impl ThreadQueue {
 
     /// スレッドを追加
     ///
-    /// # Returns
+    /// # 戻り値
     /// 成功時はスレッドIDを返す。キューが満杯の場合はNone
     pub fn push(&mut self, mut thread: Thread) -> Option<ThreadId> {
         if self.count >= Self::MAX_THREADS {
@@ -1331,27 +958,22 @@ impl ThreadQueue {
         let id = thread.id();
         let is_ready = thread.state() == ThreadState::Ready && !thread.is_scheduling_suspended();
 
-        // 空きスロットを探す
-        for (idx, slot) in self.threads.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(thread);
-                self.slot_generations[idx] = self.slot_generations[idx].wrapping_add(1);
-                if self.slot_generations[idx] == 0 {
-                    self.slot_generations[idx] = 1;
-                }
-                // Ready状態のスレッドをビットマップに登録
-                if is_ready {
-                    self.ready_bitmap |= 1 << idx;
-                }
-                if self.count == 0 {
-                    self.rr_cursor = idx;
-                }
-                self.count += 1;
-                return Some(id);
-            }
-        }
+        let (idx, slot) = self
+            .threads
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.is_none())?;
+        *slot = Some(thread);
+        self.slot_generations[idx] = self.slot_generations[idx].wrapping_add(1).max(1);
 
-        None
+        if is_ready {
+            self.ready_bitmap |= 1 << idx;
+        }
+        if self.count == 0 {
+            self.rr_cursor = idx;
+        }
+        self.count += 1;
+        Some(id)
     }
 
     /// スレッドIDでスレッドを取得
@@ -1404,19 +1026,13 @@ impl ThreadQueue {
 
     /// スレッドを削除
     ///
-    /// # Returns
+    /// # 戻り値
     /// 削除されたスレッドを返す。存在しない場合はNone
     pub fn remove(&mut self, id: ThreadId) -> Option<Thread> {
-        for (idx, slot) in self.threads.iter_mut().enumerate() {
-            if let Some(ref thread) = slot {
-                if thread.id() == id {
-                    self.count -= 1;
-                    self.ready_bitmap &= !(1 << idx);
-                    return slot.take();
-                }
-            }
-        }
-        None
+        let idx = self.slot_index(id)?;
+        self.count -= 1;
+        self.ready_bitmap &= !(1 << idx);
+        self.threads[idx].take()
     }
 
     /// 次に実行すべきスレッドを取得（削除せずに参照を返す）
@@ -1467,36 +1083,29 @@ impl ThreadQueue {
         let start = current_slot
             .map(|slot| (slot + 1) % Self::MAX_THREADS)
             .unwrap_or(self.rr_cursor);
-        // Rotate once to retain round-robin order, skipping all empty slots.
-        let mut ready = self.ready_bitmap.rotate_right(start as u32);
+        // ビット列を一度だけ回転し、ラウンドロビン順を保ったまま空きスロットを飛ばす。
+        let ready = self.ready_bitmap.rotate_right(start as u32);
         let mut idle = None;
         let mut remote: ReadyBitmap = 0;
-        while ready != 0 {
-            let slot = (start + ready.trailing_zeros() as usize) % Self::MAX_THREADS;
-            ready &= ready - 1;
+        for slot in Self::ready_slots(ready, start) {
             let Some(thread) = self.get_slot(slot) else {
                 continue;
             };
-            if thread.cpu_affinity().is_some_and(|owner| owner != cpu) {
-                if thread.can_migrate() {
-                    remote |= 1 << slot;
-                }
-                continue;
+            let local = thread.cpu_affinity().is_none_or(|owner| owner == cpu);
+            if local && !thread.idle {
+                self.rr_cursor = (slot + 1) % Self::MAX_THREADS;
+                return Some(slot);
             }
-            if thread.idle {
+            if local {
                 idle = Some(slot);
-                continue;
+            } else if thread.can_migrate() {
+                remote |= 1 << slot;
             }
-            self.rr_cursor = (slot + 1) % Self::MAX_THREADS;
-            return Some(slot);
         }
 
-        // Only look beyond the local queue when this CPU would go idle.
-        // Ready is published before the outgoing stack has been saved.
-        let mut remote = remote.rotate_right(start as u32);
-        while remote != 0 {
-            let slot = (start + remote.trailing_zeros() as usize) % Self::MAX_THREADS;
-            remote &= remote - 1;
+        // この CPU がアイドルになる場合だけ他の CPU の候補を調べる。
+        // 切り替え元のスタックが保存される前に Ready が公開される点に注意する。
+        for slot in Self::ready_slots(remote.rotate_right(start as u32), start) {
             let thread = self.get_slot(slot)?;
             if !crate::percpu::thread_is_cpu_referenced(thread.id().as_u64()) {
                 self.rr_cursor = (slot + 1) % Self::MAX_THREADS;
@@ -1504,6 +1113,17 @@ impl ThreadQueue {
             }
         }
         idle
+    }
+
+    fn ready_slots(mut bits: ReadyBitmap, start: usize) -> impl Iterator<Item = usize> {
+        core::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let slot = (start + bits.trailing_zeros() as usize) % Self::MAX_THREADS;
+            bits &= bits - 1;
+            Some(slot)
+        })
     }
 
     /// 指定スロットの状態を更新
@@ -1555,8 +1175,8 @@ impl ThreadQueue {
         suspended
     }
 
-    /// The caller owns this process's image-transition gate. Incoming
-    /// construction and other image holds therefore cannot overlap this one.
+    /// 呼び出し側が対象プロセスのイメージ切り替えを排他しているため、
+    /// スレッド作成や他のイメージ取得による実行保留とは競合しない。
     pub(super) fn hold_image_siblings(
         &mut self,
         process_id: ProcessId,
@@ -1592,8 +1212,8 @@ impl ThreadQueue {
         }
     }
 
-    // The caller is still running, so even a single newly runnable thread
-    // can overlap its work. Leave CPU ownership to the normal scheduler.
+    // 呼び出し元が引き続き実行中なので、新たに実行可能になったスレッドが一つでも並行実行できる。
+    // 実行する CPU は通常のスケジューラに決めさせる。
     fn idle_cpu_for_resume(&self, previous: ReadyBitmap, cpu: usize) -> Option<usize> {
         let mut added = self.ready_bitmap & !previous;
         while added != 0 {
@@ -1601,16 +1221,17 @@ impl ThreadQueue {
             added &= added - 1;
             let thread = self.get_slot(slot)?;
             if !thread.idle && thread.cpu_affinity().is_none() {
-                return self.iter().find_map(|thread| {
-                    if thread.idle && thread.state() == ThreadState::Running {
-                        thread.cpu_affinity().filter(|&owner| owner != cpu)
-                    } else {
-                        None
-                    }
-                });
+                return self.other_idle_cpu(cpu);
             }
         }
         None
+    }
+
+    fn other_idle_cpu(&self, cpu: usize) -> Option<usize> {
+        self.iter()
+            .filter(|thread| thread.idle && thread.state() == ThreadState::Running)
+            .filter_map(|thread| thread.cpu_affinity())
+            .find(|&owner| owner != cpu)
     }
 
     pub fn resume_process(&mut self, process_id: ProcessId) -> Option<usize> {
@@ -1719,12 +1340,11 @@ where
     queue.get_slot_mut(slot).map(f)
 }
 
-/// Detach a thread and its operation owners after its final execution.
+/// 最後の実行後にスレッドとその操作の所有者を切り離す。
 ///
-/// # Safety
-/// The scheduler must prevent any future dispatch of this thread. No other
-/// CPU may still execute its context; the current CPU may detach itself only
-/// on an exit path that cannot return to any of its operation scopes.
+/// # 安全性
+/// スケジューラはこのスレッドの再実行を防ぎ、他の CPU で実行中でないことを保証する。
+/// 現在の CPU が自身を切り離せるのは、どの操作のスコープにも復帰しない終了経路に限る。
 pub(super) unsafe fn remove_thread(id: ThreadId) -> Option<Thread> {
     let (removed, endpoint) = {
         let mut queue = THREAD_QUEUE.lock();
@@ -1738,11 +1358,10 @@ pub(super) unsafe fn remove_thread(id: ThreadId) -> Option<Thread> {
     removed
 }
 
-// A parked thread may be discarded without returning through its syscall.
-// Release native wait records after dropping the queue lock: their normal
-// registration/wake paths may acquire the thread queue in the other order.
-// Unpublished handle references are detached one at a time and dropped only
-// after the process lock is released; their destructors may enter IPC.
+// 待機中のスレッドはシステムコールから戻らずに破棄され得る。
+// 待機登録や起床通知の経路では逆順にロックを取るため、キューのロックを解放してから待機記録を解放する。
+// 未公開のハンドル参照は一つずつ切り離す。デストラクタが IPC に入ることがあるため、
+// プロセスのロックを解放してから破棄する。
 fn clear_thread_wait_registrations(id: ThreadId, process: ProcessId) {
     crate::ipc::lifetime::remove_waiter(id);
     crate::syscall::address_wait::remove_waiter(id);
@@ -1793,8 +1412,8 @@ pub fn resume_process_threads(process_id: ProcessId) -> Option<usize> {
     let idle = queue.idle_cpu_for_resume(previous, crate::percpu::current_cpu_id());
     drop(queue);
 
-    // This is only a hint. Selection still goes through the ready queue
-    // even when another CPU claims the thread before the IPI arrives.
+    // これは通知にすぎない。IPI の到着前に別の CPU がスレッドを取得しても、
+    // 実行対象は必ず実行可能キューから選ぶ。
     if let Some(cpu) = idle {
         let _ = crate::smp::send_fixed_ipi(cpu as u32, super::scheduler::WAKE_VECTOR);
     }
@@ -1915,17 +1534,16 @@ pub fn set_thread_state(id: ThreadId, state: ThreadState) -> bool {
     changed
 }
 
-/// CPU tick writers hold this queue lock, so both domains are sampled at the
-/// same point without holding the process table or any userspace policy lock.
+/// CPU ティックの更新側もキューをロックするため、プロセス表やユーザー空間のポリシーを
+/// ロックせずに両方の統計を同じ時点で読み取れる。
 pub fn process_execution_ticks(process: &super::process::ProcessObject) -> (u64, u64) {
     let _queue = THREAD_QUEUE.lock();
     (process.user_cpu_ticks(), process.kernel_cpu_ticks())
 }
 
-/// Mark exit and elect the last thread under one queue lock. A creator which
-/// passed admission before STOPPING must publish under this same lock, so it
-/// is either included in termination or refused at push. An external owner
-/// which already claimed STOPPING is responsible for terminal publication.
+/// 終了の記録と最後のスレッドの選出を一つのキューロックの下で行う。
+/// STOPPING への遷移前に受理されたスレッドも同じロックの下で公開するので、終了対象に含まれるか、
+/// キュー追加時に拒否される。外部の所有者がすでに STOPPING に遷移させた場合、終了状態の公開もその所有者が行う。
 pub(super) fn begin_thread_exit(id: ThreadId) -> Option<ProcessId> {
     let mut queue = THREAD_QUEUE.lock();
     let (pid, object) = {
@@ -1939,8 +1557,8 @@ pub(super) fn begin_thread_exit(id: ThreadId) -> Option<ProcessId> {
         return None;
     }
     if object.is_some_and(|object| object.begin_termination()) {
-        // The owner may yield while retiring remote siblings. Keep it
-        // schedulable until it has published exit and can hand off its CPU.
+        // 所有者は他の CPU のスレッドを終了させる途中で実行を譲る場合がある。
+        // 終了を公開し CPU を引き渡せるようになるまで実行可能な状態を保つ。
         Some(pid)
     } else {
         queue.set_state(id, ThreadState::Terminated);
@@ -1988,15 +1606,15 @@ pub fn thread_to_process_id(thread_id: u64) -> Option<ProcessId> {
     with_thread(ThreadId::from_u64(thread_id), |t| t.process_id())
 }
 
-/// Diagnostics follow the execution context across scheduling and migration.
+/// スケジュールや CPU の移動をまたいで実行コンテキストに診断情報を紐付ける。
 pub(crate) fn record_current_syscall(number: u64, arguments: [u64; 6]) {
     if let Some(id) = current_thread_id() {
         with_thread_mut(id, |thread| thread.last_syscall = Some((number, arguments)));
     }
 }
 
-/// Failure reporting may run while the thread queue is already locked (OOM).
-/// Return no record in that case instead of waiting on the reporting context.
+/// メモリ不足の報告時はスレッドキューがすでにロックされていることがある。
+/// その場合は報告元自身を待たずに記録なしで返す。
 pub(crate) fn current_syscall_snapshot() -> Option<(u64, [u64; 6])> {
     let id = current_thread_id()?;
     THREAD_QUEUE.try_lock()?.get(id)?.last_syscall
@@ -2007,7 +1625,7 @@ pub(super) fn retain_operation(
     owner: super::operation::Owned,
 ) -> Result<(), mnu_abi::status::Error> {
     use mnu_abi::status::Error;
-    // Keep failed owners outside the queue lock too.
+    // 失敗時の所有者もキューのロック外に保つ。
     let mut owner = Some(owner);
     let result = with_thread_mut(id, |thread| {
         if thread.operations.len() >= 64 {

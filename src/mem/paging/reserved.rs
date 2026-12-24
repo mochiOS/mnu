@@ -1,19 +1,16 @@
-//! User placement must preserve the mappings needed to enter the kernel.
+//! ユーザー領域の配置時にはカーネルに移行するためのマッピングを保持する。
 use super::{Kernel, Memory, PageTable, PageTableFlags as Flags, Result};
 use crate::mem::scan_budget::Budget;
 use crate::mem::sparse_page_walk::{self, Entry};
 
-/// Bootstrap copies the first GiB's supervisor identity aliases into each
-/// root. They are placeholders, except for the required kernel ranges below.
-/// Explicit supervisor mappings elsewhere always retain their address space.
+/// 起動時に先頭 1 GiB の特権側の恒等マッピングを各ルートに複製する。
+/// 必須のカーネル範囲を除き、これらは仮の配置として扱う。それ以外の特権マッピングは保持する。
 fn bootstrap_identity(address: u64, physical: u64) -> bool {
-    // Only x86 installs these disposable aliases. ARM must never reinterpret
-    // an explicit supervisor TTBR0 mapping as a bootstrap placeholder.
+    // 仮の配置を作るのは x86 だけ。ARM で明示した特権 TTBR0 マッピングを仮の配置として扱わない。
     cfg!(target_arch = "x86_64") && address < (1 << 30) && address == physical
 }
 
-/// Check the complete range before allocation or hierarchy/PTE mutation.
-/// The caller retains the root and excludes VM writers through publication.
+/// 確保やページ表の変更前に範囲全体を検査する。公開までルートを保持し他の編集を排除する。
 pub(crate) fn check_user_mapping_range(table: u64, start: u64, length: u64) -> Result<()> {
     if first_conflict(table, start, length, true, &mut Budget::new())?.is_some() {
         return Err(Kernel::Memory(Memory::PermissionDenied));
@@ -21,8 +18,8 @@ pub(crate) fn check_user_mapping_range(table: u64, start: u64, length: u64) -> R
     Ok(())
 }
 
-/// Return the end of an occupied span, including supervisor mappings and
-/// non-present retained user leaves. Caller excludes VM writers throughout.
+/// 特権領域や非表示のまま保持しているユーザーページを含め、使用中の範囲の終端を返す。
+/// 処理中は呼び出し元が仮想メモリの変更を排除する。
 pub(crate) fn user_mapping_conflict(
     table: u64,
     start: u64,
@@ -55,8 +52,7 @@ fn first_conflict(
         return Ok(Some(limit));
     }
     let offset = super::physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // The walk only reads supervisor direct-map aliases, even when it
-    // examines a leaf that will become user accessible.
+    // ユーザーに公開する末端を検査する場合も、特権側の直接マッピングだけを参照する。
     #[cfg(not(target_arch = "x86_64"))]
     let _smap = crate::cpu::SmapSmepGuard::new();
     let mut prefix = 0;
@@ -68,7 +64,7 @@ fn first_conflict(
         let pointer = table
             .checked_add(offset)
             .ok_or(Kernel::Memory(Memory::InvalidAddress))?;
-        // SAFETY: the caller retains this root under VM writer exclusion.
+        // 呼び出し元はルートを保持し、仮想メモリの変更を排除している。
         let entries = unsafe { &*(pointer as *const PageTable) };
         let entry = &entries[index];
         let flags = entry.flags();
@@ -84,7 +80,7 @@ fn first_conflict(
             return Err(Kernel::Memory(Memory::NotMapped));
         }
         if level > 1 && flags.contains(Flags::HUGE_PAGE) {
-            // Bit 12 is PAT on a 2MiB leaf, not part of its physical base.
+            // 2 MiB の末端ではビット 12 は物理アドレスの一部ではなく PAT を示す。
             let physical = entry.addr().as_u64() & !((1 << 21) - 1);
             return if !flags.contains(Flags::USER_ACCESSIBLE)
                 && level == 2
@@ -96,16 +92,14 @@ fn first_conflict(
             };
         }
         if level == 1 {
-            return Ok(
-                if (allow_user && user_path)
-                    || (!flags.contains(Flags::USER_ACCESSIBLE)
-                        && bootstrap_identity(prefix, entry.addr().as_u64()))
-                {
-                    Entry::Absent
-                } else {
-                    Entry::Leaf
-                },
-            );
+            let replaceable = (allow_user && user_path)
+                || (!flags.contains(Flags::USER_ACCESSIBLE)
+                    && bootstrap_identity(prefix, entry.addr().as_u64()));
+            return Ok(if replaceable {
+                Entry::Absent
+            } else {
+                Entry::Leaf
+            });
         }
         Ok(Entry::Branch(entry.addr().as_u64()))
     })

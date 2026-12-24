@@ -1,4 +1,4 @@
-//! Native stream usercopy and blocking I/O adapters.
+//! ネイティブストリームのユーザーコピーとブロッキング I/O。
 
 use crate::task::fd_table::{FileHandle, FileHandleCap};
 use alloc::vec::Vec;
@@ -71,16 +71,14 @@ fn read_pipe(pipe_id: usize, io_options: u64, buf_ptr: u64, len: u64) -> u64 {
         {
             Ok(0) => return 0,
             Ok(take) => take,
-            Err(Error::NotReady) if !nonblocking => {
-                if let Err(error) = wait_for_stream(pipe_id, current) {
-                    return error.into_raw();
-                }
-                continue;
-            }
+            Err(Error::NotReady) if !nonblocking => match wait_for_stream(pipe_id, current) {
+                Ok(()) => continue,
+                Err(error) => return error.into_raw(),
+            },
             Err(error) => return error.into_raw(),
         };
-        // Validate only available bytes, never the caller's unused length.
-        // Prepare faults without stream exclusion, then copy under PROC -> STREAM.
+        // 利用可能なバイトだけを検証する。ストリームをロックせずにフォルトを処理し、
+        // PROC → STREAM の順でロックしてコピーする。
         let result = super::with_user_output_native(buf_ptr, take, |copy| {
             crate::task::stream::consume(pipe_id, take, current, copy)
         });
@@ -206,12 +204,12 @@ fn write_pipe(pipe_id: usize, io_options: u64, buf_ptr: u64, len: u64, complete:
     loop {
         match crate::task::stream::write_ready(pipe_id, &tmp, complete, current, nonblocking) {
             Ok(completed) => return completed.finish() as u64,
-            Err(Error::NotReady) if !nonblocking => {
-                if let Err(error) = wait_for_stream(pipe_id, current) {
-                    return error.into_raw();
-                }
-            }
+            Err(Error::NotReady) if !nonblocking => {}
             Err(error) => return error.into_raw(),
+        }
+
+        if let Err(error) = wait_for_stream(pipe_id, current) {
+            return error.into_raw();
         }
     }
 }

@@ -1,7 +1,5 @@
-//! Native IPC argument validation, usercopy and Handle publication.
+//! ネイティブ IPC の引数検証、ユーザーコピー、ハンドル公開。
 use crate::task::{HandleRights, KernelObject, ObjectHandle, ObjectHandleEntry};
-use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 pub use crate::ipc::*;
@@ -22,8 +20,8 @@ pub fn endpoint_owner_process(handle: u64) -> u64 {
     }
 }
 
-/// Resolve only a generation-checked IPC endpoint. This grants no object
-/// authority and exposes no credentials, parent relationship or service policy.
+/// 世代検証済みの IPC エンドポイントだけを特定する。オブジェクト権限の付与や
+/// 資格情報、親子関係、サービスポリシーの公開は行わない。
 pub fn endpoint_execution_identity(
     handle: u64,
 ) -> Result<mnu_abi::ExecutionIdentity, mnu_abi::status::Error> {
@@ -63,10 +61,8 @@ pub fn create(flags: u64, _reserved: u64) -> u64 {
     ensure_endpoint_for_thread(thread_id).unwrap_or_else(|| Error::ResourceUnavailable.into_raw())
 }
 
-/// Creates a process-local IPC endpoint handle.
-///
-/// Unlike the transitional global endpoint number returned by `create`, this
-/// value is meaningful only in the caller's object-handle table.
+/// プロセス内で有効な IPC エンドポイントハンドルを作成する。
+/// `create` が返す移行期の大域番号と異なり、呼び出し元のハンドル表でのみ有効。
 pub fn create_handle(flags: u64, _reserved: u64) -> u64 {
     use mnu_abi::status::Error;
 
@@ -154,13 +150,13 @@ pub(crate) fn resolve_provider_endpoint_native(
         generation,
     };
     if !endpoint_is_valid(endpoint) {
-        // A stale generation cannot become valid by waiting or retrying.
+        // 古い世代は待機や再試行を経ても有効にならない。
         return Err(Error::InvalidArgument);
     }
     Ok((thread_id, slot, generation))
 }
 
-/// Identity and delivery semantics resolved once at the userspace boundary.
+/// ユーザー空間との境界で一度だけ確定する識別情報と配送条件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CallDestination {
     endpoint: IpcEndpoint,
@@ -181,9 +177,9 @@ fn resolve_call_destination(raw: u64) -> Result<CallDestination, u64> {
             delivery_flags: mnu_abi::IPC_DELIVERY_ENDPOINT_HANDLE,
         });
     }
-    // A retained SEND reference is authority for exactly that live endpoint.
-    // Only ambient/global addressing requires the process-wide IPC grant.
-    // Check it before lookup so unprivileged callers cannot probe global IDs.
+    // 保持済み SEND 参照はその有効なエンドポイントだけを認可する。
+    // 大域指定時だけプロセス全体の IPC 権限を要求する。
+    // 無権限での大域 ID 探索を防ぐため検索前に確認する。
     if !crate::syscall::security::caller_has_any_capability(&[
         crate::capability::Capability::IpcClient,
         crate::capability::Capability::IpcServer,
@@ -295,12 +291,9 @@ pub fn call(
     result
 }
 
-/// Performs a synchronous IPC call with rights-restricted generic object
-/// handles in both directions.
-///
-/// `handles_ptr` is an in/out `IpcObjectHandles`: its initial contents are
-/// attached to the request and it is replaced with the handles attached to the
-/// reply. Handle numbers remain process-local on both sides.
+/// 双方向で権限を制限したオブジェクトハンドルを転送する同期 IPC 呼び出し。
+/// `handles_ptr` は入出力兼用の `IpcObjectHandles` で、初期値を要求に添付し、
+/// 返信に添付されたハンドルで上書きする。番号は双方のプロセス内でのみ有効。
 pub fn call_object_handles(
     dest_endpoint_handle: u64,
     req_ptr: u64,
@@ -383,8 +376,7 @@ pub fn reply(dest_thread_id: u64, buf_ptr: u64, len: u64) -> u64 {
     )
 }
 
-/// Replies to a synchronous call and transfers rights-restricted generic
-/// object handles to the caller.
+/// 同期呼び出しに返信し、権限を制限したオブジェクトハンドルを呼び出し元へ渡す。
 pub fn reply_object_handles(dest_thread_id: u64, buf_ptr: u64, len: u64, handles_ptr: u64) -> u64 {
     let attachments = match decode_outgoing_object_handles(handles_ptr) {
         Ok(handles) => handles,
@@ -447,10 +439,10 @@ fn reply_with_attachments(
     );
     if status == 0 {
         let mut boxes = lock_mailboxes();
-        if let Some((idx, _)) = crate::task::ipc_slot_index_and_generation_by_u64(current) {
-            if idx < MAX_THREADS {
-                boxes[idx].remove_reply_target(target);
-            }
+        if let Some((idx, _)) = crate::task::ipc_slot_index_and_generation_by_u64(current)
+            .filter(|(idx, _)| *idx < MAX_THREADS)
+        {
+            boxes[idx].remove_reply_target(target);
         }
     }
     status
@@ -590,18 +582,16 @@ fn install_received_object_handles(
 ) -> Result<(), u64> {
     use mnu_abi::status::Error;
 
-    let count = attachments.count;
-    if count > MAX_OBJECT_HANDLES || attachments.handles[..count].iter().any(Option::is_none) {
-        return Err(Error::BackingFailure.into_raw());
-    }
-    let process_id = crate::task::thread_to_process_id(receiver_thread_id)
-        .ok_or_else(|| Error::NotReady.into_raw())?;
-    let mut reserved = [None; MAX_OBJECT_HANDLES];
-    let mut output = [0u8; core::mem::size_of::<mnu_abi::IpcObjectHandles>()];
-    output[0..4].copy_from_slice(&(count as u32).to_le_bytes());
-    output[4..8].copy_from_slice(&attachments.delivery_flags.to_le_bytes());
-    let admission = crate::task::with_process_mut(process_id, |process| {
-        for index in 0..count {
+    type Ticket = crate::task::handle_table::HandleReservation;
+
+    fn reserve(
+        process: &mut crate::task::Process,
+        receiver_thread_id: u64,
+        attachments: &mut ObjectHandleAttachments,
+        reserved: &mut [Option<Ticket>],
+        output: &mut [u8],
+    ) -> Result<(), u64> {
+        for index in 0..attachments.count {
             let Some(entry) = attachments.handles[index].take() else {
                 return Err(Error::BackingFailure.into_raw());
             };
@@ -622,6 +612,56 @@ fn install_received_object_handles(
             output[offset + 8..offset + 16].copy_from_slice(&rights.to_le_bytes());
         }
         Ok(())
+    }
+
+    fn publish(
+        process: &mut crate::task::Process,
+        reserved: &[Option<Ticket>],
+    ) -> (
+        Result<(), u64>,
+        [Option<ObjectHandleEntry>; MAX_OBJECT_HANDLES],
+    ) {
+        let mut discarded = [const { None }; MAX_OBJECT_HANDLES];
+        if reserved.iter().any(Option::is_none)
+            || !reserved
+                .iter()
+                .flatten()
+                .all(|ticket| process.object_handles().is_reserved(*ticket))
+        {
+            return (Err(Error::BackingFailure.into_raw()), discarded);
+        }
+        for (index, ticket) in reserved.iter().flatten().copied().enumerate() {
+            if process.object_handles_mut().publish_reserved(ticket) {
+                continue;
+            }
+
+            // 同じロックで公開と取り消しを保護し、取り外した参照はロック外で破棄する。
+            for (slot, published) in reserved[..index].iter().flatten().copied().enumerate() {
+                discarded[slot] = process.object_handles_mut().take_entry(published.handle());
+            }
+            return (Err(Error::BackingFailure.into_raw()), discarded);
+        }
+        (Ok(()), discarded)
+    }
+
+    let count = attachments.count;
+    if count > MAX_OBJECT_HANDLES || attachments.handles[..count].iter().any(Option::is_none) {
+        return Err(Error::BackingFailure.into_raw());
+    }
+    let process_id = crate::task::thread_to_process_id(receiver_thread_id)
+        .ok_or_else(|| Error::NotReady.into_raw())?;
+    let mut reserved = [None; MAX_OBJECT_HANDLES];
+    let mut output = [0u8; core::mem::size_of::<mnu_abi::IpcObjectHandles>()];
+    output[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+    output[4..8].copy_from_slice(&attachments.delivery_flags.to_le_bytes());
+    let admission = crate::task::with_process_mut(process_id, |process| {
+        reserve(
+            process,
+            receiver_thread_id,
+            &mut attachments,
+            &mut reserved,
+            &mut output,
+        )
     })
     .ok_or_else(|| Error::NotReady.into_raw())?;
     if let Err(error) = admission {
@@ -629,34 +669,14 @@ fn install_received_object_handles(
         return Err(error);
     }
 
-    // No published selector exists during the potentially faulting usercopy.
+    // フォルトが起こり得るユーザーコピー中はセレクタを公開しない。
     if let Err(error) = crate::syscall::copy_to_user_native(output_pointer, &output) {
         cancel_received_reservations(process_id, &reserved);
         return Err(error.into_raw());
     }
-    let publication = crate::task::with_process_mut(process_id, |process| {
-        let mut discarded = [const { None }; MAX_OBJECT_HANDLES];
-        if reserved[..count].iter().any(Option::is_none)
-            || !reserved[..count]
-                .iter()
-                .flatten()
-                .all(|ticket| process.object_handles().is_reserved(*ticket))
-        {
-            return (Err(Error::BackingFailure.into_raw()), discarded);
-        }
-        for (index, ticket) in reserved[..count].iter().flatten().copied().enumerate() {
-            if !process.object_handles_mut().publish_reserved(ticket) {
-                // The whole commit is under one table lock. These entries
-                // cannot have been closed or reused by another thread.
-                for (slot, published) in reserved[..index].iter().flatten().copied().enumerate() {
-                    discarded[slot] = process.object_handles_mut().take_entry(published.handle());
-                }
-                return (Err(Error::BackingFailure.into_raw()), discarded);
-            }
-        }
-        (Ok(()), discarded)
-    })
-    .ok_or_else(|| Error::NotReady.into_raw())?;
+    let publication =
+        crate::task::with_process_mut(process_id, |process| publish(process, &reserved[..count]))
+            .ok_or_else(|| Error::NotReady.into_raw())?;
     let (result, discarded) = publication;
     drop(discarded);
     if result.is_err() {
@@ -674,7 +694,7 @@ fn cancel_received_reservations(
             tickets[index].and_then(|ticket| process.object_handles_mut().cancel_reserved(ticket))
         })
     });
-    // Object destructors may enter IPC or other registries.
+    // オブジェクトの破棄時に IPC や他のレジストリへ入ることがある。
     drop(discarded);
 }
 
@@ -735,9 +755,8 @@ fn send_to_endpoint_with_kind(
     )
 }
 
-/// Native send failures distinguish queue pressure (NotReady) from an
-/// allocation failure (ResourceUnavailable), which must not be retried as
-/// though the receiver merely needed to drain its mailbox.
+/// キューの満杯（NotReady）と領域確保失敗（ResourceUnavailable）を区別する。
+/// 後者は受信側のメールボックスが空くのを待って再試行してはならない。
 #[allow(clippy::too_many_arguments)]
 fn send_to_endpoint_with_attachments(
     destination: IpcEndpoint,
@@ -765,8 +784,8 @@ fn send_to_endpoint_with_attachments(
         return Error::InvalidAddress.into_raw();
     }
 
-    // Keep the exact authority resolved by the caller. Re-resolving a thread
-    // ID here could silently bind an old Handle to a replacement generation.
+    // 呼び出し元が特定した権限を保持する。ここでスレッド ID を引き直すと、
+    // 古いハンドルが別の世代に結び付くおそれがある。
     let idx = destination.slot as usize;
 
     if idx >= MAX_THREADS {
@@ -779,11 +798,8 @@ fn send_to_endpoint_with_attachments(
     #[cfg(feature = "performance-instrumentation")]
     let send_start = crate::performance::timestamp();
 
-    // NOTE:
-    // - 宛先スロットに加えて世代番号をメッセージへ埋め込む。
-    // - これにより、送信先終了後に同一スロットへ別スレッドが再利用されても誤配送されない。
-    // - 送信時点と受信時点で世代不一致なら古いメッセージとして破棄される。
-
+    // 宛先スロットの再利用による誤配送を防ぐため、送信時の世代番号を記録する。
+    // 受信時に世代が一致しないメッセージは破棄する。
     let Some(mut message) = allocate_message() else {
         return Error::ResourceUnavailable.into_raw();
     };
@@ -844,9 +860,7 @@ fn send_to_endpoint_with_attachments(
 }
 
 /// IPC送信
-/// arg0: endpoint handle
-/// arg1: buf_ptr
-/// arg2: len
+/// `buf_ptr` から `len` バイトを宛先のエンドポイントへ送る。
 pub fn send(dest_endpoint_handle: u64, buf_ptr: u64, len: u64) -> u64 {
     use mnu_abi::status::Error;
 
@@ -888,7 +902,7 @@ pub fn send(dest_endpoint_handle: u64, buf_ptr: u64, len: u64) -> u64 {
     send_to_endpoint(destination, sender, buf_ptr, len)
 }
 
-/// Sends one IPC message with rights-restricted process-local object handles.
+/// 権限を制限したプロセス内オブジェクトハンドルとともに IPC メッセージを 1 件送る。
 pub fn send_object_handles(
     dest_endpoint_handle: u64,
     buf_ptr: u64,
@@ -1031,8 +1045,7 @@ fn recv_blocking_for_thread(
 }
 
 /// IPC受信
-/// arg0: buf_ptr
-/// arg1: len
+/// `buf_ptr` に最大 `max_len` バイトを受信する。
 /// 戻り値: (sender_id << 32) | received_len
 pub fn recv(buf_ptr: u64, max_len: u64) -> u64 {
     let receiver = match current_receiver(true) {
@@ -1044,8 +1057,7 @@ pub fn recv(buf_ptr: u64, max_len: u64) -> u64 {
 
 /// IPC受信（ブロッキング版）
 /// メッセージが届くまでスレッドをスリープして待機する。
-/// arg0: buf_ptr
-/// arg1: len
+/// `buf_ptr` に最大 `max_len` バイトを受信する。
 pub fn recv_blocking(buf_ptr: u64, max_len: u64) -> u64 {
     let receiver = match current_receiver(true) {
         Ok(receiver) => receiver,
@@ -1054,7 +1066,7 @@ pub fn recv_blocking(buf_ptr: u64, max_len: u64) -> u64 {
     recv_blocking_for_thread(receiver, receiver, buf_ptr, max_len, None)
 }
 
-/// Receives one message and installs attached generic object handles.
+/// メッセージを 1 件受信し、添付されたオブジェクトハンドルを登録する。
 pub fn recv_object_handles(buf_ptr: u64, max_len: u64, handles_ptr: u64, blocking: u64) -> u64 {
     if handles_ptr == 0 {
         return mnu_abi::status::Error::InvalidAddress.into_raw();

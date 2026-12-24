@@ -1,4 +1,4 @@
-//! Fallible native allocation, kept separate from the portable I/O gate.
+//! 失敗しうるカーネルの領域確保を共通の入出力の排他制御から分離する。
 use alloc::sync::Arc;
 use mnu_abi::status::Error;
 

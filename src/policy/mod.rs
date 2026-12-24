@@ -87,12 +87,10 @@ pub fn caller_is_service_or_core_process() -> bool {
     caller_is_service_or_core()
 }
 
-/// Whether the caller is the kernel-selected init process for this boot.
+/// 呼び出し元が今回の起動でカーネルが選んだ init プロセスかを調べる。
 ///
-/// init runs in user mode with `Service` privilege, so checking for
-/// `PrivilegeLevel::Core` here would reject the authenticated bootstrap of
-/// the first policy services. Binding the exception to the PID
-/// registered by the kernel keeps it unavailable to every other service.
+/// init は Service 権限のユーザーモードで動く。Core を要求すると最初のポリシーサービスを認証して起動できない。
+/// 例外をカーネルが登録した PID に限定し、他のサービスには認めない。
 pub fn caller_is_bootstrap_init_process() -> bool {
     let init_pid_raw = init_pid();
     init_pid_raw != 0 && caller_pid().is_some_and(|pid| pid.as_u64() == init_pid_raw)

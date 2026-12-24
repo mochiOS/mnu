@@ -78,8 +78,8 @@ enum InstallError {
     Retained(u64),
 }
 
-/// Called only under PROCESS_TABLE. Retained failures leave the DMA record
-/// owning storage that could not safely be unmapped; the caller must not free it.
+/// PROCESS_TABLE のロック中に限り呼び出す。解除できない領域は DMA 記録が
+/// 所有し続けるため、呼び出し側は Retained の失敗時に解放してはならない。
 fn install_dma_buffer(
     process: &mut crate::task::Process,
     pid: ProcessId,
@@ -110,8 +110,8 @@ fn install_dma_buffer(
         let virt = virt_start + idx as u64 * 4096;
         let phys = phys_start + idx as u64 * 4096;
         if edit.map_frame(virt, phys, true, true).is_err() {
-            // SAFETY: the same process-table guard covers admission, PTE edits
-            // and acknowledgements. DMA owns frames separately from its PTEs.
+            // 安全性：同じプロセス表ロックが受け入れ、PTE 編集、確認応答を保護する。
+            // DMA は PTE とは別にフレームを所有する。
             let mut backend = unsafe { Native::for_process(process, false) };
             transaction::revoke([(pt_phys, virt_start, virt_start + size)], &mut backend).map_err(
                 |error| {
@@ -239,8 +239,8 @@ pub fn free(handle: u64) -> u64 {
             .cloned()
             .ok_or(Error::InvalidArgument.into_raw())?;
         let end = buffer.end().ok_or(Error::InvalidArgument.into_raw())?;
-        // SAFETY: PROCESS_TABLE holds the root and PTE hierarchy stable.
-        // DMA storage is owned by the buffer, not by the PTE frame ledger.
+        // 安全性：PROCESS_TABLE がルートと PTE 階層を固定する。
+        // DMA 領域はバッファが所有し、PTE のフレーム管理対象外とする。
         let mut backend = unsafe { Native::for_process(process, false) };
         transaction::revoke([(pt_phys, buffer.virt_start(), end)], &mut backend).map_err(
             |error| match error {
@@ -249,7 +249,7 @@ pub fn free(handle: u64) -> u64 {
                 transaction::Error::Backend(error) => error.into_raw(),
             },
         )?;
-        // Failure above restores mappings and retains their ownership record.
+        // 上の処理が失敗した場合はマッピングを復元し、所有記録を保持する。
         process
             .remove_dma_buffer(handle)
             .ok_or(Error::InvalidArgument.into_raw())
@@ -259,7 +259,7 @@ pub fn free(handle: u64) -> u64 {
         Some(Err(error)) => return error,
         None => return Error::NotReady.into_raw(),
     };
-    // Recycle physical storage only after every CPU acknowledged revocation.
+    // 全 CPU が失効を確認した後にだけ物理領域を再利用する。
     release_dma_frames(buffer.phys_start(), buffer.page_count());
     SUCCESS
 }

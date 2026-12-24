@@ -1,11 +1,11 @@
-//! Shared observation/admission rules for the native initial stack.
+//! 初期スタックの状態照会と拡張の許可条件を共有する。
 
-/// Preserve the existing native downward-growth limit. No POSIX policy is
-/// interpreted here; callers still supply and own ordinary worker stacks.
+/// 下向きに拡張する初期スタックの上限を保つ。POSIX の方針は解釈せず、
+/// 通常のワーカースタックは呼び出し元が用意して所有する。
 pub(crate) const MAX_INITIAL_STACK_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Whether an extension would collide with reserved/device/mapped memory.
-/// The caller must hold the same process VM lock used by map/unmap/faults.
+/// 拡張先の予約領域、デバイス、既存マッピングとの衝突を調べる。
+/// 呼び出し元は配置、解除、ページ例外で使うものと同じロックを保持する。
 pub(crate) fn collides(process: &crate::task::Process, base: u64, length: u64) -> bool {
     if length == 0 {
         return false;
@@ -25,10 +25,9 @@ pub(crate) fn collides(process: &crate::task::Process, base: u64, length: u64) -
         || crate::mem::paging::is_user_range_occupied_in_table(table, base, length)
 }
 
-/// Find the largest presently admissible contiguous stack extent. A binary
-/// search clips growth at the highest collision; no page is mapped or read.
-/// `reserved_top` follows the initial-image loader convention: one guard page
-/// above the exclusive usable top. The caller stabilizes the address space.
+/// 現在確保可能な最大の連続範囲を二分探索で求める。ページの配置や読み取りは行わない。
+/// 予約上端は初期イメージの規約に従い、利用可能範囲の終端より保護ページ一枚分だけ高い。
+/// 処理中は呼び出し側でアドレス空間を固定する。
 pub(crate) fn bounds(
     committed: u64,
     reserved_top: u64,
@@ -48,7 +47,7 @@ pub(crate) fn bounds(
     }
     let floor = reserved_top.saturating_sub(MAX_INITIAL_STACK_BYTES);
     let floor = floor.checked_add(page_size - 1)? & !(page_size - 1);
-    // Already committed space remains valid even if it exceeds the grow limit.
+    // 確保済みの範囲は拡張上限を超えても有効とする。
     let mut low = floor.min(committed);
     let mut high = committed;
     while low < high {

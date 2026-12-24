@@ -1,11 +1,11 @@
-//! Caller-local CPU context only. No language TLS layout or memory ownership.
+//! 呼び出し元の CPU コンテキストのみを扱う。言語固有の TLS 配置やメモリ所有権には関与しない。
 use mnu_abi::status::Error;
 
 pub fn set_base(base: u64, reserved: u64) -> u64 {
     if reserved != 0 {
         return Error::InvalidArgument.into_raw();
     }
-    // A register value, not a buffer: no mapping is accessed or granted.
+    // レジスタ値なのでマッピングの参照や権限付与は行わない。
     if base != 0 && !super::is_canonical_user_range(base, 0) {
         return Error::InvalidAddress.into_raw();
     }
@@ -15,8 +15,8 @@ pub fn set_base(base: u64, reserved: u64) -> u64 {
         };
         match crate::task::with_thread_mut(thread, |thread| {
             thread.set_fs_base(base);
-            // Keep the live register and saved state coherent before a timer
-            // can migrate or save this thread, including the next syscall exit.
+            // 次のシステムコール復帰を含め、タイマーがスレッドを移動・保存する前に
+            // 実レジスタと保存状態を一致させる。
             unsafe { crate::arch::tls::write_user_base(base) };
         }) {
             Some(()) => mnu_abi::SUCCESS,

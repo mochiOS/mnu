@@ -1,4 +1,4 @@
-//! Identification of native caller or IPC endpoint execution, without policy.
+//! 方針を解釈せず、呼び出し元または IPC エンドポイントの実行情報を識別する。
 use mnu_abi::status::Error;
 
 pub fn identity_read(output: u64, length: u64) -> u64 {
@@ -30,8 +30,8 @@ fn read_selected_identity(output: u64, length: u64, endpoint: u64) -> u64 {
             Err(error) => return error.into_raw(),
         }
     };
-    // Explicit byte encoding avoids exposing padding or reading any policy
-    // state. A nonzero target is an authenticated IPC endpoint, not a PID/TID.
+    // バイト単位で符号化し、パディング漏えいやポリシー状態の参照を防ぐ。
+    // 非ゼロの対象は認証済み IPC エンドポイントを指し、PID/TID は受け付けない。
     let mut bytes = [0; core::mem::size_of::<mnu_abi::ExecutionIdentity>()];
     bytes[..8].copy_from_slice(&process.to_ne_bytes());
     bytes[8..].copy_from_slice(&thread.to_ne_bytes());

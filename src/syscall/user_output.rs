@@ -1,5 +1,5 @@
-//! Fault preparation precedes resource locking. A bounded resident writer is
-//! usable only during the callback, while the original process root is held.
+//! 資源のロック前にフォルトを処理する。長さを制限した常駐領域への書き込みは、
+//! 元のプロセスルートを保持するコールバック中だけ許す。
 use mnu_abi::status::Error;
 
 pub(crate) fn with_user_output_native<T>(
@@ -14,28 +14,29 @@ pub(crate) fn with_user_output_native<T>(
     let end = address
         .checked_add(maximum as u64)
         .ok_or(Error::InvalidAddress)?;
-    // This may resolve COW or call a provider. No resource lock is held yet.
+    // COW の解決やプロバイダ呼び出しが起こり得る。資源はまだロックしていない。
     super::fault_in_user_range(table, address, maximum as u64, true)?;
     let pid = super::security::current_process_id().ok_or(Error::InvalidAddress)?;
+    let mut copy = |bytes: &[u8]| {
+        if bytes.len() > maximum {
+            return Err(Error::InvalidArgument);
+        }
+        // 全ページが書き込み可能なので COW やプロバイダの準備に入らない。
+        // コールバックが終わるまでマッピングの排他を保持する。
+        crate::mem::paging::copy_to_user_in_table(table, address, bytes)
+            .map_err(super::usercopy_error::resident)
+    };
+
     crate::task::with_process_mut(pid, |process| {
         if process.page_table() != Some(table) {
             return Err(Error::InvalidAddress);
         }
         crate::mem::mapping_admission::check_native(process.memory_regions(), address, end)?;
-        // A concurrent unmap, refresh or protection change may have won after
-        // fault preparation. Never invoke the resource callback in that case.
+        // フォルト準備後に並行するマップ解除、更新、保護変更が先行した場合は、
+        // 資源のコールバックを呼び出さない。
         if !crate::mem::paging::is_user_range_writable_in_table(table, address, maximum as u64) {
             return Err(Error::NotReady);
         }
-        let mut copy = |bytes: &[u8]| {
-            if bytes.len() > maximum {
-                return Err(Error::InvalidArgument);
-            }
-            // All pages are writable, so this path cannot enter COW/provider
-            // preparation. Mapping exclusion is retained through the callback.
-            crate::mem::paging::copy_to_user_in_table(table, address, bytes)
-                .map_err(super::usercopy_error::resident)
-        };
         operation(&mut copy)
     })
     .unwrap_or(Err(Error::InvalidAddress))

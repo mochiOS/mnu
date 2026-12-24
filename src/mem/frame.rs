@@ -27,8 +27,8 @@ static FRAME_ALLOCATOR: Mutex<Option<MnuFrameAllocator>> = Mutex::new(None);
 pub(crate) struct MnuFrameAllocator {
     /// メモリマップ
     memory_map: &'static [MemoryRegion],
-    // The boot map is immutable. Recycled frames usually come from the same
-    // usable span, even after the bump cursor has moved to a different one.
+    // 起動時のメモリマップは不変。新規割り当てが次の領域に移っても、
+    // 再利用するフレームは同じ領域に集中することが多い。
     recent_usable: core::ops::Range<u64>,
     /// バンプアロケータの次フレームインデックス
     next_frame: usize,
@@ -203,16 +203,15 @@ impl MnuFrameAllocator {
         if self.recent_usable.contains(&phys_addr) {
             return true;
         }
-        for region in self.memory_map {
-            if region.region_type != MemoryType::Usable || phys_addr < region.start {
-                continue;
-            }
-            if let Some(end) = region.start.checked_add(region.len) {
-                if phys_addr < end {
-                    self.recent_usable = region.start..end;
-                    return true;
-                }
-            }
+        let span = self
+            .memory_map
+            .iter()
+            .filter(|region| region.region_type == MemoryType::Usable && phys_addr >= region.start)
+            .filter_map(|region| Some(region.start..region.start.checked_add(region.len)?))
+            .find(|span| span.contains(&phys_addr));
+        if let Some(span) = span {
+            self.recent_usable = span;
+            return true;
         }
         false
     }
@@ -237,15 +236,17 @@ impl MnuFrameAllocator {
             return false;
         }
         let expected_cookie = self.free_cookie(phys_addr);
-        if let Some((_, cookie)) = self.read_frame_meta(phys_addr) {
-            if cookie == expected_cookie {
-                crate::audit::log(
-                    crate::audit::AuditEventKind::Quarantine,
-                    "frame double free detected",
-                );
-                return false;
-            }
+        if self
+            .read_frame_meta(phys_addr)
+            .is_some_and(|(_, cookie)| cookie == expected_cookie)
+        {
+            crate::audit::log(
+                crate::audit::AuditEventKind::Quarantine,
+                "frame double free detected",
+            );
+            return false;
         }
+
         self.quarantine_push(phys_addr);
         true
     }
@@ -282,31 +283,90 @@ impl MnuFrameAllocator {
         }
         let min_phys = (self.next_frame as u64).saturating_mul(4096);
         let bytes = (page_count as u64).saturating_mul(4096);
-        for (index, region) in self.memory_map.iter().enumerate().skip(self.next_region) {
-            performance::record_frame_region_examined();
-            if region.region_type != MemoryType::Usable || region.len < bytes {
-                continue;
-            }
-            let region_start = Self::align_up(region.start, 4096);
-            let region_end = region.start.saturating_add(region.len) & !0xfffu64;
-            if region_end <= region_start {
-                continue;
-            }
-            let phys_addr = core::cmp::max(region_start, min_phys);
-            let end = phys_addr.checked_add(bytes)?;
-            if end > region_end {
-                continue;
-            }
-            self.next_region = index;
-            self.next_frame = (end / 4096) as usize;
-            self.record_allocation(page_count);
-            performance::record_frame_bump_hit();
-            return Some(PhysFrame::containing_address(PhysAddr::new(phys_addr)));
+        let mut available = self.bump_regions(bytes).map(|(index, start, limit)| {
+            let address = start.max(min_phys);
+            (index, address, address.checked_add(bytes), limit)
+        });
+
+        // 加算があふれた場合はその時点で中止し、次の領域へ進まない。
+        let candidate = available.find(|(_, _, end, limit)| end.is_none_or(|end| end <= *limit));
+        let Some((index, phys_addr, end, _)) = candidate else {
+            performance::record_frame_failure(
+                performance::FrameAllocationFailure::ContiguousUnavailable,
+            );
+            return None;
+        };
+        let end = end?;
+
+        self.next_region = index;
+        self.next_frame = (end / 4096) as usize;
+        self.record_allocation(page_count);
+        performance::record_frame_bump_hit();
+        Some(PhysFrame::containing_address(PhysAddr::new(phys_addr)))
+    }
+
+    fn bump_regions(&self, bytes: u64) -> impl Iterator<Item = (usize, u64, u64)> + 'static {
+        self.memory_map
+            .iter()
+            .enumerate()
+            .skip(self.next_region)
+            .inspect(|_| performance::record_frame_region_examined())
+            .filter(move |(_, region)| {
+                region.region_type == MemoryType::Usable && region.len >= bytes
+            })
+            .map(|(index, region)| {
+                let start = Self::align_up(region.start, 4096);
+                let end = region.start.saturating_add(region.len) & !0xfff;
+                (index, start, end)
+            })
+            .filter(|(_, start, end)| start < end)
+    }
+
+    fn discard_free_list(&mut self) {
+        self.free_list_head = 0;
+        performance::clear_frame_recycled();
+    }
+
+    fn take_recycled(&mut self) -> Option<PhysFrame> {
+        let phys = self.free_list_head;
+        if phys == 0 {
+            return None;
         }
-        performance::record_frame_failure(
-            performance::FrameAllocationFailure::ContiguousUnavailable,
-        );
-        None
+        if phys & 0xfff != 0 || !self.is_usable_frame_addr(phys) {
+            crate::warn!("frame allocator free list corruption at {:#x}", phys);
+            crate::audit::log(
+                crate::audit::AuditEventKind::Fault,
+                "frame free list corruption",
+            );
+            self.discard_free_list();
+            return None;
+        }
+
+        let Some((next, cookie)) = self.read_frame_meta(phys) else {
+            self.discard_free_list();
+            return None;
+        };
+        if cookie != self.free_cookie(phys) {
+            crate::warn!("frame allocator cookie mismatch at {:#x}", phys);
+            crate::audit::log(
+                crate::audit::AuditEventKind::Memory,
+                "frame cookie mismatch",
+            );
+            self.discard_free_list();
+            return None;
+        }
+
+        // 先頭が正当なら、後続の参照が壊れていてもこの一枚は再利用できる。
+        if next == 0 || (next & 0xfff == 0 && self.is_usable_frame_addr(next)) {
+            self.free_list_head = next;
+            performance::remove_frame_recycled();
+        } else {
+            self.discard_free_list();
+        }
+        self.clear_frame_meta(phys);
+        self.record_allocation(1);
+        performance::record_frame_free_list_hit();
+        Some(PhysFrame::containing_address(PhysAddr::new(phys)))
     }
 
     fn record_allocation(&self, page_count: usize) {
@@ -319,10 +379,12 @@ impl MnuFrameAllocator {
         let mut bump_free_pages = 0u64;
         let mut largest_contiguous_pages = 0u64;
 
-        for region in self.memory_map.iter().skip(self.next_region) {
-            if region.region_type != MemoryType::Usable {
-                continue;
-            }
+        let usable = self
+            .memory_map
+            .iter()
+            .skip(self.next_region)
+            .filter(|region| region.region_type == MemoryType::Usable);
+        for region in usable {
             let start = Self::align_up(region.start, 4096).max(min_phys);
             let end = region.start.saturating_add(region.len) & !0xfff;
             let pages = end.saturating_sub(start) / 4096;
@@ -367,6 +429,20 @@ pub(crate) fn zero_frame(frame: PhysFrame) -> Result<()> {
     Ok(())
 }
 
+fn next_region(
+    regions: impl Iterator<Item = (usize, u64, u64)>,
+    minimum: u64,
+    cursor: &mut usize,
+) -> Option<(usize, u64, u64)> {
+    for (index, start, end) in regions {
+        if start.max(minimum) < end {
+            return Some((index, start, end));
+        }
+        *cursor = index.saturating_add(1);
+    }
+    None
+}
+
 unsafe impl FrameAllocator<Size4KiB> for MnuFrameAllocator {
     #[cfg(target_arch = "aarch64")]
     unsafe fn deallocate_frame(&mut self, frame: PhysFrame) -> bool {
@@ -378,73 +454,14 @@ unsafe impl FrameAllocator<Size4KiB> for MnuFrameAllocator {
             self.release_quarantine_oldest();
         }
 
-        // フリーリストから再利用
-        if self.free_list_head != 0 {
-            let phys = self.free_list_head;
-            if phys & 0xfff != 0 || !self.is_usable_frame_addr(phys) {
-                crate::warn!("frame allocator free list corruption at {:#x}", phys);
-                crate::audit::log(
-                    crate::audit::AuditEventKind::Fault,
-                    "frame free list corruption",
-                );
-                self.free_list_head = 0;
-                performance::clear_frame_recycled();
-            } else {
-                match self.read_frame_meta(phys) {
-                    Some((next, cookie)) if cookie == self.free_cookie(phys) => {
-                        if next != 0 && next & 0xfff == 0 && self.is_usable_frame_addr(next) {
-                            self.free_list_head = next;
-                            performance::remove_frame_recycled();
-                        } else {
-                            self.free_list_head = 0;
-                            if next == 0 {
-                                performance::remove_frame_recycled();
-                            } else {
-                                performance::clear_frame_recycled();
-                            }
-                        }
-                        self.clear_frame_meta(phys);
-                        self.record_allocation(1);
-                        performance::record_frame_free_list_hit();
-                        return Some(PhysFrame::containing_address(PhysAddr::new(phys)));
-                    }
-                    Some(_) => {
-                        crate::warn!("frame allocator cookie mismatch at {:#x}", phys);
-                        crate::audit::log(
-                            crate::audit::AuditEventKind::Memory,
-                            "frame cookie mismatch",
-                        );
-                        self.free_list_head = 0;
-                        performance::clear_frame_recycled();
-                    }
-                    None => {
-                        self.free_list_head = 0;
-                        performance::clear_frame_recycled();
-                    }
-                }
-            }
+        if let Some(frame) = self.take_recycled() {
+            return Some(frame);
         }
 
-        // バンプアロケータから新規割り当て
         let min_phys = (self.next_frame as u64).saturating_mul(4096);
-        for (index, region) in self.memory_map.iter().enumerate().skip(self.next_region) {
-            performance::record_frame_region_examined();
-            if region.region_type != MemoryType::Usable || region.len < 4096 {
-                continue;
-            }
-
-            let region_start = Self::align_up(region.start, 4096);
-            let region_end = region.start.saturating_add(region.len) & !0xfffu64;
-            if region_end <= region_start {
-                continue;
-            }
-
-            let phys_addr = core::cmp::max(region_start, min_phys);
-            if phys_addr >= region_end {
-                self.next_region = index.saturating_add(1);
-                continue;
-            }
-
+        let selected = next_region(self.bump_regions(4096), min_phys, &mut self.next_region);
+        if let Some((index, start, _)) = selected {
+            let phys_addr = start.max(min_phys);
             self.next_region = index;
             self.next_frame = (phys_addr / 4096 + 1) as usize;
             self.record_allocation(1);
@@ -489,9 +506,8 @@ pub fn allocate_frame() -> Result<PhysFrame> {
         .ok_or(Kernel::Memory(Memory::OutOfMemory))
 }
 
-/// Fill empty slots from the ordinary allocator under one bounded lock.
-/// On error the caller still owns every populated slot, including the prefix
-/// allocated here. Pre-retained slots never consume the injection budget.
+/// 一回のロックで空き枠だけにフレームを割り当てる。
+/// 途中で失敗しても割り当て済みの枠は呼び出し元が所有する。既存の枠は失敗注入の回数に含めない。
 pub(super) fn allocate_missing(frames: &mut [Option<u64>]) -> Result<()> {
     let mut guard = lock_allocator();
     let Some(allocator) = guard.as_mut() else {
@@ -505,15 +521,16 @@ pub(super) fn allocate_missing(frames: &mut [Option<u64>]) -> Result<()> {
         if take_injected_allocation_failure() {
             return Err(Kernel::Memory(Memory::OutOfMemory));
         }
-        let frame = allocator.allocate_frame().ok_or(Kernel::Memory(Memory::OutOfMemory))?;
+        let frame = allocator
+            .allocate_frame()
+            .ok_or(Kernel::Memory(Memory::OutOfMemory))?;
         *slot = Some(frame.start_address().as_u64());
     }
     Ok(())
 }
 
-/// Require a single unused extent beyond the bump cursor. Recycled pages
-/// can keep the cursor near a region boundary for many allocations, even
-/// with ample RAM in the next region. Never count recycled or quarantined RAM.
+/// 新規割り当て位置以降の連続した未使用領域を探す。再利用が続くと割り当て位置は
+/// 領域の境界に長く留まる。再利用中や隔離中のフレームは空き容量に含めない。
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn has_fault_headroom() -> bool {
     let guard = lock_allocator();
@@ -521,15 +538,17 @@ pub(crate) fn has_fault_headroom() -> bool {
         return false;
     };
     let next = (allocator.next_frame as u64).saturating_mul(4096);
-    allocator.memory_map.iter().skip(allocator.next_region).any(|region| {
-        if region.region_type != MemoryType::Usable {
-            return false;
-        }
-        // Match allocate_frame's alignment and usable-region selection.
-        let start = MnuFrameAllocator::align_up(region.start, 4096).max(next);
-        let end = region.start.saturating_add(region.len) & !0xfff;
-        end.saturating_sub(start) >= 16 * 1024 * 1024
-    })
+    allocator
+        .memory_map
+        .iter()
+        .skip(allocator.next_region)
+        .filter(|region| region.region_type == MemoryType::Usable)
+        .any(|region| {
+            // 通常の割り当てと同じ境界と領域の選択条件を使う。
+            let start = MnuFrameAllocator::align_up(region.start, 4096).max(next);
+            let end = region.start.saturating_add(region.len) & !0xfff;
+            end.saturating_sub(start) >= 16 * 1024 * 1024
+        })
 }
 
 pub fn allocate_zeroed_frame() -> Result<PhysFrame> {

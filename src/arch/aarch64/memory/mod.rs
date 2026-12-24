@@ -1,6 +1,5 @@
-//! VM-facing address and descriptor types. Logical flags retain the shared
-//! VM policy representation; only this backend encodes AArch64 hardware bits.
-/// Kernel allocations must stay in TTBR1 when a process replaces TTBR0.
+//! VM 向けのアドレスと記述子。共通の論理フラグを AArch64 のハードウェアビットに符号化する。
+/// プロセスが TTBR0 を置き換えてもカーネル割り当ては TTBR1 に残す。
 pub const KERNEL_HEAP_START: usize = 0xffff_8800_0000_0000;
 mod address;
 mod control;

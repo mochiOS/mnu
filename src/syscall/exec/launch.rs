@@ -1,11 +1,11 @@
 use mnu_abi::process_image::StartupImage;
 
-/// Kernel-internal launch mechanism. A userspace label or executable identity
-/// cannot select bootstrap authority or change scheduling/return semantics.
+/// カーネル内部の起動機構。ユーザー側のラベルや実行識別子では
+/// 初期起動権限を選択できず、スケジューリングや復帰の挙動も変更できない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ImageLaunch<'a> {
     Bootstrap(Option<StartupImage<'a>>),
-    /// Digest of the kernel-owned bytes already matched to the launch permit.
+    /// 起動許可と照合済みのカーネル所有バイト列のダイジェスト。
     Created(StartupImage<'a>, [u8; 32]),
 }
 
@@ -22,7 +22,7 @@ impl<'a> ImageLaunch<'a> {
     }
 }
 
-/// Complete authority for an image, never an optional fallback to ambient state.
+/// イメージの権限をすべて明示し、暗黙の権限には依存しない。
 pub(super) struct LaunchSecurity {
     pub capabilities: crate::capability::CapabilitySet,
     pub authorities: crate::capability::KernelAuthoritySet,
@@ -30,8 +30,7 @@ pub(super) struct LaunchSecurity {
     pub application_identity: Option<crate::task::process::ApplicationIdentity>,
 }
 
-/// Image construction consumes one explicit description, rather than ordered
-/// optional arguments whose combinations have to be remembered by callers.
+/// イメージ構築に必要な引数とその組み合わせを一つの記述にまとめる。
 pub(super) struct PreparedLaunch<'a> {
     pub data: &'a [u8],
     pub process_name: &'a str,

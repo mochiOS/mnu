@@ -1,4 +1,4 @@
-//! Adapter from shared VM page operations to the native AArch64 mapper.
+//! 共通 VM のページ操作を AArch64 のマッピング処理に接続する。
 use super::{
     page_table::PageTableEntry, FrameAllocator, Page, PageSize, PageTable, PageTableFlags as Flags,
     PhysAddr, PhysFrame, Size4KiB, VirtAddr,
@@ -15,12 +15,14 @@ pub enum MapToError<S: PageSize> {
     InvalidPermissions,
     UnsupportedConfiguration,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranslateError {
     PageNotMapped,
     ParentEntryHugePage,
     InvalidFrameAddress(PhysAddr),
 }
+
 #[derive(Debug)]
 pub enum UnmapError {
     PageNotMapped,
@@ -31,16 +33,15 @@ pub enum UnmapError {
 pub struct MapperFlush<S: PageSize> {
     page: Page<S>,
 }
+
 impl<S: PageSize> MapperFlush<S> {
-    /// Consume a deferred-flush token. The ARM backend conservatively completes
-    /// invalidation even when shared VM code knows its root is inactive: a root
-    /// can still have cached translations from an earlier ASID assignment.
+    /// 遅延フラッシュの要求を消費する。休止中のルートでも以前の ASID の変換が残り得るため、ARM では必ず無効化を完了する。
     pub fn ignore(self) {
         self.flush();
     }
+
     pub fn flush(self) {
-        // SAFETY: VM mapping operations run at EL1 with roots retained under
-        // writer exclusion. The broadcast includes global and ASID entries.
+        // EL1 で VM が書き込みを排他し、ルートを保持している。全体と ASID 別の両項目を無効化する。
         unsafe { native::invalidate_page(self.page.start_address().as_u64()) };
     }
 }
@@ -69,6 +70,7 @@ pub trait Mapper<S: PageSize> {
         flags: Flags,
     ) -> Result<MapperFlush<S>, TranslateError>;
 }
+
 pub trait Translate {
     fn translate_addr(&self, address: VirtAddr) -> Option<PhysAddr>;
 }
@@ -79,24 +81,26 @@ pub struct OffsetPageTable<'a> {
 }
 
 impl<'a> OffsetPageTable<'a> {
-    /// # Safety
-    /// Root and walk frames must stay pinned and exclusively editable for this
-    /// lifetime. Every physical table must be accessible through the supplied
-    /// linear offset. The VM retains backing ownership and writer exclusion.
+    /// # 安全条件
+    /// 有効期間中はルートと全中間テーブルを固定し、排他的に編集できること。指定した線形オフセットで全テーブルにアクセスできること。
+    /// VM が裏付けを所有し、書き込みを排他する。
     pub unsafe fn new(root: &'a mut PageTable, offset: VirtAddr) -> Self {
         Self { root, offset }
     }
+
     fn physical_root(&self) -> u64 {
         self.root as *const PageTable as u64 - self.offset.as_u64()
     }
+
     unsafe fn table(&self, physical: PhysAddr) -> &PageTable {
         unsafe { &*((physical.as_u64() + self.offset.as_u64()) as *const PageTable) }
     }
+
     fn index(address: VirtAddr, level: usize) -> usize {
         ((address.as_u64() >> (39 - 9 * level)) & 511) as usize
     }
-    /// Inspect vacancy without treating a suspended/reserved descriptor as
-    /// free. The constructor's table lifetime and writer exclusion still apply.
+
+    /// 休止・予約された記述子を空き扱いせず調べる。構築時のテーブル寿命と排他の条件を守ること。
     pub(crate) fn page_is_vacant(&self, page: Page) -> bool {
         let mut table = self.root as *const PageTable;
         for level in 0..4 {
@@ -112,6 +116,7 @@ impl<'a> OffsetPageTable<'a> {
         }
         false
     }
+
     fn leaf(&self, page: Page) -> Result<*mut PageTableEntry, TranslateError> {
         let mut table = self.root as *const PageTable;
         for level in 0..3 {
@@ -126,8 +131,7 @@ impl<'a> OffsetPageTable<'a> {
             table = unsafe { self.table(entry.addr()) } as *const PageTable;
         }
         let index = Self::index(page.start_address(), 3);
-        // SAFETY: The unsafe constructor binds all tables to the retained root
-        // and VM exclusion. Mutating this pointer additionally requires &mut self.
+        // 構築時に全テーブルの保持と VM の排他を保証している。ポインタ経由の変更にはさらに &mut self が必要。
         Ok(unsafe { PageTable::raw_entry(table.cast_mut(), index) }.cast())
     }
 }
@@ -138,9 +142,8 @@ struct Tables<'a, A> {
     release_failed: bool,
 }
 
-// SAFETY: FrameAllocator owns each frame and the OffsetPageTable constructor
-// guarantees the linear table mapping. Unpublished allocation rollback returns
-// frames through that same allocator; a failed return is reported explicitly.
+// FrameAllocator が各フレームを所有し、OffsetPageTable の構築時に線形マッピングを保証する。
+// 未公開フレームは元のアロケーターに返し、返却失敗は明示的に報告する。
 unsafe impl<A: FrameAllocator<Size4KiB>> native::TableMemory for Tables<'_, A> {
     fn allocate_table(&mut self) -> Result<u64, native::Error> {
         let frame = self
@@ -152,14 +155,16 @@ unsafe impl<A: FrameAllocator<Size4KiB>> native::TableMemory for Tables<'_, A> {
             self.release_failed |= !unsafe { self.allocator.deallocate_frame(frame) };
             return Err(native::Error::InvalidAddress);
         };
-        // SAFETY: A fresh frame has no published mappings or walker references.
+        // 新しいフレームには公開済みのマッピングもウォーカーからの参照もない。
         unsafe { (&mut *(address as *mut PageTable)).clear() };
         Ok(physical)
     }
+
     unsafe fn free_table(&mut self, physical: u64) {
         let frame = PhysFrame::containing_address(PhysAddr::new(physical));
         self.release_failed |= !unsafe { self.allocator.deallocate_frame(frame) };
     }
+
     unsafe fn table_ptr(&self, physical: u64) -> *mut native::PageTable {
         (physical + self.offset) as *mut native::PageTable
     }
@@ -182,6 +187,7 @@ impl Mapper<Size4KiB> for OffsetPageTable<'_> {
             };
         unsafe { self.map_to_with_table_flags(page, frame, flags, parent, allocator) }
     }
+
     unsafe fn map_to_with_table_flags<A: FrameAllocator<Size4KiB>>(
         &mut self,
         page: Page,
@@ -253,6 +259,7 @@ impl Mapper<Size4KiB> for OffsetPageTable<'_> {
         current[page.p1_index()].set_addr(frame.start_address(), flags);
         Ok(MapperFlush { page })
     }
+
     fn translate_page(&self, page: Page) -> Result<PhysFrame, TranslateError> {
         let entry = unsafe { &*self.leaf(page)? };
         if !entry.flags().contains(Flags::PRESENT) {
@@ -260,6 +267,7 @@ impl Mapper<Size4KiB> for OffsetPageTable<'_> {
         }
         Ok(PhysFrame::containing_address(entry.addr()))
     }
+
     fn unmap(&mut self, page: Page) -> Result<(PhysFrame, MapperFlush<Size4KiB>), UnmapError> {
         let entry = self.leaf(page).map_err(|error| match error {
             TranslateError::ParentEntryHugePage => UnmapError::ParentEntryHugePage,
@@ -273,6 +281,7 @@ impl Mapper<Size4KiB> for OffsetPageTable<'_> {
         entry.set_unused();
         Ok((frame, MapperFlush { page }))
     }
+
     unsafe fn update_flags(
         &mut self,
         page: Page,

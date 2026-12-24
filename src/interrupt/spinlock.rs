@@ -23,10 +23,10 @@ unsafe impl<T: Send> Send for SpinLock<T> {}
 impl<T> SpinLock<T> {
     /// 新しいスピンロックを作成
     ///
-    /// ## Arguments
+    /// ## 引数
     /// - `data`: ロックで保護されるデータ
     ///
-    /// ## Returns
+    /// ## 戻り値
     /// - `SpinLock<T>`: 新しいスピンロックインスタンス
     pub const fn new(data: T) -> Self {
         Self {
@@ -40,10 +40,10 @@ impl<T> SpinLock<T> {
     /// ロック取得時に割込みフラグの状態を保存し、
     /// 割込みを無効化する
     ///
-    /// ## Arguments
+    /// ## 引数
     /// - `&self`: スピンロックの参照
     ///
-    /// ## Returns
+    /// ## 戻り値
     /// - `SpinLockGuard<'_, T>`: ロックガード。ドロップ時にロックを解放し、割込み状態を復元する
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         // 現在の割込みフラグを保存
@@ -58,11 +58,7 @@ impl<T> SpinLock<T> {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            // ロックが取得できるまでスピン
-            while self.locked.load(Ordering::Relaxed) {
-                crate::mem::tlb_shootdown::service_pending();
-                core::hint::spin_loop();
-            }
+            self.wait_for_unlock();
         }
 
         SpinLockGuard {
@@ -71,14 +67,21 @@ impl<T> SpinLock<T> {
         }
     }
 
+    fn wait_for_unlock(&self) {
+        while self.locked.load(Ordering::Relaxed) {
+            crate::mem::tlb_shootdown::service_pending();
+            core::hint::spin_loop();
+        }
+    }
+
     /// ロックを試行（割込みを無効化）
     ///
     /// ロックが既に取得されている場合はNoneを返す
     ///
-    /// ## Arguments
+    /// ## 引数
     /// - `&self`: スピンロックの参照
     ///
-    /// ## Returns
+    /// ## 戻り値
     /// - `Option<SpinLockGuard<'_, T>>`: ロックガード。ロックが取得できた場合はSome、そうでない場合はNone
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let interrupt_enabled = crate::arch::interrupts::are_enabled();
@@ -90,30 +93,29 @@ impl<T> SpinLock<T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            Some(SpinLockGuard {
+            return Some(SpinLockGuard {
                 lock: self,
                 interrupt_enabled,
-            })
-        } else {
-            // ロック取得失敗、割込み状態を復元
-            if interrupt_enabled {
-                crate::arch::interrupts::enable();
-            }
-            None
+            });
         }
+
+        if interrupt_enabled {
+            crate::arch::interrupts::enable();
+        }
+        None
     }
 
     /// 内部データへの可変参照を取得（unsafe）
     ///
     /// 呼び出し側は、他のスレッドがデータにアクセスしていないことを保証する必要がある
     ///
-    /// ## Arguments
+    /// ## 引数
     /// - `&self`: スピンロックの参照
     ///
-    /// ## Returns
+    /// ## 戻り値
     /// - `&mut T`: 内部データへの可変参照
     ///
-    /// # Safety
+    /// # 安全条件
     /// 呼び出し側は、現在このロックを保持しているか、他スレッドから同時アクセスされないことを保証する必要がある。
     pub unsafe fn force_unlock(&self) {
         self.locked.store(false, Ordering::Release);
@@ -131,7 +133,7 @@ impl<T> SpinLock<T> {
 ///
 /// ドロップ時に自動的にロックを解放し、割込み状態を復元する
 ///
-/// ## Lifetime Parameters
+/// ## ライフタイム引数
 /// - `'a`: スピンロックのライフタイム
 pub struct SpinLockGuard<'a, T> {
     /// 保護されるスピンロックへの参照

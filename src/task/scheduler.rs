@@ -8,9 +8,8 @@ use self::time_slice::time_slice_ticks_for_thread;
 use super::context::switch_to_thread_with_slots;
 use super::ids::{ThreadId, ThreadState};
 use super::thread::{
-    THREAD_QUEUE, current_thread_id, current_thread_slot, remove_thread, set_current_thread,
-    set_thread_state, set_thread_state_at_slot, with_thread, with_thread_at_slot_mut,
-    with_thread_mut,
+    current_thread_id, current_thread_slot, remove_thread, set_current_thread, set_thread_state,
+    set_thread_state_at_slot, with_thread, with_thread_at_slot_mut, with_thread_mut, THREAD_QUEUE,
 };
 
 /// CPUごとのタイムスライス

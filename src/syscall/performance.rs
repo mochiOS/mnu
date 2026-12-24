@@ -21,7 +21,7 @@ pub fn snapshot(output: u64, output_len: u64) -> u64 {
         let copy_len = usize::try_from(output_len)
             .unwrap_or(usize::MAX)
             .min(available);
-        // The fixed-layout snapshot remains alive until copy_to_user returns.
+        // 固定レイアウトのスナップショットは copy_to_user から戻るまで有効。
         let bytes = unsafe {
             core::slice::from_raw_parts(
                 (&snapshot as *const mnu_abi::performance::KernelPerformanceSnapshot).cast::<u8>(),

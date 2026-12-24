@@ -1,5 +1,6 @@
-//! Serialize native image capture/replacement with thread construction. This gate
-//! contains no userspace policy, names, paths or POSIX state.
+//! イメージの取得・置換とスレッド作成を直列化する。
+//! ユーザー空間のポリシー、名前、パス、POSIX の状態は扱わない。
+
 use super::ProcessId;
 use crate::interrupt::spinlock::SpinLock;
 use alloc::collections::BTreeMap;
@@ -38,11 +39,12 @@ pub(crate) fn begin_image_transition(process: ProcessId) -> Option<ImageTransiti
 impl Drop for ThreadCreation {
     fn drop(&mut self) {
         let mut activity = ACTIVITY.lock();
-        if let Some(state) = activity.get_mut(&self.0) {
-            state.creators -= 1;
-            if state.creators == 0 && !state.exclusive {
-                activity.remove(&self.0);
-            }
+        let Some(state) = activity.get_mut(&self.0) else {
+            return;
+        };
+        state.creators -= 1;
+        if state.creators == 0 && !state.exclusive {
+            activity.remove(&self.0);
         }
     }
 }

@@ -1,8 +1,7 @@
-//! AArch64 SVC entry and retained EL1/EL0 address-space selection.
+//! AArch64 の SVC 入口と EL1/EL0 のアドレス空間選択。
 use crate::arch::exception::ExceptionFrame;
 
-/// SVC uses VBAR_EL1 installed by exception initialization, not x86 MSRs.
-/// The privileged CPU-local pointer has already been bound from boot metadata.
+/// SVC は例外初期化で設定した VBAR_EL1 を使う。特権 CPU 固有ポインタは起動情報から設定済み。
 pub fn init_syscall_current_cpu() {
     crate::percpu::init_current_cpu(crate::arch::stack_pointer());
     verify_kernel_page_table_before_rust();
@@ -19,14 +18,12 @@ pub fn update_kernel_rsp(stack: u64) {
     crate::percpu::set_syscall_kernel_rsp(stack);
 }
 
-/// Retain the owned EL1 exception stack. The final EL0 transition installs it
-/// in SP_EL1; a kernel continuation must retain its currently active SP.
+/// 所有する EL1 例外スタックを保持し、最後の EL0 遷移で SP_EL1 に設定する。カーネルの実行継続中は現 SP を維持する。
 pub fn install_kernel_stack(stack: u64) {
     update_kernel_rsp(stack);
 }
 
-/// TTBR1 is the retained privileged root, independently of process TTBR0.
-/// No CR3-style switch is needed, but an unexpected root must never be accepted.
+/// 特権ルート TTBR1 はプロセスの TTBR0 から独立している。CR3 型の切り替えは不要だが、想定外のルートは拒否する。
 pub fn verify_kernel_page_table_before_rust() {
     let expected = crate::percpu::kernel_page_table_root();
     let active = crate::arch::memory::active_kernel_root()
@@ -42,9 +39,8 @@ pub fn switch_to_kernel_page_table() -> u64 {
     0
 }
 
-/// Called only with the complete, kernel-owned frame retained on the current
-/// thread's EL1 stack. IRQs remain masked until that frame is returned by ERET.
-/// A rejected origin/immediate is left for ordinary exception policy.
+/// 現スレッドの EL1 スタックに完全なカーネル所有フレームを保持した状態でのみ呼ぶ。ERET まで IRQ をマスクする。
+/// 拒否した呼び出し元と即値は通常の例外処理に委ねる。
 pub(crate) fn handle_svc(frame: &mut ExceptionFrame) -> bool {
     let Some((number, arguments)) = frame.syscall_request() else {
         return false;
@@ -53,8 +49,7 @@ pub(crate) fn handle_svc(frame: &mut ExceptionFrame) -> bool {
         return false;
     };
     let result = crate::syscall::entry_dispatch::dispatch_from_user(number, arguments);
-    // A blocking call may have switched stacks/TTBR0. Metadata and upcall
-    // selection belong to the thread whose saved EL1 stack actually resumed.
+    // 待機中にスタックや TTBR0 が変わる場合がある。メタデータとアップコールには実際に EL1 スタックを再開したスレッドを使う。
     crate::arch::interrupts::disable();
     if !frame.set_syscall_result(result) {
         crate::task::scheduler::exit_current_process(u64::MAX);
@@ -63,7 +58,7 @@ pub(crate) fn handle_svc(frame: &mut ExceptionFrame) -> bool {
     finish_user_trap(frame, id)
 }
 
-/// Retain EL0 registers/TLS before a synchronous trap can block or schedule.
+/// 同期トラップで待機やスケジュールを行う前に EL0 のレジスタと TLS を保持する。
 pub(crate) fn retain_user_trap(frame: &ExceptionFrame) -> Option<crate::task::ThreadId> {
     crate::arch::interrupts::disable();
     crate::percpu::install_current_cpu_state();
@@ -86,7 +81,7 @@ pub(crate) fn retain_user_trap(frame: &ExceptionFrame) -> Option<crate::task::Th
     Some(id)
 }
 
-/// Rejoin the current thread's TTBR0/TLS after a possibly blocking trap.
+/// 待機し得るトラップの後で現スレッドの TTBR0 と TLS に戻る。
 pub(crate) fn finish_user_trap(frame: &ExceptionFrame, id: crate::task::ThreadId) -> bool {
     crate::arch::interrupts::disable();
     if crate::task::current_thread_id() != Some(id) {

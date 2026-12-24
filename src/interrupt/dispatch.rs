@@ -7,8 +7,7 @@ static IRQ_HANDLERS: Mutex<[Option<IrqHandler>; 16]> = Mutex::new([None; 16]);
 pub fn register_handler(irq: u8, handler: IrqHandler) -> i32 {
     #[cfg(target_arch = "aarch64")]
     {
-        // This legacy API addresses PIC lines, not assigned GIC resources.
-        // Native devices use the mDriver/EL2 ownership and event transport.
+        // 旧 API の対象は PIC 回線に限る。GIC の割り当てを受けるデバイスは mDriver/EL2 が管理しイベントを配送する。
         let _ = (irq, handler);
         return -95;
     }

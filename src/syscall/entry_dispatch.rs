@@ -1,4 +1,4 @@
-//! Shared native-call lifetime policy, independent of the CPU entry ABI.
+//! CPU の呼び出し ABI に依存しない、ネイティブ呼び出しの寿命管理。
 
 pub(super) fn dispatch_from_user(num: u64, args: [u64; 6]) -> u64 {
     let current_tid = crate::task::current_thread_id();
@@ -11,8 +11,8 @@ pub(super) fn dispatch_from_user(num: u64, args: [u64; 6]) -> u64 {
     }
 
     let ret = super::dispatch(num, args[0], args[1], args[2], args[3], args[4], args[5]);
-    // A remote wake during dispatch cannot preempt kernel work. Keep the syscall
-    // marked active across the switch so this continuation stays on its CPU.
+    // 別 CPU からの起床は処理中のカーネルに割り込めない。
+    // 切替中もシステムコールを実行中として扱い、同じ CPU で処理を再開する。
     if crate::task::scheduler::remote_wake_pending()
         && current_tid.is_some_and(|id| {
             crate::task::with_thread(id, |thread| {
@@ -23,8 +23,8 @@ pub(super) fn dispatch_from_user(num: u64, args: [u64; 6]) -> u64 {
         crate::task::schedule_and_switch();
     }
 
-    // Termination can race the switch. Check it and finish the syscall
-    // under one queue lock, and release the lock before exiting the task.
+    // 切替中の終了要求に備え、終了確認とシステムコール完了を同じキューロックで保護する。
+    // タスク終了前にロックを解放する。
     let finish = |thread: &mut crate::task::Thread| {
         if thread.state() == crate::task::ThreadState::Terminated {
             return true;

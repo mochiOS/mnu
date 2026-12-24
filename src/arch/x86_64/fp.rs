@@ -1,4 +1,4 @@
-//! Retained x87/SSE state for the existing x86 upcall return path.
+//! x86 アップコール復帰用に保持する x87/SSE 状態。
 use super::context::FxSaveArea;
 use super::exception::UserUpcallContext;
 
@@ -15,8 +15,7 @@ impl State {
     }
 
     pub(crate) fn capture(&mut self, _context: &UserUpcallContext) {
-        // The area is initialized when the Thread is created, preserving the
-        // existing capture timing rather than clearing live SSE registers here.
+        // Thread 作成時に領域を初期化する。ここで使用中の SSE レジスタを消去せず従来の保存時点を保つ。
         self.inner.save_current();
     }
 
@@ -29,7 +28,7 @@ impl State {
         _context: &UserUpcallContext,
         bytes: [u8; 512],
     ) -> Option<Self> {
-        // Preserve the kernel-captured MXCSR mask and reserved-byte filtering.
+        // カーネルで取得した MXCSR マスクと予約バイトの除外を維持する。
         Some(Self {
             inner: self.inner.with_user_bytes(bytes)?,
         })

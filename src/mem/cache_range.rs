@@ -1,4 +1,4 @@
-/// Overlays only the intersection of two checked byte ranges.
+/// 検査済みの二つのバイト範囲が重なる部分だけを反映する。
 pub(crate) fn copy_overlap(
     output_offset: u64,
     output: &mut [u8],

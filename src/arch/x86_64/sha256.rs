@@ -1,9 +1,8 @@
-//! SHA-256 acceleration for large, already captured buffers. No user pointers
-//! or page faults are allowed inside the bounded register loan.
+//! 取得済みの大きなバッファ向け SHA-256 高速化処理。レジスタ借用中はユーザーポインタとページフォルトを許さない。
 use super::context::FxSaveArea;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 
-// SHA-256 round constants, in processing order.
+// 処理順に並べた SHA-256 ラウンド定数。
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -27,16 +26,14 @@ fn update(state: &mut [u32; 8], blocks: &[[u8; 64]]) -> Option<()> {
         return Some(());
     }
     crate::arch::interrupts::without_interrupts(|| {
-        // Check again on each chunk, on the CPU that will run it. A thread
-        // migrated to an unsupported core restarts with the portable digest.
+        // 各チャンクで実行 CPU の機能を再確認する。未対応コアに移動した場合は汎用実装でやり直す。
         if !supported() {
             return None;
         }
         let mut saved = FxSaveArea::initial();
         saved.save_current();
-        // SAFETY: x86_64 has SSE2. SSSE3 and SHA were checked above. All
-        // input and output ranges are disjoint kernel buffers. The loop
-        // consumes one full block at a time and never reads a partial block.
+        // x86_64 は SSE2 対応で、SSSE3 と SHA は確認済み。入出力は互いに重ならないカーネルバッファ。
+        // ループは完全なブロックだけを 1 つずつ読む。
         unsafe {
             core::arch::asm!(
                 include_str!("sha256_blocks.s"),
@@ -58,13 +55,13 @@ fn update(state: &mut [u32; 8], blocks: &[[u8; 64]]) -> Option<()> {
 
 pub(crate) fn digest(input: &[u8]) -> Option<[u8; 32]> {
     let bits = (input.len() as u64).checked_mul(8)?;
-    // Low to high lanes for SHA256RNDS2: F E B A and H G D C.
+    // SHA256RNDS2 の下位から上位への順序は F E B A と H G D C。
     let mut state = [
         0x9b05688c, 0x510e527f, 0xbb67ae85, 0x6a09e667, 0x5be0cd19, 0x1f83d9ab, 0xa54ff53a,
         0x3c6ef372,
     ];
     let (blocks, tail) = input.as_chunks::<64>();
-    // Restore the caller's state and interrupt policy at least every 64 KiB.
+    // 少なくとも 64 KiB ごとに呼び出し元の状態と割り込み設定を戻す。
     for chunk in blocks.chunks(1024) {
         update(&mut state, chunk)?;
     }

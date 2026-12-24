@@ -1,7 +1,7 @@
-//! Endpoint-lifetime subscriptions, independent of message or provider policy.
-//! One fixed row per native thread avoids allocation on synchronous IPC paths.
-//! Retirement and subscription share the registry lock; thread-queue mutation
-//! must be published before calling retire, with the queue lock released.
+//! メッセージやプロバイダーのポリシーから独立したエンドポイント失効の購読。
+//! 同期 IPC でメモリを確保せずに済むよう、スレッドごとに固定の一行を使う。
+//! 失効と購読は同じ登録表のロックを使う。失効処理を呼ぶ前にスレッドキューの変更を公開し、
+//! キューのロックを解放しておく。
 
 use super::IpcEndpoint;
 use crate::interrupt::spinlock::SpinLock;
@@ -15,10 +15,12 @@ struct Entry {
     endpoint: IpcEndpoint,
     references: u16,
 }
+
 struct Row {
     owner: Option<ThreadId>,
     entries: [Option<Entry>; LIMIT],
 }
+
 impl Row {
     const fn new() -> Self {
         Self {
@@ -26,7 +28,19 @@ impl Row {
             entries: [None; LIMIT],
         }
     }
+
+    fn retire(&mut self, endpoint: IpcEndpoint) -> Option<ThreadId> {
+        let mut wake = None;
+        for entry in &mut self.entries {
+            if entry.is_some_and(|entry| entry.endpoint == endpoint) {
+                *entry = None;
+                wake = self.owner;
+            }
+        }
+        wake
+    }
 }
+
 static WATCHERS: SpinLock<[Row; ThreadQueue::MAX_THREADS]> =
     SpinLock::new([const { Row::new() }; ThreadQueue::MAX_THREADS]);
 
@@ -62,8 +76,8 @@ pub(crate) fn observe(endpoint: IpcEndpoint, waiter: ThreadId) -> Result<Observa
     let slot = crate::task::thread_slot_index_by_u64(waiter.as_u64())
         .ok_or_else(|| Error::NotReady.into_raw())?;
     let mut watchers = WATCHERS.lock();
-    // Validate under the subscription lock. A retirement published after this
-    // check must see the new entry; an earlier retirement makes it fail here.
+    // 購読のロック中に検証する。検証後の失効処理には新しい登録が見え、
+    // すでに失効済みならこの検証が失敗する。
     if !super::endpoint_is_valid(endpoint) {
         return Err(Error::NotFound.into_raw());
     }
@@ -104,26 +118,21 @@ pub(crate) fn observe(endpoint: IpcEndpoint, waiter: ThreadId) -> Result<Observa
 
 pub(crate) fn retire(endpoint: IpcEndpoint) {
     let mut wake = [None; ThreadQueue::MAX_THREADS];
-    {
-        let mut watchers = WATCHERS.lock();
-        for (index, row) in watchers.iter_mut().enumerate() {
-            for entry in &mut row.entries {
-                if entry.is_some_and(|entry| entry.endpoint == endpoint) {
-                    *entry = None;
-                    wake[index] = row.owner;
-                }
-            }
-        }
+    let mut watchers = WATCHERS.lock();
+    for (index, row) in watchers.iter_mut().enumerate() {
+        wake[index] = row.retire(endpoint);
     }
-    // Never acquire the thread queue while holding the subscription registry.
+    drop(watchers);
+
+    // 購読の登録表を保持したままスレッドキューをロックしない。
     for waiter in wake.into_iter().flatten() {
-        // The observer may still be Running immediately before parking.
-        // Latch this notification so that transition cannot lose retirement.
+        // 休眠直前の監視スレッドはまだ Running の場合がある。
+        // 休眠への遷移時に失効を見落とさないよう通知を保持する。
         crate::task::wake_registered_waiter(waiter);
     }
 }
 
-/// A parked kernel stack can be discarded without running local destructors.
+/// 待機中のカーネルスタックはローカル変数のデストラクタを実行せずに破棄され得る。
 pub(crate) fn remove_waiter(waiter: ThreadId) {
     let mut watchers = WATCHERS.lock();
     for row in watchers.iter_mut() {

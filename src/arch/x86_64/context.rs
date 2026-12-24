@@ -1,5 +1,4 @@
-//! Kernel switch frame and x87/SSE state for the System V AMD64 ABI.
-//! Scheduling, address-space selection and CPU ownership stay in task/.
+//! System V AMD64 ABI のカーネル切り替えフレームと x87/SSE 状態。スケジュール、アドレス空間選択、CPU 所有権は task が担う。
 
 const FXSAVE_AREA_SIZE: usize = 512;
 
@@ -12,7 +11,7 @@ pub(crate) struct FxSaveArea {
 impl FxSaveArea {
     pub(crate) const fn initial() -> Self {
         let mut bytes = [0u8; FXSAVE_AREA_SIZE];
-        // Intel-defined reset state used by FNINIT and LDMXCSR.
+        // FNINIT と LDMXCSR が使う Intel 規定の初期状態。
         bytes[0] = 0x7f;
         bytes[1] = 0x03;
         bytes[24] = 0x80;
@@ -20,7 +19,7 @@ impl FxSaveArea {
         Self { bytes }
     }
 
-    /// Capture the current thread's x87/SSE state before entering user code.
+    /// ユーザーコードに入る前に現スレッドの x87/SSE 状態を保存する。
     pub(crate) fn save_current(&mut self) {
         unsafe {
             core::arch::asm!(
@@ -31,8 +30,7 @@ impl FxSaveArea {
         }
     }
 
-    /// Restore a kernel-owned snapshot. This state is never supplied by a
-    /// user pointer, so invalid MXCSR bits cannot reach FXRSTOR through IPC.
+    /// カーネル所有の状態を復元する。ユーザーポインタを受け取らないため、IPC から不正な MXCSR が FXRSTOR に届かない。
     pub(crate) fn restore_current(&self) {
         unsafe {
             core::arch::asm!(
@@ -45,7 +43,7 @@ impl FxSaveArea {
     }
 
     pub(crate) fn with_user_bytes(&self, bytes: [u8; FXSAVE_AREA_SIZE]) -> Option<Self> {
-        // Use the CPU's captured mask, never a mask supplied by user space.
+        // CPU から取得したマスクだけを使う。
         let mask = u32::from_le_bytes(self.bytes[28..32].try_into().ok()?);
         let mask = if mask == 0 { 0xffbf } else { mask };
         let mxcsr = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
@@ -60,8 +58,7 @@ impl FxSaveArea {
 
     pub(crate) fn snapshot_bytes(&self) -> [u8; FXSAVE_AREA_SIZE] {
         let mut bytes = self.bytes;
-        // FXSAVE leaves reserved bytes untouched. Do not expose them even if
-        // a future save-area initializer stops zeroing the entire buffer.
+        // FXSAVE が変更しない予約バイトは、将来バッファ全体をゼロ初期化しなくなっても公開しない。
         bytes[5] = 0;
         for slot in 0..8 {
             bytes[32 + slot * 16 + 10..32 + slot * 16 + 16].fill(0);
@@ -88,8 +85,8 @@ pub struct Context {
     pub r13: u64,
     pub r14: u64,
     pub r15: u64,
-    pub rdi: u64, // Initial entry argument retained by the switch frame
-    pub rsi: u64, // Initial entry argument retained by the switch frame
+    pub rdi: u64, // 切り替えフレームが保持する初回の入口引数
+    pub rsi: u64, // 切り替えフレームが保持する初回の入口引数
     /// 命令ポインタ（戻り先アドレス）
     pub rip: u64,
     pub rflags: u64,
@@ -103,12 +100,11 @@ impl Default for Context {
 }
 
 impl Context {
-    /// Prepare a kernel entry using this architecture's stack and return ABI.
+    /// このアーキテクチャのスタックと復帰 ABI に従いカーネル入口を準備する。
     ///
-    /// # Safety
-    /// `stack_top` must be 16-byte aligned with a writable return slot below it.
-    /// The caller owns that stack exclusively until switching to this context.
-    /// `entry` and `return_address` must be valid kernel code addresses.
+    /// # 安全条件
+    /// stack_top は 16 バイト境界にあり、直下の戻り先スロットに書き込めること。
+    /// 切り替えまで呼び出し側がスタックを専有し、entry と return_address は有効なカーネルコードを指すこと。
     pub unsafe fn for_kernel_entry(
         entry: u64,
         stack_top: u64,
@@ -157,24 +153,13 @@ const _: () = assert!(core::mem::size_of::<Context>() == 0x260);
 /// 現在のスレッドから次のスレッドへコンテキストを切り替える
 ///
 /// Context構造体のレイアウト:
-/// offset 0x00: rsp
-/// offset 0x08: rbp
-/// offset 0x10: rbx
-/// offset 0x18: r12
-/// offset 0x20: r13
-/// offset 0x28: r14
-/// offset 0x30: r15
-/// offset 0x38: rdi
-/// offset 0x40: rsi
-/// offset 0x48: rip
-/// offset 0x50: rflags
-/// offset 0x60: 16-byte aligned FXSAVE area (512 bytes)
+/// オフセット 0x00 から 8 バイトごとに rsp、rbp、rbx、r12、r13、r14、r15、rdi、rsi、rip、rflags を置く。
+/// オフセット 0x60 から 16 バイト境界の FXSAVE 領域（512 バイト）が続く。
 ///
-/// # Safety
+/// # 安全条件
 /// `old_context`/`new_context` は有効な `Context` 領域を指し、呼び出し規約に従って
 /// コンテキスト切替可能な状態である必要がある。
-/// `outgoing_marker` must point to this CPU's live, aligned AtomicU64 handoff
-/// marker, published while holding the thread queue before incoming publication.
+/// outgoing_marker は、スレッドキューのロック下で次のスレッドを公開する前に公開した、この CPU の整列済みで有効な AtomicU64 を指すこと。
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "sysv64" fn switch_context(
@@ -184,9 +169,9 @@ pub unsafe extern "sysv64" fn switch_context(
 ) {
     core::arch::naked_asm!(
         "cli",
-        // save current (ret address is at [rsp])
+        // 現在の状態を保存する。戻り先は [rsp] にある。
         "lea rax, [rsp + 0x08]",
-        // system V AMD64 ABI (used by x86_64-unknown-none):
+        // x86_64-unknown-none の System V AMD64 ABI に従う。
         // 第1引数 (old_context) = rdi
         // 第2引数 (new_context) = rsi
         "mov [rdi + 0x00], rax", // rsp
@@ -205,8 +190,7 @@ pub unsafe extern "sysv64" fn switch_context(
         "pushfq",
         "pop rax",
         "mov [rdi + 0x50], rax", // rflags
-        // FXSAVE/FXRSTOR are required because user rendering code keeps live
-        // floating-point and SIMD values across preemptive context switches.
+        // ユーザー描画処理の浮動小数点・SIMD 値をプリエンプションの前後で維持するため FXSAVE と FXRSTOR が必要。
         "fxsave64 [rdi + 0x60]",
         // 新しいコンテキストを復元
         "fxrstor64 [rsi + 0x60]",
@@ -220,8 +204,7 @@ pub unsafe extern "sysv64" fn switch_context(
         "mov rdi, [rsi + 0x38]", // rdi
         "mov rbp, [rsi + 0x08]", // rbp
         "mov rsp, [rsi + 0x00]", // rsp (rsiを最後に使う)
-        // RDX is the third SysV argument. The old context has been saved and
-        // its stack is no longer in use. Publish completion only at this point.
+        // RDX は SysV の第 3 引数。旧状態の保存が終わり旧スタックの利用を終えたこの時点でのみ完了を公開する。
         "xor ecx, ecx",
         "xchg [rdx], rcx",
         "mov rsi, [rsi + 0x40]", // rsi (rspセット後、rsiを上書きしてOK)

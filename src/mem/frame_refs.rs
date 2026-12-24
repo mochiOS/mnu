@@ -12,8 +12,8 @@ const INITIAL_CAPACITY: usize = 64;
 #[derive(Clone, Copy)]
 struct Slot {
     phys: u64,
-    // An indexed code frame includes one weak marker in this count.
-    // code_slot is one-based, so zero always denotes ordinary ownership.
+    // コード索引にあるフレームは弱参照一つを含めて数える。
+    // 索引番号は 1 から始まり、0 は通常の所有を表す。
     refs: u32,
     code_slot: u32,
 }
@@ -33,6 +33,24 @@ pub(super) struct FrameReferenceTable {
     deleted: usize,
 }
 
+// 削除済みの枠に同じアドレスを重複登録しないよう、空き枠まで照合する。
+fn reference_slot(slots: &[Slot], phys: u64) -> (usize, bool) {
+    let mut deleted = None;
+    let mut index = FrameReferenceTable::hash(phys) & (slots.len() - 1);
+    loop {
+        let slot = &slots[index];
+        if slot.refs == EMPTY {
+            return (deleted.unwrap_or(index), false);
+        }
+        if slot.refs == DELETED {
+            deleted.get_or_insert(index);
+        } else if slot.phys == phys {
+            return (index, true);
+        }
+        index = (index + 1) & (slots.len() - 1);
+    }
+}
+
 impl FrameReferenceTable {
     pub(super) const fn new() -> Self {
         Self {
@@ -49,87 +67,68 @@ impl FrameReferenceTable {
 
     fn add_reference(&mut self, phys: u64) -> Result<usize> {
         self.ensure_insert_capacity()?;
-        let mut first_deleted = None;
-        let mut index = Self::hash(phys) & (self.slots.len() - 1);
-        loop {
-            let slot = &mut self.slots[index];
-            match slot.refs {
-                EMPTY => {
-                    let target = first_deleted.unwrap_or(index);
-                    self.slots[target] = Slot {
-                        phys,
-                        refs: 2,
-                        code_slot: 0,
-                    };
-                    self.live += 1;
-                    if first_deleted.is_some() {
-                        self.deleted -= 1;
-                    }
-                    return Ok(target);
-                }
-                DELETED => {
-                    first_deleted.get_or_insert(index);
-                }
-                _ if slot.phys == phys => {
-                    slot.refs = slot
-                        .refs
-                        .checked_add(1)
-                        .ok_or(Kernel::Memory(Memory::OutOfMemory))?;
-                    return Ok(index);
-                }
-                _ => {}
-            }
-            index = (index + 1) & (self.slots.len() - 1);
+        let (index, found) = reference_slot(&self.slots, phys);
+        if !found {
+            return Ok(self.insert_reference(phys, index));
         }
+
+        let slot = &mut self.slots[index];
+        slot.refs = slot
+            .refs
+            .checked_add(1)
+            .ok_or(Kernel::Memory(Memory::OutOfMemory))?;
+        Ok(index)
+    }
+
+    fn insert_reference(&mut self, phys: u64, index: usize) -> usize {
+        if self.slots[index].refs == DELETED {
+            self.deleted -= 1;
+        }
+        self.slots[index] = Slot {
+            phys,
+            refs: 2,
+            code_slot: 0,
+        };
+        self.live += 1;
+        index
+    }
+
+    fn find_reference(&self, phys: u64) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+
+        let (index, found) = reference_slot(&self.slots, phys);
+        found.then_some(index)
     }
 
     pub(super) fn release(&mut self, phys: u64) -> bool {
-        if self.slots.is_empty() {
+        let Some(index) = self.find_reference(phys) else {
             return true;
+        };
+        let slot = &mut self.slots[index];
+        if slot.refs != 2 {
+            slot.refs -= 1;
+            return false;
         }
-        let mut index = Self::hash(phys) & (self.slots.len() - 1);
-        loop {
-            let slot = &mut self.slots[index];
-            match slot.refs {
-                EMPTY => return true,
-                DELETED => {}
-                2 if slot.phys == phys => {
-                    // Last mapping of indexed code: forget the weak address
-                    // under the same lock before free or in-place COW promotion.
-                    let indexed = slot.code_slot != 0;
-                    if indexed {
-                        self.code[slot.code_slot as usize - 1] = code::Entry::EMPTY;
-                    }
-                    slot.refs = DELETED;
-                    self.live -= 1;
-                    self.deleted += 1;
-                    return indexed;
-                }
-                _ if slot.phys == phys => {
-                    slot.refs -= 1;
-                    return false;
-                }
-                _ => {}
-            }
-            index = (index + 1) & (self.slots.len() - 1);
+
+        // 解放や書き込み可能への変更前に、同じロック中でコード索引の弱参照を消す。
+        let indexed = slot.code_slot != 0;
+        if indexed {
+            self.code[slot.code_slot as usize - 1] = code::Entry::EMPTY;
         }
+        slot.refs = DELETED;
+        self.live -= 1;
+        self.deleted += 1;
+        indexed
     }
 
     pub(super) fn has_multiple_owners(&self, phys: u64) -> bool {
-        if self.slots.is_empty() {
+        let Some(index) = self.find_reference(phys) else {
             return false;
-        }
-        let mut index = Self::hash(phys) & (self.slots.len() - 1);
-        loop {
-            let slot = &self.slots[index];
-            match slot.refs {
-                EMPTY => return false,
-                DELETED => {}
-                _ if slot.phys == phys => return slot.refs > 1 + u32::from(slot.code_slot != 0),
-                _ => {}
-            }
-            index = (index + 1) & (self.slots.len() - 1);
-        }
+        };
+        let slot = &self.slots[index];
+        slot.refs > 1 + u32::from(slot.code_slot != 0)
     }
 
     fn ensure_insert_capacity(&mut self) -> Result<()> {
@@ -156,19 +155,22 @@ impl FrameReferenceTable {
             .try_reserve_exact(capacity)
             .map_err(|_| Kernel::Memory(Memory::OutOfMemory))?;
         slots.resize(capacity, Slot::EMPTY);
-        for old in self.slots.drain(..) {
-            if old.refs < 2 {
-                continue;
-            }
-            let mut index = Self::hash(old.phys) & (capacity - 1);
-            while slots[index].refs != EMPTY {
-                index = (index + 1) & (capacity - 1);
-            }
-            slots[index] = old;
+        for old in self.slots.drain(..).filter(|slot| slot.refs >= 2) {
+            Self::move_slot(&mut slots, old);
         }
+
         self.slots = slots;
         self.deleted = 0;
         Ok(())
+    }
+
+    fn move_slot(slots: &mut [Slot], old: Slot) {
+        let mask = slots.len() - 1;
+        let mut index = Self::hash(old.phys) & mask;
+        while slots[index].refs != EMPTY {
+            index = (index + 1) & mask;
+        }
+        slots[index] = old;
     }
 
     fn hash(phys: u64) -> usize {

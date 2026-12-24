@@ -1,5 +1,5 @@
-//! Bounded diagnostic reads. Authorization is independent of process names,
-//! POSIX credentials, filesystem permissions, or a particular consumer.
+//! 範囲を限定した診断情報の読み取り。認可はプロセス名、POSIX 資格情報、
+//! ファイル権限、特定の利用者に依存しない。
 
 use crate::util::diagnostic_buffer::CursorError;
 use mnu_abi::diagnostic::{
@@ -31,7 +31,7 @@ pub fn read_stream(cursor: u64, output: u64, capacity: u64, result: u64, stream:
         return Error::InvalidAddress.into_raw();
     }
     if capacity != 0 {
-        // Both ranges were checked, so these bounded additions cannot wrap.
+        // 両範囲とも検証済みなので加算はオーバーフローしない。
         if output < result + RESULT_LEN as u64 && result < output + capacity {
             return Error::InvalidArgument.into_raw();
         }

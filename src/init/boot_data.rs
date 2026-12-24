@@ -1,15 +1,12 @@
-//! Borrow the boot-selected module as immutable bytes. Filesystem formats and
-//! paths are interpreted by resource consumers outside the kernel.
+//! 起動時に選択したモジュールを不変バイト列として借用する。ファイルシステム形式とパスはカーネル外で解釈する。
 use mnu_abi::status::Error;
 
 static MODULE: spin::Once<&'static [u8]> = spin::Once::new();
 
-/// Install the boot chain's retained range before starting user processes.
-/// Repeating the same range is idempotent; a different range cannot replace it.
+/// ユーザープロセスの起動前に保持範囲を登録する。同じ範囲の再登録は許し、別の範囲への置換を拒否する。
 ///
-/// # Safety
-/// The supplied nonempty range must be mapped, initialized, immutable and kept
-/// resident for the kernel's lifetime. Boot-memory preparation owns that pin.
+/// # 安全条件
+/// 空でない領域をマップし、初期化後は変更せずカーネルの存続中は常駐させる。固定は起動メモリの準備側が担う。
 pub(crate) unsafe fn install(address: u64, length: usize) -> Result<(), Error> {
     if address == 0
         || length == 0
@@ -31,8 +28,7 @@ pub(crate) fn boot_module_bytes() -> &'static [u8] {
     MODULE.get().copied().unwrap_or(&[])
 }
 
-/// Opaque data selected for the platform backend. No path lookup or format
-/// interpretation takes place here, including when the selected range is empty.
+/// プラットフォーム向けに選択した不透明なデータ。空の範囲を含め、パス検索や形式の解釈は行わない。
 pub fn platform_data() -> Option<&'static [u8]> {
     mnu_abi::boot_module::decode(boot_module_bytes())
         .ok()

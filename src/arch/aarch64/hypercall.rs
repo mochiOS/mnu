@@ -4,22 +4,21 @@ pub const fn supported(transport: Transport) -> bool {
     matches!(transport, Transport::ArmEl2)
 }
 
-/// ARM uses its architected counter, never a CPUID virtual TSC hint.
+/// ARM は専用カウンターを使い、CPUID の仮想 TSC 情報を使わない。
 pub fn virtual_tsc_frequency_khz() -> Option<u32> {
     None
 }
 
-/// x0 is the call number/result, x1..x3 are arguments; the native C caller
-/// register set may be clobbered. EL2 must retain all callee-owned state.
+/// x0 は呼び出し番号と結果、x1～x3 は引数。C の呼び出し側保存レジスタは破壊され得る。EL2 は呼び出し先保存状態を保つ。
 ///
-/// # Safety
-/// Run at EL1 under a hypervisor implementing this HVC #0 transport.
+/// # 安全条件
+/// HVC #0 に対応したハイパーバイザーの下で EL1 で実行する。
 pub unsafe fn invoke(transport: Transport, number: u64, arguments: [u64; 3]) -> Option<u64> {
     if !supported(transport) {
         return None;
     }
     let result;
-    // SAFETY: The caller guarantees the active EL2 transport and EL1 context.
+    // 呼び出し側が EL2 の通信経路と EL1 の実行状態を保証する。
     unsafe {
         core::arch::asm!(
             "hvc #0",

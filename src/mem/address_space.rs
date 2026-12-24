@@ -1,4 +1,4 @@
-//! Detached VM images with immutable origin ceilings, not authority grants.
+//! 未公開のアドレス空間イメージ。取得元の権限上限を固定し、イメージから新たな権限を付与しない。
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -6,18 +6,24 @@ use alloc::vec::Vec;
 use crate::interrupt::spinlock::SpinLock;
 use crate::task::{MemoryRegion, Process};
 
+fn check_backing(regions: &[MemoryRegion]) -> Result<(), mnu_abi::status::Error> {
+    for object in regions.iter().filter_map(|region| region.backing().file_object()) {
+        object.with_memory_generation_native(object.memory_generation(), || Ok(()))?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConsumeError {
     Consumed,
     Authorization,
-    /// Preserve the cause; only NotReady is temporary backing contention.
+    /// 原因を保持する。共有元との一時的な競合は NotReady だけ。
     Backing(mnu_abi::status::Error),
     Context,
 }
 
-/// All duplicate and transferred Handles share this one-shot ownership cell.
-/// A failed validation leaves the image available; a successful take disarms
-/// every alias before any execution container is published.
+/// 複製・移譲された全ハンドルで一回限りの所有権を共有する。
+/// 検査に失敗してもイメージは残る。取得成功時は実行主体の公開前にすべての別名を無効にする。
 pub struct AddressSpaceObject {
     image: SpinLock<Option<AddressSpaceImage>>,
 }
@@ -39,16 +45,9 @@ impl AddressSpaceObject {
         if !image.permits(authorization) {
             return Err(ConsumeError::Authorization);
         }
-        // The image can have been captured before an owner reserved backing.
-        // Follow the caller's mapping lock through this preflight and the
-        // one-shot take; temporary PTE suspension is not an invalid context.
-        for region in &image.regions {
-            if let Some(object) = region.backing().file_object() {
-                object
-                    .with_memory_generation_native(object.memory_generation(), || Ok(()))
-                    .map_err(ConsumeError::Backing)?;
-            }
-        }
+        // イメージ取得後に共有元が予約される場合がある。呼び出し側のロックを事前検査から取得まで維持し、
+        // 一時的なページ表の退避を不正な実行状態と取り違えない。
+        check_backing(&image.regions).map_err(ConsumeError::Backing)?;
         let table = image.table.ok_or(ConsumeError::Consumed)?;
         if !super::paging::is_user_initial_context_in_table(table, context) {
             return Err(ConsumeError::Context);
@@ -68,14 +67,13 @@ impl core::fmt::Debug for AddressSpaceObject {
 pub enum CloneError {
     MissingPageTable,
     BorrowedMapping,
-    /// Preserve the cause; only NotReady is temporary backing contention.
+    /// 原因を保持する。共有元との一時的な競合は NotReady だけ。
     Backing(mnu_abi::status::Error),
     Allocation,
 }
 
-/// Captured while the source's execution is quiescent. The caller must keep it
-/// quiescent until cloning completes, exclude mapping/backing revocation while
-/// editing source PTEs, and acknowledge remote TLB invalidation before return.
+/// 複製完了まで元の実行を停止する。元のページ表を変更する間はマッピングや共有元の解除を排除し、
+/// 処理を戻す前に他の CPU が古い変換を無効化したことを確認する。
 pub struct CloneSource {
     table: u64,
     regions: Vec<MemoryRegion>,
@@ -93,16 +91,9 @@ impl CloneSource {
             return Err(CloneError::BorrowedMapping);
         }
         let table = process.page_table().ok_or(CloneError::MissingPageTable)?;
-        // The caller retains the mapping lock through COW publication. Backing
-        // reservations must start under that same lock: no new detached root
-        // may escape a coordinator's already-selected revocation set.
-        for region in process.memory_regions() {
-            if let Some(object) = region.backing().file_object() {
-                object
-                    .with_memory_generation_native(object.memory_generation(), || Ok(()))
-                    .map_err(CloneError::Backing)?;
-            }
-        }
+        // 書き込み時複製の公開まで呼び出し元がロックを保持する。共有元の予約も同じロック中に開始し、
+        // 解除対象の選択後に新しい未公開ルートが対象から漏れるのを防ぐ。
+        check_backing(process.memory_regions()).map_err(CloneError::Backing)?;
         let mut excluded = Vec::new();
         for buffer in process.dma_buffers() {
             let end = buffer.end().ok_or(CloneError::BorrowedMapping)?;
@@ -131,27 +122,26 @@ impl CloneSource {
         })
     }
 
-    pub fn clone_image(self) -> Result<AddressSpaceImage, CloneError> {
+    fn page_policy(&self, address: u64) -> super::paging::ForkPagePolicy {
         use super::paging::ForkPagePolicy;
-        let table = super::paging::clone_user_page_table(self.table, |address| {
-            if self
-                .excluded
-                .iter()
-                .any(|&(start, end)| address >= start && address < end)
-            {
-                return ForkPagePolicy::Exclude;
-            }
-            match self.regions.iter().find(|region| region.contains(address)) {
-                Some(region) if region.is_shared() => ForkPagePolicy::Shared,
-                Some(region)
-                    if region.allows_write_at(address) && !region.allows_execute_at(address) =>
-                {
-                    ForkPagePolicy::PrivateWritable
-                }
-                Some(_) => ForkPagePolicy::PrivateReadOnly,
-                None => ForkPagePolicy::Private,
-            }
-        })
+
+        if self.excluded.iter().any(|&(start, end)| (start..end).contains(&address)) {
+            return ForkPagePolicy::Exclude;
+        }
+        let Some(region) = self.regions.iter().find(|region| region.contains(address)) else {
+            return ForkPagePolicy::Private;
+        };
+        if region.is_shared() {
+            return ForkPagePolicy::Shared;
+        }
+        if region.allows_write_at(address) && !region.allows_execute_at(address) {
+            return ForkPagePolicy::PrivateWritable;
+        }
+        ForkPagePolicy::PrivateReadOnly
+    }
+
+    pub fn clone_image(self) -> Result<AddressSpaceImage, CloneError> {
+        let table = super::paging::clone_user_page_table(self.table, |address| self.page_policy(address))
         .map_err(|_| CloneError::Allocation)?;
         let root = super::detached_roots::Root::new(table, &self.regions)
             .map_err(|_| CloneError::Allocation)?;
@@ -168,8 +158,7 @@ impl CloneSource {
     }
 }
 
-/// Owns the detached page table and backing-object references. Dropping the
-/// final Handle releases them even if no process was ever created from it.
+/// 未公開のページ表と共有元の参照を所有する。プロセスを生成しなくても最後のハンドルを閉じると解放する。
 pub struct AddressSpaceImage {
     table: Option<u64>,
     root: Arc<super::detached_roots::Root>,
@@ -182,17 +171,15 @@ pub struct AddressSpaceImage {
 }
 
 impl AddressSpaceImage {
-    /// An unmeasured or anonymous VM image cannot stand in for an authorized
-    /// executable. The caller must still validate the authorization's owner
-    /// and consume it through the existing native creation path.
+    /// 未測定または匿名のイメージを認可済み実行ファイルの代わりに使うことはできない。
+    /// 呼び出し元は認可の所有者を検査し、通常の生成経路で認可を消費する。
     pub fn permits(&self, authorization: &crate::task::process::PendingExecSecurity) -> bool {
         self.origin
             .as_ref()
             .is_some_and(|origin| origin.permits(authorization))
     }
 
-    /// Moves ownership into an empty, unpublished execution container. Existing
-    /// address spaces must not be replaced implicitly by this operation.
+    /// 空の未公開プロセスに所有権を移す。既存のアドレス空間を暗黙に置換しない。
     pub fn install(mut self, process: &mut Process) -> Result<(), Self> {
         if process.page_table().is_some() {
             return Err(self);

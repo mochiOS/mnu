@@ -1,5 +1,4 @@
-//! Fresh EL0 entry. Validating an image, installing its address space and
-//! applying process policy remain the kernel caller's responsibilities.
+//! 新しい EL0 への遷移。イメージ検証、アドレス空間設定、プロセス方針の適用はカーネルの呼び出し側が担う。
 
 use super::exception::UserContext;
 
@@ -10,17 +9,13 @@ pub enum ResumeError {
     InvalidKernelStack,
 }
 
-/// Restore an explicit EL0 continuation with a syscall result in x0.
-/// Invalid register images return without changing hardware state.
+/// x0 にシステムコール結果を置き EL0 の実行を再開する。無効な状態はハードウェアを変えずに拒否する。
 ///
-/// # Safety
-/// Run at EL1h with FP/SIMD enabled and SVE/SME disabled. The caller retains
-/// `context` in mapped kernel memory through entry, pins and installs the
-/// selected process's address space, and validates executable/writable EL0
-/// code/stack mappings. `kernel_stack_top` must name a separately owned,
-/// writable kernel stack, retained and mapped for subsequent exceptions.
-/// This abandons the calling kernel continuation; none of its locks may remain
-/// held. TLS is a user address, not a grant or a CPU-local state pointer.
+/// # 安全条件
+/// EL1h で FP/SIMD を有効、SVE/SME を無効にして実行する。遷移まで context をカーネル領域に保持する。
+/// 対象アドレス空間を固定・設定し、EL0 の実行可能コードと書き込み可能スタックを検証すること。
+/// kernel_stack_top は後続例外に備え、別に所有する書き込み可能なカーネルスタックにマップしておく。
+/// 呼び出し元は再開しないため全ロックを解放する。TLS はユーザーアドレスであり、権限や CPU 固有状態のポインタではない。
 pub unsafe fn resume_user(
     context: &UserContext,
     result: u64,
@@ -36,8 +31,7 @@ pub unsafe fn resume_user(
     if kernel_stack_top == 0 || kernel_stack_top & 15 != 0 {
         return Err(ResumeError::InvalidKernelStack);
     }
-    // SAFETY: Register validation completed before any state is changed. The
-    // caller supplies the retained address space and trusted exception stack.
+    // 状態変更前にレジスタを検証済み。呼び出し元がアドレス空間と信頼済み例外スタックを保持している。
     unsafe { resume_validated(context, thread_local_base, result, kernel_stack_top) }
 }
 
@@ -63,8 +57,7 @@ unsafe extern "C" fn resume_validated(
         "msr fpcr, x9",
         "ldr x9, [x30, #280]",
         "msr fpsr, x9",
-        // A retained kernel pointer is used until the final load. Discard the
-        // abandoned call frames before EL0 can cause another exception.
+        // 最終ロードまでカーネルポインタを保持し、EL0 が次の例外を起こす前に旧フレームを破棄する。
         "mov sp, x3",
         "mov x0, x2",
         "ldp q0, q1, [x30, #288]",
@@ -103,16 +96,11 @@ unsafe extern "C" fn resume_validated(
     );
 }
 
-/// Enter AArch64 EL0t with only x0 and the explicit TLS base initialized.
-/// Other integer registers, FP/SIMD and TPIDRRO_EL0 are cleared so kernel
-/// register contents cannot become the new thread's initial register state.
+/// x0 と TLS 基底のみを初期化して AArch64 EL0t に入る。カーネル状態の漏出を防ぐため他の整数レジスタ、FP/SIMD、TPIDRRO_EL0 を消去する。
 ///
-/// # Safety
-/// Must run at EL1h with FP/SIMD enabled and SVE/SME disabled. The caller must
-/// validate and install executable EL0 mappings for `entry`, an aligned writable
-/// EL0 stack, and an allowed TLS base. A separate valid kernel stack and the
-/// exception vectors/handler must remain mapped for traps. Register clearing
-/// does not provide memory or Domain isolation; those require MMU/mBoot setup.
+/// # 安全条件
+/// EL1h で FP/SIMD を有効、SVE/SME を無効にする。EL0 で実行可能な entry、整列済みの書き込み可能スタック、許可した TLS 基底を検証・設定すること。
+/// 別のカーネルスタックと例外ベクター・ハンドラーのマッピングを保持する。メモリと Domain の隔離には MMU と mBoot の設定が必要。
 #[unsafe(naked)]
 pub unsafe extern "C" fn enter_user(
     entry: u64,
@@ -124,7 +112,7 @@ pub unsafe extern "C" fn enter_user(
         "msr daifset, #15",
         "msr sp_el0, x1",
         "msr elr_el1, x0",
-        "msr spsr_el1, xzr", // EL0t, AArch64, IRQs unmasked
+        "msr spsr_el1, xzr", // AArch64 EL0t、IRQ 許可
         "msr tpidr_el0, x3",
         "msr tpidrro_el0, xzr",
         "msr fpcr, xzr",

@@ -1,5 +1,5 @@
-//! Owned backing ranges, captured before external writeback begins. There are
-//! no user virtual addresses to reinterpret after unmap, replacement or exit.
+//! 外部への書き戻し前に共有元の対象範囲を保持する。
+//! 解除、置換、終了後にユーザーの仮想アドレスを解釈し直す必要はない。
 use alloc::vec::Vec;
 
 pub(crate) struct Batch<T> {
@@ -11,8 +11,7 @@ impl<T> Batch<T> {
         Self { work }
     }
 
-    /// A failure retains every owned target in this batch. Execution may be
-    /// queued by an owner, but this method itself makes no scheduling promise.
+    /// 失敗しても一括処理の全対象を保持する。実行の予約は所有者に任せ、ここでは保証しない。
     pub(crate) fn execute(
         &self,
         mut flush: impl FnMut(&T, u64, u64) -> Result<(), u64>,

@@ -160,8 +160,8 @@ pub fn thread_status(handle: u64, output: u64) -> u64 {
     }
 }
 
-/// Sample a caller-owned thread object, not an ambient TID or service clock.
-/// Copy only after releasing the thread queue, since user memory may fault.
+/// 呼び出し元が所有するスレッドオブジェクトを観測する。TID やサービス時計は使わない。
+/// フォルトに備え、スレッドキューのロック解放後にコピーする。
 pub fn thread_clock_read(handle: u64, output: u64, length: u64) -> u64 {
     use mnu_abi::status::Error;
     if length != core::mem::size_of::<mnu_abi::ClockInstant>() as u64 {
@@ -214,8 +214,8 @@ pub fn return_from_context(token: u64, context_ptr: u64, context_len: u64) -> u6
     if let Err(error) = super::copy_from_user_native(context_ptr, bytes) {
         return error.into_raw();
     }
-    // All fields are integers/byte arrays; every initialized bit pattern
-    // is a Rust value. Hardware validity is checked before committing it.
+    // 全フィールドが整数またはバイト配列なので、初期化済みの全ビット列が Rust の値として有効。
+    // ハードウェア上の妥当性は確定前に検証する。
     let snapshot = unsafe { snapshot.assume_init() };
     let Some(context) = return_context(&snapshot) else {
         return Error::InvalidArgument.into_raw();
@@ -300,8 +300,8 @@ pub fn inspect(token: u64, output: u64, length: u64) -> u64 {
         Some(Err(_)) => return Error::InvalidArgument.into_raw(),
         None => return Error::NotReady.into_raw(),
     };
-    // Snapshot under the thread lock, then drop it before faultable usercopy.
-    // Neither a failed copy nor edits to the output consume or alter delivery.
+    // スレッドロック下で状態を取得し、フォルトし得るコピーの前に解放する。
+    // コピー失敗や出力への変更では配送を消費・変更しない。
     let bytes = unsafe {
         core::slice::from_raw_parts(
             (&snapshot as *const mnu_abi::ThreadUpcallSnapshot).cast::<u8>(),
@@ -333,8 +333,8 @@ pub fn prepare_syscall_return(frame: &mut SavedSyscallFrame) {
     }
 }
 
-/// Prepare the current thread's pending upcall on a native user frame.
-/// Kernel-mode interrupt frames remain unchanged.
+/// 現在のスレッドの保留中のアップコールをユーザーフレームに準備する。
+/// カーネルモードの割り込みフレームは変更しない。
 pub fn prepare_interrupt_return(frame: &mut crate::cpu::context::InterruptFrame) {
     let Some(mut context) = read_interrupt_context(frame) else {
         return;
@@ -381,9 +381,9 @@ fn prepare_context(context: &mut UserUpcallContext) -> bool {
     false
 }
 
-/// Only the current thread's own optional user word is consulted. Never hold
-/// the thread table across faultable usercopy, and never consume a deferred
-/// payload. A user word is scheduling input, not authority over another task.
+/// 現スレッド自身の任意のユーザーワードだけを参照する。コピー中にスレッド表をロックせず、
+/// 延期されたペイロードも消費しない。ユーザーワードはスケジューリングの入力であり、
+/// 他タスクを制御する権限は与えない。
 pub(crate) fn current_has_deliverable_upcall() -> bool {
     let Some(id) = crate::task::current_thread_id() else {
         return false;
@@ -399,8 +399,8 @@ pub(crate) fn current_has_deliverable_upcall() -> bool {
     super::address_wait::read_upcall_defer_word(pointer) == Ok(0)
 }
 
-/// A synchronous exception bypasses the asynchronous queue, but may not
-/// replace an active delivery. All original registers remain kernel-owned.
+/// 同期例外は非同期キューを通さず、配送中の処理も置き換えない。
+/// 元のレジスタ値はすべてカーネルが保持する。
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn prepare_user_exception(
     raw: &mut crate::cpu::context::PageFaultFrame,
@@ -446,8 +446,8 @@ pub(crate) fn prepare_user_exception(
     raw.restore_user_context(&context)
 }
 
-// One delivery/token/diagnostic policy for both CPU frame adapters. The owner
-// never holds a thread-table lock across faultable callback-stack usercopy.
+// 両 CPU フレームで配送、トークン、診断の方針を共通化する。
+// コールバックスタックへのコピー中にスレッド表のロックを保持しない。
 fn prepare_fault_delivery(
     context: &mut UserUpcallContext,
     vector: u32,
@@ -467,8 +467,8 @@ fn prepare_fault_delivery(
     .flatten() else {
         return false;
     };
-    // If the reserved callback stack is no longer writable, retain the native
-    // fatal-fault path rather than enter with incomplete exception metadata.
+    // 予約したスタックに書き込めない場合は不完全な例外情報で実行せず、
+    // 通常の致命的フォルトとして処理する。
     if let Some(slot) = crate::arch::upcall::exception_argument_slot(delivery.stack_top) {
         if super::copy_to_user_native(slot, &(cause as u64).to_ne_bytes()).is_err() {
             return false;
@@ -518,9 +518,8 @@ fn resume_context(context: UserUpcallContext) -> ! {
         .and_then(|id| crate::task::with_thread(id, |thread| thread.fs_base()))
         .unwrap_or(0);
     let registers = context.syscall_registers();
-    // Only a kernel-validated, current-thread continuation reaches here.
-    // The ordinary syscall path still uses SYSRET; full restoration uses the
-    // same validated IRET machinery as native address-space continuation.
+    // 現スレッドのカーネル検証済み継続だけがここに到達する。
+    // 通常の復帰は SYSRET を使い、完全復元はアドレス空間再開と同じ検証済み IRET を使う。
     unsafe {
         crate::task::usermode::resume_usermode(
             registers,

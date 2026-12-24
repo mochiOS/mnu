@@ -16,8 +16,8 @@ pub fn table_capture() -> u64 {
             Ok(snapshot) => snapshot,
             Err(_) => return Error::ResourceUnavailable.into_raw(),
         };
-        // The container is caller-local. Capturing a container later records
-        // its metadata only, preventing recursive object-retention chains.
+        // コンテナは呼び出し元専用。後でコンテナを取得するときはメタデータだけを記録し、
+        // オブジェクトの保持が再帰的に連鎖するのを防ぐ。
         let rights = HandleRights::READ
             .union(HandleRights::CONTROL)
             .union(HandleRights::DUPLICATE);

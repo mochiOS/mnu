@@ -1,10 +1,8 @@
-//! Bounded owned bytes for consumers which verify content before interpreting
-//! it. No paths, cursor mutation, object lookup, or ELF policy.
+//! 解釈前に内容を検証するための上限付きバイト列。パス、カーソル変更、オブジェクト検索、ELF 方針は扱わない。
 
 use alloc::vec::Vec;
 
-/// Allocate initialized storage without invoking the allocation-error handler.
-/// Callers validate their own extent and policy bounds before requesting it.
+/// 割り当てエラーハンドラを呼ばずに初期化済みの領域を確保する。呼び出し元で長さと上限を検証しておく。
 pub fn zeroed_native(length: usize) -> Result<Vec<u8>, mnu_abi::status::Error> {
     let mut bytes = Vec::new();
     bytes
@@ -30,10 +28,8 @@ pub fn read(
     Ok(bytes)
 }
 
-/// Snapshot a declared byte extent with one allocation, retaining no aliases
-/// to the source. The caller excludes conflicting backing edits when required.
-/// Reject both early EOF and growth: a provider's length is only a bounded
-/// observation, never permission to acknowledge an incomplete snapshot.
+/// 指定範囲を一度の割り当てで複製し、複製元の参照を残さない。必要に応じて呼び出し側で更新を排除する。
+/// 提供側の長さは観測値にすぎないため、早期 EOF とデータの増加をどちらも拒否する。
 pub fn read_extent(
     length: u64,
     maximum: usize,
@@ -45,15 +41,7 @@ pub fn read_extent(
         return Err(Error::InvalidArgument.into_raw());
     }
     read(length, maximum, |bytes| {
-        let mut done = 0;
-        while done < bytes.len() {
-            let count = chunk.min(bytes.len() - done);
-            let copied = copy(done as u64, &mut bytes[done..done + count])?;
-            if copied == 0 || copied > count {
-                return Err(Error::BackingFailure.into_raw());
-            }
-            done += copied;
-        }
+        let done = copy_extent(bytes, chunk, &mut copy)?;
         let mut probe = [0];
         if copy(length, &mut probe)? != 0 {
             return Err(Error::BackingFailure.into_raw());
@@ -62,9 +50,26 @@ pub fn read_extent(
     })
 }
 
-/// Snapshot a bounded positional source without requiring cursor or metadata
-/// authority. Short reads are progress, not EOF. At the exact bound, probe one
-/// byte to distinguish an exact-size object from a truncated snapshot.
+fn copy_extent(
+    bytes: &mut [u8],
+    chunk: usize,
+    copy: &mut impl FnMut(u64, &mut [u8]) -> Result<usize, u64>,
+) -> Result<usize, u64> {
+    use mnu_abi::status::Error;
+    let mut done = 0;
+    while done < bytes.len() {
+        let count = chunk.min(bytes.len() - done);
+        let copied = copy(done as u64, &mut bytes[done..done + count])?;
+        if copied == 0 || copied > count {
+            return Err(Error::BackingFailure.into_raw());
+        }
+        done += copied;
+    }
+    Ok(done)
+}
+
+/// カーソルやメタデータの権限を使わず位置指定で読み取る。短い読み取りも進捗として扱う。
+/// 上限到達時はさらに 1 バイトを調べ、ちょうど収まった場合と切り詰めが必要な場合を区別する。
 pub fn read_to_end(
     maximum: usize,
     chunk: usize,

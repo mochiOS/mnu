@@ -467,14 +467,14 @@ impl SmapSmepGuard {
 
 impl Drop for SmapSmepGuard {
     fn drop(&mut self) {
-        unsafe {
-            let restore = (u64::from(self.smep_was) << 20) | (u64::from(self.smap_was) << 21);
-            if restore != 0 {
-                let cr4 = read_cr4();
-                if cr4 & restore != restore {
-                    write_cr4(cr4 | restore);
-                }
-            }
+        let restore = (u64::from(self.smep_was) << 20) | (u64::from(self.smap_was) << 21);
+        if restore == 0 {
+            return;
+        }
+
+        let cr4 = unsafe { read_cr4() };
+        if cr4 & restore != restore {
+            unsafe { write_cr4(cr4 | restore) };
         }
     }
 }
@@ -501,14 +501,21 @@ pub fn reassert_runtime_hardening() {
         if cr4 != current_cr4 {
             write_cr4(cr4);
         }
-        let spec_ctrl_mask = SPEC_CTRL_MASK.load(Ordering::Acquire);
-        if spec_ctrl_mask != 0 {
-            const IA32_SPEC_CTRL: u32 = 0x48;
-            let current = read_msr(IA32_SPEC_CTRL);
-            if (current & spec_ctrl_mask) != spec_ctrl_mask {
-                write_msr(IA32_SPEC_CTRL, current | spec_ctrl_mask);
-            }
-        }
+    }
+
+    reassert_speculation_control();
+}
+
+fn reassert_speculation_control() {
+    const IA32_SPEC_CTRL: u32 = 0x48;
+    let mask = SPEC_CTRL_MASK.load(Ordering::Acquire);
+    if mask == 0 {
+        return;
+    }
+
+    let current = unsafe { read_msr(IA32_SPEC_CTRL) };
+    if current & mask != mask {
+        unsafe { write_msr(IA32_SPEC_CTRL, current | mask) };
     }
 }
 

@@ -30,7 +30,7 @@ compile_error!(
 
 extern crate alloc;
 
-/// Compile-time CPU mechanism boundary.
+/// コンパイル時に選択する CPU 機構。
 pub mod arch;
 
 /// エラー型定義
@@ -74,7 +74,7 @@ pub mod task;
 /// システムコール
 pub mod syscall;
 
-/// Endpoint IPC primitives shared by kernel subsystems.
+/// カーネル内で共有するエンドポイント IPC の基本操作。
 pub mod ipc;
 
 #[cfg(not(test))]
@@ -106,7 +106,7 @@ pub mod performance;
 #[cfg(not(test))]
 pub mod platform;
 #[cfg(not(test))]
-/// Kernel cryptographic random generator.
+/// カーネル用の暗号学的擬似乱数生成器。
 pub mod random;
 #[cfg(not(test))]
 /// SMP/マルチコアの共有ハンドオフ

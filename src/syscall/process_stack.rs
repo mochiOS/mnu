@@ -1,4 +1,4 @@
-//! Self-only initial-stack observation; no process lookup or mapping grant.
+//! 自身の初期スタックだけを観測する。プロセス検索やマッピング権限の付与は行わない。
 
 pub(crate) fn read(output: u64, length: u64) -> u64 {
     use mnu_abi::status::Error;
@@ -20,7 +20,7 @@ pub(crate) fn read(output: u64, length: u64) -> u64 {
         if !super::is_canonical_user_range(info.lower_bound, info.upper_bound - info.lower_bound) {
             return Err(Error::NotReady);
         }
-        // Explicit bytes avoid padding disclosure and unaligned typed writes.
+        // バイト単位で書き込み、パディングの漏えいと境界が揃わない型付き書き込みを防ぐ。
         let mut bytes = [0; core::mem::size_of::<mnu_abi::ProcessInitialStackInfo>()];
         for (index, value) in [
             info.lower_bound,

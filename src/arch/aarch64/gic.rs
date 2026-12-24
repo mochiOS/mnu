@@ -1,5 +1,4 @@
-//! GICv2 CPU-interface mechanism and direct-boot timer routing. The frontend
-//! admits physical resources, or EL2 supplies only a virtual CPU interface.
+//! GICv2 の CPU インターフェースと直接起動時のタイマー経路。起動側が物理資源を許可するか、EL2 が仮想インターフェースだけを提供する。
 use crate::percpu::hardware_id;
 use core::{
     arch::asm,
@@ -17,8 +16,7 @@ pub enum Error {
     RegisterRejected,
 }
 
-/// Physical GICv2 resources admitted by an EL1 firmware frontend. A native
-/// boot can route its local timer without acquiring any virtual IRQ channels.
+/// EL1 起動側が許可した物理 GICv2 資源。直接起動では仮想 IRQ を取得せずローカルタイマーを配送できる。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(not(mnu_arch_probe))]
 pub struct NativeTimer {
@@ -30,10 +28,9 @@ pub struct NativeTimer {
 #[cfg(not(mnu_arch_probe))]
 static NATIVE_TIMER: Once<NativeTimer> = Once::new();
 
-/// # Safety
-/// The non-secure boot CPU exclusively owns these two distinct 4 KiB MMIO
-/// pages and the banked PPI. No firmware, CPU or driver may program them
-/// concurrently. Register this once, before entering the kernel.
+/// # 安全条件
+/// 非セキュアの起動 CPU が異なる 2 枚の 4 KiB MMIO ページと CPU 別 PPI を専有すること。
+/// ファームウェア、他 CPU、ドライバーの同時設定を禁止し、カーネルに入る前に一度だけ登録する。
 #[cfg(not(mnu_arch_probe))]
 pub unsafe fn install_native_timer(timer: NativeTimer) -> Result<(), Error> {
     if [timer.distributor, timer.cpu_interface]
@@ -60,15 +57,14 @@ pub(crate) fn native_timer() -> Option<NativeTimer> {
     NATIVE_TIMER.get().copied()
 }
 
-/// # Safety
-/// `base` is the admitted non-secure Distributor, mapped Device/RW. IRQs
-/// remain masked, and the boot CPU exclusively owns the visible interrupts.
+/// # 安全条件
+/// base は Device/RW でマップされた許可済みの非セキュア Distributor を指すこと。IRQ をマスクし、起動 CPU が対象割り込みを専有する。
 #[cfg(not(mnu_arch_probe))]
 pub(crate) unsafe fn enable_timer_ppi(base: u64, interrupt: u32) -> Result<(), Error> {
     if crate::arch::interrupts::are_enabled() {
         return Err(Error::InterruptsEnabled);
     }
-    // SAFETY: All offsets are architectural registers within that mapped page.
+    // 全オフセットはマップ済みページ内の規定レジスタを指す。
     let read = |offset| unsafe { read_volatile((base + offset) as *const u32) };
     let write = |offset, value| unsafe { write_volatile((base + offset) as *mut u32, value) };
     let timer_bit = 1 << interrupt;
@@ -91,11 +87,10 @@ pub(crate) unsafe fn enable_timer_ppi(base: u64, interrupt: u32) -> Result<(), E
     let offset = 0x400 + u64::from(interrupt / 4) * 4;
     let shift = (interrupt % 4) * 8;
     write(offset, (read(offset) & !(0xff << shift)) | (0x80 << shift));
-    // Non-secure CTLR bit 0 enables Group 1 where grouping is supported.
-    // The security configuration and interrupts owned by firmware are untouched.
+    // グループ対応時は非セキュア CTLR のビット 0 でグループ 1 を許可する。セキュリティ設定とファームウェア所有の割り込みを保つ。
     write(0, read(0) | 1);
     write(0x100, timer_bit);
-    // SAFETY: Order Distributor writes before the CPU interface is enabled.
+    // CPU インターフェースの有効化より先に Distributor への書き込みを完了する。
     unsafe { asm!("dsb sy", "isb", options(nostack, preserves_flags)) };
     if read(0) & 1 == 0 || read(0x100) & timer_bit == 0 || read(0xc04) & config_bit != 0 {
         write(0x180, timer_bit);
@@ -104,8 +99,7 @@ pub(crate) unsafe fn enable_timer_ppi(base: u64, interrupt: u32) -> Result<(), E
     Ok(())
 }
 
-/// A CPU-local, privately mapped GICC/GICV register bank. It cannot be sent to
-/// another CPU or used as a device-discovery/physical interrupt-routing handle.
+/// 現 CPU 専用にマップした GICC/GICV レジスタ群。他 CPU への移動、デバイス探索、物理割り込みの経路設定には使えない。
 pub struct CpuInterface {
     base: u64,
     cpu: u64,
@@ -113,10 +107,9 @@ pub struct CpuInterface {
 }
 
 impl CpuInterface {
-    /// # Safety
-    /// Retain this CPU's assigned register bank at `base` for the entire
-    /// interface lifetime, mapped privileged RW/Device/XN with IRQs masked.
-    /// The range must be a CPU interface, never a Distributor or arbitrary RAM.
+    /// # 安全条件
+    /// 使用期間中は割り当て済みの CPU インターフェースを base に特権 RW/Device/XN でマップし、IRQ をマスクすること。
+    /// Distributor や任意の RAM を指定してはならない。
     pub unsafe fn new(base: u64, size: u64) -> Result<Self, Error> {
         if base == 0
             || base & 4095 != 0
@@ -149,22 +142,21 @@ impl CpuInterface {
     }
 
     fn read(&self, offset: u64) -> u32 {
-        // SAFETY: Fixed architectural register offset in the retained bank.
+        // 保持中のレジスタ群内の規定オフセットを使う。
         unsafe { read_volatile((self.base + offset) as *const u32) }
     }
 
     fn write(&mut self, offset: u64, value: u32) {
-        // SAFETY: Fixed architectural register offset in the retained bank.
+        // 保持中のレジスタ群内の規定オフセットを使う。
         unsafe { write_volatile((self.base + offset) as *mut u32, value) };
     }
 
-    /// Enable this CPU's interface with combined priority-drop/deactivation.
-    /// In the virtual interface the native Domain receives Group 0 interrupts;
-    /// EL2 controls their assignment and physical routing, not this register.
+    /// 優先度降下と非アクティブ化を一括処理するモードで有効化する。仮想環境では Domain はグループ 0 の割り込みを受ける。
+    /// 割り当てと物理経路は EL2 が管理する。
     pub fn enable(&mut self) -> Result<(), Error> {
         self.check_cpu()?;
         self.write(4, 0xff); // PMR
-        self.write(8, 0); // BPR (hardware may clamp the implemented priority bits)
+        self.write(8, 0); // BPR は実装された優先度ビット数に制限され得る。
         self.write(0, 1); // CTLR, EOImode=0
         unsafe { asm!("dsb sy", "isb", options(nostack, preserves_flags)) };
         if self.read(0) & ((1 << 9) | 1) != 1 {
@@ -177,7 +169,7 @@ impl CpuInterface {
         self.check_cpu()?;
         let acknowledgement = self.read(12);
         if acknowledgement & 1023 >= 1020 {
-            // Special/spurious IDs must not receive EOIR writes.
+            // 特殊 ID や偽割り込みには EOIR を書かない。
             return Ok(None);
         }
         Ok(Some(Pending {
@@ -187,8 +179,7 @@ impl CpuInterface {
     }
 }
 
-/// The complete IAR token is retained, including an SGI's source CPU bits.
-/// Complete before scheduling; no other CPU may finish this bank's interrupt.
+/// SGI の送信 CPU ビットを含めて IAR 値を保持する。受け付けた CPU がスケジュール前に完了させること。
 #[must_use = "complete the acknowledged interrupt before scheduling"]
 pub struct Pending<'a> {
     interface: &'a mut CpuInterface,
@@ -202,7 +193,7 @@ impl Pending<'_> {
 
     pub fn complete(self) -> Result<(), Error> {
         self.interface.check_cpu()?;
-        // Complete device/timer/shared-memory effects before deactivation.
+        // 非アクティブ化の前にデバイス、タイマー、共有メモリの操作を完了する。
         unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
         self.interface.write(16, self.acknowledgement);
         unsafe { asm!("dsb sy", "isb", options(nostack, preserves_flags)) };

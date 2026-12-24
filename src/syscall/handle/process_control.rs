@@ -1,4 +1,4 @@
-//! Process control through retained Handle authority.
+//! 保持したハンドルの権限によるプロセス制御。
 use super::*;
 
 pub fn process_resume(raw: u64) -> u64 {
@@ -20,9 +20,8 @@ pub fn process_resume(raw: u64) -> u64 {
     SUCCESS
 }
 
-/// Suspends every thread belonging to the process referenced by `raw`.
-/// This is a policy-free lifecycle operation; callers assign their own
-/// meaning to the scheduling state.
+/// `raw` が指すプロセスの全スレッドを停止する。
+/// スケジューリング状態の意味付けは呼び出し元に委ねる。
 pub fn process_suspend(raw: u64) -> u64 {
     use mnu_abi::status::Error;
     let object = match object_native(raw, HandleRights::SIGNAL) {
@@ -70,9 +69,8 @@ pub fn process_terminate(raw: u64, exit_code: u64) -> u64 {
     if !crate::task::mark_process_exited(process_id, exit_code) {
         return Error::NotFound.into_raw();
     }
-    // Terminal publication succeeded. Reporting cleanup failure as termination
-    // failure would make callers lose the winning termination cause. Deferred
-    // process reclaim retains the address space and retries mapping revocation.
+    // 終了状態は公開済み。後処理の失敗を終了失敗として報告すると、確定した終了原因を見失う。
+    // 遅延回収処理でアドレス空間を保持し、マッピング失効を再試行する。
     if let Err(error) = cleanup {
         crate::warn!(
             "Borrowed mapping cleanup deferred for {:?}: {:#x}",

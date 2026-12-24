@@ -23,8 +23,8 @@ use crate::performance::{self, CounterMetric, GaugeMetric};
 
 /// 仮想アドレス空間のどこからヒープを開始するか
 pub const HEAP_START: usize = crate::arch::memory::KERNEL_HEAP_START;
-/// Virtual growth limit, not eager physical allocation. Large owned object
-/// snapshots must fit alongside live kernel metadata and allocation guards.
+/// 仮想ヒープの拡張上限。物理メモリは必要時に確保する。
+/// 大きなスナップショットとカーネルの管理情報、保護領域を同時に収容できるようにする。
 pub const HEAP_SIZE: usize = 512 * 1024 * 1024;
 const HEAP_INITIAL_SIZE: usize = 256 * 1024;
 const HEAP_GROWTH_SIZE: usize = 256 * 1024;
@@ -131,7 +131,7 @@ impl HeapQuarantine {
 pub struct HardenedKernelHeap {
     inner: LockedHeap,
     quarantine: Mutex<HeapQuarantine>,
-    // 96 KiB of static metadata. No heap storage is permanently reserved.
+    // 管理情報は静的に 96 KiB 使用し、ヒープには常設領域を置かない。
     slabs: Mutex<reuse::Slabs<2048>>,
     growth: Mutex<()>,
     committed_bytes: AtomicUsize,
@@ -158,22 +158,14 @@ impl HardenedKernelHeap {
         KERNEL_HEAP_PTR.store(self as *const Self as usize, Ordering::Release);
     }
 
-    // Reserve whole slabs from first-fit. Never nest the two locks, and
-    // fall back to first-fit for small requests under fragmentation.
+    // ヒープからスラブ全体を確保する。二つのロックは同時に持たず、
+    // 断片化でスラブを作れない場合は通常の割り当てに戻す。
     unsafe fn allocate_raw(&self, layout: Layout) -> *mut u8 {
-        if reuse::eligible(layout) {
-            if let Some(offset) = self.slabs.lock().take(layout) {
-                return (HEAP_START + offset) as *mut u8;
-            }
-            let base = GlobalAlloc::alloc(&self.inner, SLAB_LAYOUT);
-            if !base.is_null() {
-                if self.slabs.lock().register(base as usize - HEAP_START, layout) {
-                    performance::gauge_add(GaugeMetric::HeapReservedBytes, reuse::BYTES as u64);
-                    return base;
-                }
-                GlobalAlloc::dealloc(&self.inner, base, SLAB_LAYOUT);
-            }
+        let slot = self.allocate_slot(layout);
+        if !slot.is_null() {
+            return slot;
         }
+
         let raw = GlobalAlloc::alloc(&self.inner, layout);
         if !raw.is_null() {
             performance::gauge_add(GaugeMetric::HeapReservedBytes, layout.size() as u64);
@@ -181,26 +173,75 @@ impl HardenedKernelHeap {
         raw
     }
 
+    unsafe fn allocate_with_growth(&self, raw_layout: Layout) -> *mut u8 {
+        let mut raw = self.allocate_raw(raw_layout);
+        while raw.is_null() && self.reclaim_or_grow(raw_layout.size()) {
+            raw = self.allocate_raw(raw_layout);
+        }
+        raw
+    }
+
+    unsafe fn reclaim_or_grow(&self, size: usize) -> bool {
+        if let Some(block) = self.release_one_quarantine_block() {
+            self.release_block(block);
+            return true;
+        }
+        self.grow(size)
+    }
+
+    unsafe fn allocate_slot(&self, layout: Layout) -> *mut u8 {
+        if !reuse::eligible(layout) {
+            return ptr::null_mut();
+        }
+
+        if let Some(offset) = self.slabs.lock().take(layout) {
+            return (HEAP_START + offset) as *mut u8;
+        }
+
+        let base = GlobalAlloc::alloc(&self.inner, SLAB_LAYOUT);
+        if base.is_null() {
+            return base;
+        }
+        if !self
+            .slabs
+            .lock()
+            .register(base as usize - HEAP_START, layout)
+        {
+            GlobalAlloc::dealloc(&self.inner, base, SLAB_LAYOUT);
+            return ptr::null_mut();
+        }
+
+        performance::gauge_add(GaugeMetric::HeapReservedBytes, reuse::BYTES as u64);
+        base
+    }
+
     unsafe fn release_raw(&self, mut raw: *mut u8, mut layout: Layout) {
-        if reuse::eligible(layout) {
-            match self.slabs.lock().release(raw as usize - HEAP_START, layout) {
-                reuse::Release::Direct => {}
-                reuse::Release::Occupied => return,
-                reuse::Release::Empty(offset) => {
-                    raw = (HEAP_START + offset) as *mut u8;
-                    layout = SLAB_LAYOUT;
-                }
+        let release = if reuse::eligible(layout) {
+            self.slabs.lock().release(raw as usize - HEAP_START, layout)
+        } else {
+            reuse::Release::Direct
+        };
+        match release {
+            reuse::Release::Direct => {}
+            reuse::Release::Occupied => return,
+            reuse::Release::Empty(offset) => {
+                raw = (HEAP_START + offset) as *mut u8;
+                layout = SLAB_LAYOUT;
             }
         }
+
         performance::gauge_subtract(GaugeMetric::HeapReservedBytes, layout.size() as u64);
         GlobalAlloc::dealloc(&self.inner, raw, layout);
     }
 
     fn release_block(&self, block: QuarantinedBlock) {
-        // Retire the header after quarantine, before another CPU can reuse
-        // this slot. The free bitmap and slab links live outside the heap.
+        // 隔離が終わって別の CPU が再利用する前にヘッダーを無効にする。
+        // 空きビットマップとスラブのリンクはヒープの外に置く。
         unsafe {
-            block.user_ptr.sub(size_of::<HeapHeader>()).write_bytes(0, size_of::<HeapHeader>());
+            block
+                .user_ptr
+                .sub(size_of::<HeapHeader>())
+                .write_bytes(0, size_of::<HeapHeader>());
             self.release_raw(block.raw_ptr, block.raw_layout);
         }
     }
@@ -217,10 +258,43 @@ impl HardenedKernelHeap {
     }
 
     fn grow(&self, minimum_bytes: usize) -> bool {
-        // The scheduler checks stack mappings under ThreadQueue. A timer on
-        // this CPU must not wait for that queue while growth owns PAGE_TABLE:
-        // another CPU can already own the queue and be waiting for our mapper.
+        // スケジューラーはスレッドキューのロック中にスタックのマッピングを検査する。
+        // 別の CPU がキューを保持してページ表を待つ場合があるため、拡張中はタイマーからキューを待たない。
         crate::arch::interrupts::without_interrupts(|| self.grow_uninterruptible(minimum_bytes))
+    }
+
+    fn map_heap_page(
+        mapper: &mut crate::arch::memory::paging::OffsetPageTable<'_>,
+        frames: &mut crate::mem::frame::MnuFrameAllocator,
+        address: usize,
+    ) -> bool {
+        let Some(frame) = frames.allocate_frame() else {
+            return false;
+        };
+        if crate::mem::frame::zero_frame(frame).is_err() {
+            Self::return_frame(frames, frame);
+            return false;
+        }
+
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address as u64));
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        let Ok(flush) = (unsafe { mapper.map_to(page, frame, flags, frames) }) else {
+            Self::return_frame(frames, frame);
+            return false;
+        };
+        flush.flush();
+        true
+    }
+
+    fn return_frame(
+        frames: &mut crate::mem::frame::MnuFrameAllocator,
+        frame: crate::arch::memory::paging::PhysFrame<Size4KiB>,
+    ) {
+        if frames.deallocate_frame(frame) {
+            performance::increment(CounterMetric::FrameFrees, 1);
+            performance::gauge_subtract(GaugeMetric::FramesInUse, 1);
+            performance::gauge_add(GaugeMetric::FramesQuarantined, 1);
+        }
     }
 
     fn grow_uninterruptible(&self, minimum_bytes: usize) -> bool {
@@ -240,38 +314,12 @@ impl HardenedKernelHeap {
         let Some(frames) = frame_allocator.as_mut() else {
             return false;
         };
-        while mapped < grow_by {
-            let Some(frame) = frames.allocate_frame() else {
-                break;
-            };
-            if crate::mem::frame::zero_frame(frame).is_err() {
-                if frames.deallocate_frame(frame) {
-                    performance::increment(CounterMetric::FrameFrees, 1);
-                    performance::gauge_subtract(GaugeMetric::FramesInUse, 1);
-                    performance::gauge_add(GaugeMetric::FramesQuarantined, 1);
-                }
-                break;
-            }
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(
-                (HEAP_START + committed + mapped) as u64,
-            ));
-            let flags =
-                PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-            match unsafe { mapper.map_to(page, frame, flags, &mut *frames) } {
-                Ok(flush) => {
-                    flush.flush();
-                    mapped += 4096;
-                }
-                Err(_) => {
-                    if frames.deallocate_frame(frame) {
-                        performance::increment(CounterMetric::FrameFrees, 1);
-                        performance::gauge_subtract(GaugeMetric::FramesInUse, 1);
-                        performance::gauge_add(GaugeMetric::FramesQuarantined, 1);
-                    }
-                    break;
-                }
-            }
+        while mapped < grow_by
+            && Self::map_heap_page(mapper, frames, HEAP_START + committed + mapped)
+        {
+            mapped += 4096;
         }
+
         drop(frame_allocator);
         drop(page_table);
         if mapped == 0 {
@@ -304,9 +352,7 @@ unsafe impl GlobalAlloc for HardenedKernelHeap {
             Some(v) => v,
             None => return ptr::null_mut(),
         };
-        // Keep every raw block's end aligned as well as its beginning.
-        // Otherwise first-fit repeatedly leaves unusable alignment fragments
-        // (e.g. 24-byte holes) before the next guarded allocation.
+        // 確保領域の先頭と末尾を揃え、次の保護付き割り当ての前に利用できない隙間が残るのを防ぐ。
         let raw_layout = match Layout::from_size_align(payload_size, user_align) {
             Ok(v) => v.pad_to_align(),
             Err(_) => return ptr::null_mut(),
@@ -321,50 +367,40 @@ unsafe impl GlobalAlloc for HardenedKernelHeap {
             return ptr::null_mut();
         };
 
-        loop {
-            let raw_ptr = self.allocate_raw(raw_layout);
-            if !raw_ptr.is_null() {
-                let cookie = self.cookie_seed();
-                let user_ptr = align_user_ptr(raw_ptr, header_size, user_align);
-                let Ok(raw_offset) = u32::try_from(user_ptr.offset_from(raw_ptr) as usize) else {
-                    self.release_raw(raw_ptr, raw_layout);
-                    return ptr::null_mut();
-                };
-                let header_ptr = user_ptr.sub(header_size) as *mut HeapHeader;
-                let header = HeapHeader {
-                    magic: HEAP_HEADER_MAGIC,
-                    cookie,
-                    checksum: 0,
-                    raw_offset,
-                    raw_size,
-                    user_size,
-                    user_align: user_align_u32,
-                };
-                let mut header = header;
-                header.checksum = header.checksum(cookie);
-                ptr::write(header_ptr, header);
-                ptr::write_unaligned(
-                    user_ptr.add(user_size as usize) as *mut u64,
-                    cookie ^ HEAP_TAIL_MAGIC,
-                );
-                performance::increment(CounterMetric::HeapAllocations, 1);
-                performance::increment(CounterMetric::HeapAllocationBytes, layout.size() as u64);
-                performance::gauge_add(GaugeMetric::HeapLiveBytes, layout.size() as u64);
-                performance::record_heap_allocation(layout.size(), raw_layout.size());
-                return user_ptr;
-            }
-
-            if let Some(block) = self.release_one_quarantine_block() {
-                self.release_block(block);
-                continue;
-            }
-            if !self.grow(raw_layout.size()) {
-                break;
-            }
+        let raw_ptr = self.allocate_with_growth(raw_layout);
+        if raw_ptr.is_null() {
+            performance::increment(CounterMetric::HeapAllocationFailures, 1);
+            return raw_ptr;
         }
 
-        performance::increment(CounterMetric::HeapAllocationFailures, 1);
-        ptr::null_mut()
+        let cookie = self.cookie_seed();
+        let user_ptr = align_user_ptr(raw_ptr, header_size, user_align);
+        let Ok(raw_offset) = u32::try_from(user_ptr.offset_from(raw_ptr) as usize) else {
+            self.release_raw(raw_ptr, raw_layout);
+            return ptr::null_mut();
+        };
+        let header_ptr = user_ptr.sub(header_size) as *mut HeapHeader;
+        let header = HeapHeader {
+            magic: HEAP_HEADER_MAGIC,
+            cookie,
+            checksum: 0,
+            raw_offset,
+            raw_size,
+            user_size,
+            user_align: user_align_u32,
+        };
+        let mut header = header;
+        header.checksum = header.checksum(cookie);
+        ptr::write(header_ptr, header);
+        ptr::write_unaligned(
+            user_ptr.add(user_size as usize) as *mut u64,
+            cookie ^ HEAP_TAIL_MAGIC,
+        );
+        performance::increment(CounterMetric::HeapAllocations, 1);
+        performance::increment(CounterMetric::HeapAllocationBytes, layout.size() as u64);
+        performance::gauge_add(GaugeMetric::HeapLiveBytes, layout.size() as u64);
+        performance::record_heap_allocation(layout.size(), raw_layout.size());
+        user_ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -432,20 +468,19 @@ unsafe impl GlobalAlloc for HardenedKernelHeap {
             raw_ptr,
             raw_layout,
         };
-        let evicted = {
-            let mut quarantine = self.quarantine.lock();
-            if quarantine.contains(ptr) {
-                crate::warn!("heap double free detected at {:#x}", ptr as u64);
-                crate::audit::log(
-                    crate::audit::AuditEventKind::Quarantine,
-                    "heap double free detected",
-                );
-                return;
-            }
+        let mut quarantine = self.quarantine.lock();
+        if quarantine.contains(ptr) {
+            crate::warn!("heap double free detected at {:#x}", ptr as u64);
+            crate::audit::log(
+                crate::audit::AuditEventKind::Quarantine,
+                "heap double free detected",
+            );
+            return;
+        }
 
-            ptr::write_bytes(ptr, 0xDD, header.user_size as usize);
-            quarantine.push(block)
-        };
+        ptr::write_bytes(ptr, 0xDD, header.user_size as usize);
+        let evicted = quarantine.push(block);
+        drop(quarantine);
 
         performance::increment(CounterMetric::HeapFrees, 1);
         performance::increment(CounterMetric::HeapFreedBytes, u64::from(header.user_size));
@@ -512,12 +547,12 @@ pub fn heap_committed_bytes() -> usize {
 
 /// ヒープを初期化
 ///
-/// ## Arguments
+/// ## 引数
 /// - `mapper`: 仮想アドレスと物理アドレスのマッピングを管理するオブジェクト
 /// - `frame_allocator`: 物理フレームの割り当てを管理するオブジェクト
 /// - `heap_allocator_ptr`: ヒープアロケータのロックされたヒープへのポインタ
 ///
-/// ## Returns
+/// ## 戻り値
 /// - `Ok(())` ヒープの初期化に成功した場合
 /// - `Err(MapToError<Size4KiB>)` マッピングのエラーが発生した場合
 pub fn init_heap(

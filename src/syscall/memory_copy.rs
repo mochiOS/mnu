@@ -1,4 +1,4 @@
-//! Own-address-space byte copying without entering a userspace exception path.
+//! ユーザー空間の例外処理に入らず、自アドレス空間内でバイト列をコピーする。
 
 use mnu_abi::status::Error;
 
@@ -12,9 +12,9 @@ pub fn copy(destination: u64, source: u64, length: u64) -> u64 {
     if length == 0 {
         return 0;
     }
-    // A snapshot gives one bounded operation overlap-safe semantics. Existing
-    // usercopy faults in backing, handles COW, and revalidates the current root
-    // and leaf permissions under the process lock for each resident copy.
+    // 長さを制限したスナップショットで重複範囲にも対応する。既存のユーザーコピーで
+    // 裏付けの読み込みと COW を処理し、常駐領域のコピーごとにプロセスロック下で
+    // 現在のルートと末端ページの権限を再検証する。
     let mut snapshot = [0u8; mnu_abi::memory_copy::MAX_BYTES];
     let snapshot = &mut snapshot[..length];
     if let Err(error) = super::copy_from_user_native(source, snapshot) {

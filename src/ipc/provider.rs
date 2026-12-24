@@ -1,4 +1,5 @@
-//! Provider wire operations with typed native and peer failures.
+//! プロバイダーとの通信処理。カーネル側と相手側の失敗を型で区別する。
+
 use crate::result::OperationError;
 use crate::task::ProviderObject;
 
@@ -83,8 +84,8 @@ pub(crate) fn call(
     Ok((response, data.len()))
 }
 
-/// Reads from a provider object without changing its sequential I/O offset.
-/// This is the generic pager-facing operation used by native VM objects.
+/// 順次入出力のオフセットを変えずにプロバイダーのオブジェクトから読み取る。
+/// 仮想メモリオブジェクトのページャーが使う汎用操作。
 pub(crate) fn read_at(
     provider: &ProviderObject,
     offset: u64,
@@ -121,7 +122,7 @@ pub(crate) fn read_at(
     Ok(data_len)
 }
 
-/// Writes to a provider object without changing its sequential I/O offset.
+/// 順次入出力のオフセットを変えずにプロバイダーのオブジェクトに書き込む。
 pub(crate) fn write_at(
     provider: &ProviderObject,
     offset: u64,

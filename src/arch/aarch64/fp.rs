@@ -1,6 +1,5 @@
-//! Base FP/SIMD retained from the exception image, before Rust can clobber
-//! caller-saved vector registers. FPCR/FPSR travel in the native user context;
-//! the 512-byte extension payload contains the 32 little-endian Q registers.
+//! Rust がベクターレジスタを上書きする前に例外フレームに保存した基本 FP/SIMD 状態。
+//! FPCR/FPSR はユーザーコンテキストに、32 個の Q レジスタは 512 バイトの拡張領域にリトルエンディアンで保持する。
 use super::exception::UserUpcallContext;
 
 #[derive(Clone, Copy)]
@@ -50,8 +49,7 @@ impl State {
         Some(state)
     }
 
-    /// Prepare the complete return image. The exception return or validated
-    /// EL0 entry loads hardware only after the rest of the kernel work ends.
+    /// 復帰状態をすべて準備する。例外復帰または検証済みの EL0 遷移で、カーネル処理完了後にハードウェアへ反映する。
     pub(crate) fn restore_context(&self, mut context: UserUpcallContext) -> UserUpcallContext {
         context.simd = self.simd;
         context.fpcr = self.fpcr;

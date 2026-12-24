@@ -1,13 +1,11 @@
-//! Generic wait/wake operations keyed by user memory identity.
-//!
-//! This module provides a native synchronization mechanism. It deliberately
-//! does not interpret POSIX futex operations, flags, or timeout structures.
+//! ユーザーメモリの実体をキーに待機と起床を行う。
+//! POSIX futex の操作、フラグ、タイムアウト構造体は解釈しない。
 
+use crate::arch::memory::VirtAddr;
 use crate::interrupt::spinlock::SpinLock;
 use crate::task::ThreadId;
-use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use mnu_abi::status::Error;
-use crate::arch::memory::VirtAddr;
 
 #[derive(Clone, Copy)]
 struct AddressKey {
@@ -41,9 +39,8 @@ fn resolve_key(address: u64, value_size: u64) -> Result<AddressKey, u64> {
         return Err(Error::InvalidAddress.into_raw());
     }
 
-    // Fault in a lazily backed anonymous/file page before resolving its
-    // physical identity. The value is loaded again atomically while holding
-    // the waiter lock.
+    // 匿名・ファイルの遅延ページを先に常駐させ、物理位置を特定する。
+    // 待機者ロックの下で値を再度アトミックに読む。
     let mut resident = [0u8; 8];
     super::copy_from_user_native(address, &mut resident[..value_size as usize])
         .map_err(Error::into_raw)?;
@@ -83,8 +80,8 @@ fn load_value(key: AddressKey, value_size: u64) -> Result<u64, u64> {
         return Err(Error::InvalidArgument.into_raw());
     }
     let pid = super::security::current_process_id().ok_or_else(|| Error::NotReady.into_raw())?;
-    // The cached physical identity is not a frame lease. Revalidate it and
-    // keep PROCESS_TABLE held through the atomic read to exclude reclamation.
+    // 記録した物理位置だけではフレームを保持できない。再検証した上で、
+    // アトミックな読み取りが終わるまで PROCESS_TABLE で回収を防ぐ。
     crate::task::with_process(pid, |process| {
         if process.page_table() != Some(key.page_table)
             || !crate::mem::paging::is_user_range_mapped_in_table(
@@ -108,7 +105,7 @@ fn load_value(key: AddressKey, value_size: u64) -> Result<u64, u64> {
     .unwrap_or_else(|| Err(Error::NotReady.into_raw()))
 }
 
-/// Caller retains the validated root and frame through PROCESS_TABLE.
+/// 呼び出し側が PROCESS_TABLE で検証済みのルートとフレームを保持する。
 fn load_resident_value(key: AddressKey, value_size: u64) -> Result<u64, u64> {
     let physical_offset = crate::mem::paging::physical_memory_offset()
         .ok_or_else(|| Error::BackingFailure.into_raw())?;
@@ -157,9 +154,9 @@ pub(crate) fn remove_waiter(thread: ThreadId) {
     remove_waiter_locked(&mut WAITERS.lock(), thread);
 }
 
-/// Keeps a guarded object wait subscribed to WakeAddress for its predicate.
-/// Ownership stays in the current syscall; every return/retry removes the
-/// subscription, including errors and delivery of a generic upcall.
+/// 条件付きオブジェクト待機の間、条件アドレスの WakeAddress を購読する。
+/// このシステムコールが購読を所有し、エラーやアップコール配送を含む
+/// すべての復帰時と再試行時に解除する。
 pub(crate) struct GuardWaiter {
     thread: ThreadId,
 }
@@ -197,16 +194,14 @@ pub(crate) fn register_guard(
     Ok(GuardWaiter { thread })
 }
 
-/// Waits while a naturally aligned 1, 2, 4, or 8-byte value equals
-/// `expected`. `deadline_nanoseconds` is an absolute native monotonic-clock
-/// deadline, or `ADDRESS_WAIT_INFINITE`.
+/// 自然境界に揃った 1、2、4、8 バイトの値が `expected` に等しい間待機する。
+/// `deadline_nanoseconds` は単調時計の絶対期限または `ADDRESS_WAIT_INFINITE`。
 pub fn wait(address: u64, expected: u64, value_size: u64, deadline_nanoseconds: u64) -> u64 {
     wait_inner(address, expected, value_size, deadline_nanoseconds, None)
 }
 
-/// A generic memory precondition and the primary address share one wait
-/// subscription. This permits user-defined state machines to observe either
-/// notification without polling, pointer publication, or extra kernel objects.
+/// 前提条件のメモリと主アドレスで待機登録を共有する。ユーザー側の状態機械は
+/// ポーリング、ポインタ公開、カーネルオブジェクトの追加なしで両方の通知を受け取れる。
 pub fn wait_guarded(
     address: u64,
     expected: u64,
@@ -253,42 +248,84 @@ fn wait_inner(
     };
     let expected = expected_for_size(expected, value_size);
 
-    {
+    fn register(
+        key: AddressKey,
+        thread: ThreadId,
+        value_size: u64,
+        expected: u64,
+        guard: Option<(AddressKey, u64)>,
+        deadline_nanoseconds: u64,
+    ) -> Result<(), u64> {
         let mut waiters = WAITERS.lock();
         if waiters
             .iter()
             .flatten()
             .any(|waiter| waiter.thread == thread)
         {
-            return Error::NotReady.into_raw();
+            return Err(Error::NotReady.into_raw());
         }
-        let current = match load_value(key, value_size) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        if current != expected {
-            return mnu_abi::AddressWaitResult::ValueChanged as u64;
+
+        if load_value(key, value_size)? != expected {
+            return Err(mnu_abi::AddressWaitResult::ValueChanged as u64);
         }
         if let Some((key, expected)) = guard {
-            match load_value(key, 8) {
-                Ok(current) if current == expected => {}
-                Ok(_) => return mnu_abi::AddressWaitResult::ValueChanged as u64,
-                Err(error) => return error,
+            if load_value(key, 8)? != expected {
+                return Err(mnu_abi::AddressWaitResult::ValueChanged as u64);
             }
         }
         if deadline_nanoseconds != mnu_abi::ADDRESS_WAIT_INFINITE
             && crate::syscall::time::monotonic_nanoseconds() >= deadline_nanoseconds
         {
-            return mnu_abi::AddressWaitResult::DeadlineReached as u64;
+            return Err(mnu_abi::AddressWaitResult::DeadlineReached as u64);
         }
-        let Some(slot) = waiters.iter_mut().find(|slot| slot.is_none()) else {
-            return Error::ResourceUnavailable.into_raw();
-        };
+
+        let slot = waiters
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(Error::ResourceUnavailable.into_raw())?;
         *slot = Some(AddressWaiter {
             thread,
             key,
             guard: guard.map(|(key, _)| key),
         });
+        Ok(())
+    }
+
+    fn poll(
+        thread: ThreadId,
+        interrupted: bool,
+        deadline: u64,
+    ) -> Option<mnu_abi::AddressWaitResult> {
+        let mut waiters = WAITERS.lock();
+        if interrupted {
+            remove_waiter_locked(&mut waiters, thread);
+            return Some(mnu_abi::AddressWaitResult::Awoken);
+        }
+        if !waiters
+            .iter()
+            .flatten()
+            .any(|waiter| waiter.thread == thread)
+        {
+            return Some(mnu_abi::AddressWaitResult::Awoken);
+        }
+        if deadline != mnu_abi::ADDRESS_WAIT_INFINITE
+            && crate::syscall::time::monotonic_nanoseconds() >= deadline
+        {
+            remove_waiter_locked(&mut waiters, thread);
+            return Some(mnu_abi::AddressWaitResult::DeadlineReached);
+        }
+        None
+    }
+
+    if let Err(result) = register(
+        key,
+        thread,
+        value_size,
+        expected,
+        guard,
+        deadline_nanoseconds,
+    ) {
+        return result;
     }
 
     if deadline_nanoseconds != mnu_abi::ADDRESS_WAIT_INFINITE {
@@ -300,29 +337,10 @@ fn wait_inner(
     }
 
     loop {
-        // Interrupt delivery needs a return to user mode, not just a scheduler
-        // wakeup. No payload or userspace signal policy is interpreted here.
+        // 割り込み配送には起床に加えてユーザーモードへの復帰が必要。
+        // ペイロードやユーザー側のシグナル方針は解釈しない。
         let interrupted = super::upcall::current_has_deliverable_upcall();
-        let result = {
-            let mut waiters = WAITERS.lock();
-            if interrupted {
-                remove_waiter_locked(&mut waiters, thread);
-                Some(mnu_abi::AddressWaitResult::Awoken)
-            } else if !waiters
-                .iter()
-                .flatten()
-                .any(|waiter| waiter.thread == thread)
-            {
-                Some(mnu_abi::AddressWaitResult::Awoken)
-            } else if deadline_nanoseconds != mnu_abi::ADDRESS_WAIT_INFINITE
-                && crate::syscall::time::monotonic_nanoseconds() >= deadline_nanoseconds
-            {
-                remove_waiter_locked(&mut waiters, thread);
-                Some(mnu_abi::AddressWaitResult::DeadlineReached)
-            } else {
-                None
-            }
-        };
+        let result = poll(thread, interrupted, deadline_nanoseconds);
         if let Some(result) = result {
             crate::syscall::time::disarm_thread_deadline(thread);
             return result as u64;
@@ -333,8 +351,7 @@ fn wait_inner(
     }
 }
 
-/// Wakes up to `maximum_count` waiters registered for the same memory
-/// identity and returns the number removed from the wait queue.
+/// 同じメモリ実体の待機者を最大 `maximum_count` 件起こし、キューから除いた件数を返す。
 pub fn wake(address: u64, maximum_count: u64) -> u64 {
     if maximum_count == 0 {
         return 0;
@@ -348,22 +365,23 @@ pub fn wake(address: u64, maximum_count: u64) -> u64 {
         .min(MAX_WAITERS);
     let mut wake_list = [None; MAX_WAITERS];
     let mut wake_count = 0usize;
-    {
-        let mut waiters = WAITERS.lock();
-        for slot in waiters.iter_mut() {
-            if wake_count == maximum_count {
-                break;
-            }
-            if slot.is_some_and(|waiter| {
-                waiter.key.matches(key) || waiter.guard.is_some_and(|guard| guard.matches(key))
-            }) {
-                if let Some(waiter) = slot.take() {
-                    wake_list[wake_count] = Some(waiter.thread);
-                    wake_count += 1;
-                }
-            }
+    let mut waiters = WAITERS.lock();
+    for slot in waiters.iter_mut() {
+        if wake_count == maximum_count {
+            break;
         }
+        let Some(waiter) = slot.as_ref() else {
+            continue;
+        };
+        if !waiter.key.matches(key) && !waiter.guard.is_some_and(|guard| guard.matches(key)) {
+            continue;
+        }
+        wake_list[wake_count] = Some(waiter.thread);
+        *slot = None;
+        wake_count += 1;
     }
+    drop(waiters);
+
     for thread in wake_list.into_iter().take(wake_count).flatten() {
         crate::task::wake_registered_waiter(thread);
     }

@@ -61,9 +61,9 @@ pub fn init() {
         let mut gdt = GlobalDescriptorTable::new();
         let code_selector = gdt.append(Descriptor::kernel_code_segment());
         let data_selector = gdt.append(Descriptor::kernel_data_segment());
-        // Keep the ring-3 stack segment as a conventional flat data descriptor.
-        // KVM validates SS strictly on iretq, and rejects the earlier minimal
-        // limit=0/D-B=0 descriptor even though long mode ignores data limits.
+        // 特権レベル 3 のスタックには通常のフラットなデータ記述子を使う。
+        // ロングモードではデータの上限は無視されるが、KVM は iretq で SS を厳密に検査し、
+        // 上限と D/B ビットがともに 0 の記述子を拒否する。
         let user_data_selector = gdt.append(Descriptor::user_data_segment());
         let user_code_selector = gdt.append(Descriptor::user_code_segment());
         let tss_selector = gdt.append(Descriptor::tss_segment(tss));
@@ -145,10 +145,10 @@ pub fn kernel_data_selector() -> u16 {
 #[allow(unused)]
 /// データセグメントレジスタを設定
 ///
-/// ## Arguments
+/// ## 引数
 /// - `selector`: 設定するセグメントセレクタ
 ///
-/// ## Safety
+/// ## 安全性
 /// - 呼び出し前にGDTが正しく初期化されている必要がある
 unsafe fn set_data_segments(selector: SegmentSelector) {
     asm!(
@@ -165,7 +165,7 @@ unsafe fn set_data_segments(selector: SegmentSelector) {
 #[allow(unused)]
 /// コードセグメントを設定
 ///
-/// ## Arguments
+/// ## 引数
 /// - `selector`: 設定するセグメントセレクタ
 unsafe fn set_cs(selector: SegmentSelector) {
     asm!(

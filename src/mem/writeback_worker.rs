@@ -1,6 +1,5 @@
-//! Deferred VM backing writeback. Jobs retain authorized backing objects, not
-//! caller virtual addresses or compatibility state. Only the bootstrap path
-//! starts this execution context; user processes can submit captured ranges.
+//! 仮想メモリの書き戻しを遅延実行する。呼び出し元の仮想アドレスに依存せず、認可済みの共有元を保持する。
+//! 実行スレッドを開始できるのは起動処理だけで、ユーザープロセスは取得済みの範囲を依頼できる。
 use super::{vm_object::VmObject, writeback::Batch};
 use crate::task::{
     self,
@@ -33,44 +32,38 @@ pub(crate) fn start(process: task::ProcessId) -> Result<(), Error> {
         STARTED.store(false, Ordering::Release);
         return Err(Error::ResourceUnavailable);
     };
-    // Admission becomes possible only after the persistent thread is live.
+    // 常駐スレッドの起動後に限り要求を受け付ける。
     EXECUTOR.install_worker(thread.as_u64())
 }
 
 fn run() -> ! {
     loop {
-        if EXECUTOR.run_one(
-            |(work, refresh)| {
-                work.execute(|object, offset, length| {
-                    if !refresh
-                        || matches!(object.object_key(), super::vm_object::ObjectKey::Memory(_))
-                    {
-                        return object.flush_range(offset, length);
-                    }
-                    let mut owner = super::extent_transaction::ExtentTransaction::prepare_refresh(
-                        object, offset, length,
-                    )?;
-                    owner.writeback_refresh()?;
-                    owner.publish_local()
-                })
-            },
-            || {},
-        ) {
+        if EXECUTOR.run_one(execute, || {}) {
             continue;
         }
-        if let Some(thread) = task::current_thread_id() {
-            if task::sleep_thread_unless_woken(thread) {
-                task::yield_now();
-            }
-        } else {
+
+        if task::current_thread_id().is_none_or(task::sleep_thread_unless_woken) {
             task::yield_now();
         }
     }
 }
 
-/// Reserve the result Handle before making the job executable. Handle-table
-/// failure, queue pressure and missing context perform no backing I/O. The
-/// caller's table is never locked during cleanup, wakeup or provider IPC.
+fn execute((work, refresh): &Work) -> Result<(), u64> {
+    work.execute(|object, offset, length| flush(object, offset, length, *refresh))
+}
+
+fn flush(object: &VmObject, offset: u64, length: u64, refresh: bool) -> Result<(), u64> {
+    if !refresh || matches!(object.object_key(), super::vm_object::ObjectKey::Memory(_)) {
+        return object.flush_range(offset, length);
+    }
+
+    let mut owner = super::extent_transaction::ExtentTransaction::prepare_refresh(object, offset, length)?;
+    owner.writeback_refresh()?;
+    owner.publish_local()
+}
+
+/// 実行前に結果のハンドルを予約する。ハンドル表やキューが満杯の場合や実行環境がない場合は書き戻さない。
+/// 後処理、起床、プロバイダーとの通信中に呼び出し元の表はロックしない。
 pub(crate) fn submit(process: task::ProcessId, work: Batch<Arc<VmObject>>, refresh: bool) -> u64 {
     let submission = match Executor::<Work, 32>::prepare((work, refresh)) {
         Ok(submission) => submission,

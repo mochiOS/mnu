@@ -1,5 +1,5 @@
-// One 128-byte slot per source/kind, on the architectural 2-KiB boundary.
-// SP0 entries switch to the trusted EL1 stack before touching any memory.
+// 2 KiB 境界に例外の発生元と種類ごとに 128 バイトのスロットを並べる。
+// SP0 入口ではメモリに触れる前に信頼済み EL1 スタックへ切り替える。
 .section .text.vectors, "ax"
 .balign 2048
 .global mnu_aarch64_vectors
@@ -80,8 +80,7 @@ vector 3, 3
     stp q30, q31, [sp, #{simd} + 480]
     mov x0, sp
     bl mnu_aarch64_exception_entry
-    // The dispatcher may have enabled IRQs. Close the return window before
-    // programming ELR/SPSR; a nested exception must not overwrite those values.
+    // 処理中に IRQ が許可された場合に備え、入れ子の例外が ELR/SPSR を上書きしないよう設定前に IRQ を禁止する。
     msr daifset, #15
     cbnz x0, .Lexception_halt
     ldr x0, [sp, #{user_sp}]

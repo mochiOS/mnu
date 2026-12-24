@@ -1,4 +1,4 @@
-//! x86 TSC calibration and ordered reads; no scheduling or wall-clock policy.
+//! x86 TSC の較正と順序保証付き読み取り。スケジュールや実時刻の方針は扱わない。
 use crate::arch::counter::{ClockInfo, ClockSource};
 use core::arch::{asm, x86_64::__cpuid_count};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -33,26 +33,31 @@ pub fn timestamp() -> u64 {
 fn tsc_frequency() -> (u32, ClockSource) {
     #[cfg(not(mnu_arch_probe))]
     let hypervisor_frequency = crate::hypervisor_guest::tsc_frequency_khz();
-    // A freestanding CPU diagnostic is not a calibrated mBoot guest.
+    // 単独の CPU 診断環境では mBoot ゲストの較正値を仮定しない。
     #[cfg(mnu_arch_probe)]
     let hypervisor_frequency = 0;
     if hypervisor_frequency != 0 {
         return (hypervisor_frequency, ClockSource::HypervisorVirtual);
     }
 
-    let maximum_basic_leaf = cpuid(0, 0).eax;
-    if maximum_basic_leaf >= 0x15 {
-        let ratio = cpuid(0x15, 0);
-        if ratio.eax != 0 && ratio.ebx != 0 && ratio.ecx != 0 {
-            let frequency_hz =
-                u64::from(ratio.ecx).saturating_mul(u64::from(ratio.ebx)) / u64::from(ratio.eax);
-            if let Ok(frequency_khz) = u32::try_from(frequency_hz / 1_000) {
-                return (frequency_khz, ClockSource::CpuidCrystal);
-            }
-        }
+    match crystal_frequency_khz() {
+        Some(frequency) => (frequency, ClockSource::CpuidCrystal),
+        None => (0, ClockSource::Unavailable),
+    }
+}
+
+fn crystal_frequency_khz() -> Option<u32> {
+    if cpuid(0, 0).eax < 0x15 {
+        return None;
+    }
+    let ratio = cpuid(0x15, 0);
+    if ratio.eax == 0 || ratio.ebx == 0 || ratio.ecx == 0 {
+        return None;
     }
 
-    (0, ClockSource::Unavailable)
+    let frequency_hz =
+        u64::from(ratio.ecx).saturating_mul(u64::from(ratio.ebx)) / u64::from(ratio.eax);
+    u32::try_from(frequency_hz / 1_000).ok()
 }
 
 #[derive(Clone, Copy)]

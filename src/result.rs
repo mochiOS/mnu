@@ -181,8 +181,7 @@ pub fn handle_kernel_error(error: Kernel) {
 /// 結果型のエイリアス
 pub type Result<T> = core::result::Result<T, Kernel>;
 
-/// A native failure and an opaque peer status are different error domains.
-/// Numeric encoding is retained only at wire/syscall boundaries.
+/// カーネル自身の失敗と通信相手の不透明な状態値を区別し、通信・システムコール境界でのみ数値化する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationError {
     Native(mnu_abi::status::Error),

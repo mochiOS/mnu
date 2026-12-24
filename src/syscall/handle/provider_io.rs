@@ -1,4 +1,4 @@
-//! Provider I/O usercopy and bounded transfer adapters.
+//! プロバイダ I/O のユーザーコピーと転送量の制限。
 use super::*;
 
 pub(super) fn provider_cache_identity(provider: &ProviderObject) -> Result<Option<u64>, u64> {
@@ -7,7 +7,7 @@ pub(super) fn provider_cache_identity(provider: &ProviderObject) -> Result<Optio
         .map(|identity| (identity != 0).then_some(identity))
 }
 
-/// The caller retains its backing I/O guard through reading and cache overlay.
+/// 呼び出し元は読み取りとキャッシュ反映が終わるまで裏付けの I/O ガードを保持する。
 pub(super) fn provider_read_chunk<'a>(
     provider: &ProviderObject,
     identity: Option<u64>,
@@ -65,8 +65,8 @@ impl Drop for TemporaryMemoryHandle {
     }
 }
 
-/// None permits inline retry only before any bytes have been read. Some
-/// carries a completed count or opaque failure; neither permits replay.
+/// None の場合は読み取り開始前に限りインライン転送を再試行できる。
+/// Some は完了量または不透明なエラーを表し、どちらも再実行できない。
 pub(super) fn provider_read_shared(
     provider: &ProviderObject,
     identity: u64,
@@ -89,8 +89,8 @@ pub(super) fn provider_read_shared_at(
     provider_read_shared_impl(provider, identity, buffer, length, Some(offset))
 }
 
-/// Reusable transfer storage for both user copies and owned object snapshots.
-/// The producer receives only READ/WRITE/MAP on this anonymous object.
+/// ユーザーコピーと所有済みオブジェクトのスナップショットに共用する転送領域。
+/// 生成側が受け取るのは匿名オブジェクトの READ/WRITE/MAP 権限だけ。
 struct ProviderReadTransfer {
     _owned: TemporaryMemoryHandle,
     object: KernelObject,
@@ -125,8 +125,8 @@ impl ProviderReadTransfer {
         })
     }
 
-    /// The caller holds the backing I/O guard through transfer and overlay.
-    /// None is an explicit transport decline; errors never authorize replay.
+    /// 転送とキャッシュ反映の間、呼び出し元が裏付けの I/O ガードを保持する。
+    /// None は転送方式の明示的な辞退を示す。エラー時は再実行しない。
     fn read_locked(
         &self,
         provider: &ProviderObject,
@@ -184,8 +184,7 @@ impl ProviderReadTransfer {
             return Err(reply.status as u64);
         }
         if reply_position.is_empty() {
-            // Only the validated, empty successful reply authorizes a
-            // transport change. No error value is feature detection.
+            // 検証済みの空の成功応答だけが転送方式の変更を許す。エラー値で機能を判定しない。
             return Ok(None);
         }
         let count = usize::try_from(reply.value).map_err(|_| Error::BackingFailure.into_raw())?;
@@ -221,9 +220,9 @@ pub(super) fn provider_read_shared_impl(
     offset: Option<u64>,
 ) -> Option<u64> {
     use mnu_abi::{provider as wire, status::Error};
-    // A read may return a successful prefix. Bound one syscall to a single
-    // shared transfer so a large request cannot monopolize a CPU in kernel
-    // mode while unrelated ready threads wait for user-mode preemption.
+    // 読み取りは完了分だけを返せる。1 回のシステムコールを共有転送 1 回に制限し、
+    // 他の実行可能スレッドがユーザーモードでのプリエンプションを待つ間に
+    // 大きな要求がカーネルモードで CPU を占有するのを防ぐ。
     let length = length.min(wire::MAX_SHARED_READ_LEN);
     let capacity = length;
     let transfer = match ProviderReadTransfer::new(capacity) {
@@ -237,7 +236,7 @@ pub(super) fn provider_read_shared_impl(
     let mut total = 0usize;
     while total < length {
         let chunk = (length - total).min(capacity);
-        // Positioned callers checked the entire source range before entering.
+        // 位置指定の呼び出し側がコピー元全体を検証済み。
         let position = offset.map(|offset| offset + total as u64);
         let result = (|| {
             let _io_guard = crate::mem::vm_object::lock_provider_io(provider, identity)
@@ -249,8 +248,8 @@ pub(super) fn provider_read_shared_impl(
             Ok(None) => return (total != 0).then_some(total as u64),
             Err(error) => return Some(if total == 0 { error } else { total as u64 }),
         };
-        // User-buffer faults can read the same object: never retain its I/O
-        // serialization guard across this copy.
+        // ユーザーバッファのフォルト処理で同じオブジェクトを読むことがあるため、
+        // このコピー中は I/O ガードを保持しない。
         let address = match buffer.checked_add(total as u64) {
             Some(address) => address,
             None => {
@@ -288,15 +287,15 @@ pub(super) fn provider_read(provider: &ProviderObject, buffer: u64, length: u64)
         Ok(identity) => identity,
         Err(error) => return error,
     };
-    if let Some(identity) = identity {
-        if length > mnu_abi::provider::MAX_POSITIONED_READ_LEN {
-            // Only a side-effect-free, empty success declines this transport.
-            // Errors and completed prefixes must never replay a stream read.
-            if let Some(result) = provider_read_shared(provider, identity, buffer, length) {
-                return result;
-            }
+    // 副作用のない空の成功応答だけがこの転送方式の辞退を示す。
+    // エラーや部分的な完了後にストリームを再度読んではならない。
+    if let Some(identity) = identity.filter(|_| length > mnu_abi::provider::MAX_POSITIONED_READ_LEN)
+    {
+        if let Some(result) = provider_read_shared(provider, identity, buffer, length) {
+            return result;
         }
     }
+
     let maximum = if identity.is_some() {
         mnu_abi::provider::MAX_POSITIONED_READ_LEN
     } else {
@@ -309,44 +308,38 @@ pub(super) fn provider_read(provider: &ProviderObject, buffer: u64, length: u64)
         Ok(storage) => storage,
         Err(error) => return error.into_raw(),
     };
+
+    fn read_locked<'a>(
+        provider: &ProviderObject,
+        identity: Option<u64>,
+        chunk: usize,
+        storage: &'a mut [u8],
+    ) -> Result<&'a [u8], u64> {
+        // ユーザーバッファのフォルトで同じ裏付けを読み込む場合がある。
+        // 再帰的なロックを避けるため、コピー前に I/O ガードを解放する。
+        let _io_guard = identity
+            .map(|identity| crate::mem::vm_object::lock_provider_io(provider, identity))
+            .transpose()
+            .map_err(mnu_abi::status::Error::into_raw)?;
+        provider_read_chunk(provider, identity, chunk, storage)
+    }
+
+    let progress = |total: usize, error| if total == 0 { error } else { total as u64 };
     while total < length {
         let chunk = (length - total).min(maximum);
-        let data = {
-            // User-buffer faults may load this same backing object. Release the
-            // I/O guard before copying to user memory to avoid recursive locking.
-            let _io_guard = match identity
-                .map(|identity| crate::mem::vm_object::lock_provider_io(provider, identity))
-                .transpose()
-                .map_err(mnu_abi::status::Error::into_raw)
-            {
-                Ok(guard) => guard,
-                Err(error) => return if total == 0 { error } else { total as u64 },
-            };
-            match provider_read_chunk(provider, identity, chunk, &mut response_storage) {
-                Ok(data) => data,
-                Err(error) => return if total == 0 { error } else { total as u64 },
-            }
+        let data = match read_locked(provider, identity, chunk, &mut response_storage) {
+            Ok(data) => data,
+            Err(error) => return progress(total, error),
         };
-        let data_len = data.len();
-        let address = match buffer.checked_add(total as u64) {
-            Some(address) => address,
-            None => {
-                return if total == 0 {
-                    mnu_abi::status::Error::InvalidAddress.into_raw()
-                } else {
-                    total as u64
-                };
-            }
+        let Some(address) = buffer.checked_add(total as u64) else {
+            return progress(total, mnu_abi::status::Error::InvalidAddress.into_raw());
         };
         if let Err(error) = crate::syscall::copy_to_user_native(address, data) {
-            return if total == 0 {
-                error.into_raw()
-            } else {
-                total as u64
-            };
+            return progress(total, error.into_raw());
         }
-        total += data_len;
-        if data_len < chunk {
+
+        total += data.len();
+        if data.len() < chunk {
             break;
         }
     }
@@ -368,8 +361,7 @@ pub(super) fn provider_write_impl(
         _ => return mnu_abi::status::Error::LimitExceeded.into_raw(),
     };
     if length == 0 {
-        // A Provider owns the meaning of an empty operation too. Do not
-        // fabricate success or inspect the unused user buffer on its behalf.
+        // 空操作の意味もプロバイダが決定する。成功を仮定せず、未使用のユーザーバッファにも触れない。
         let request = mnu_abi::provider::RequestHeader {
             opcode: if byte_end.is_some() {
                 mnu_abi::provider::OP_WRITE_BOUNDED
@@ -411,35 +403,20 @@ pub(super) fn provider_write_impl(
         Ok(storage) => storage,
         Err(error) => return error.into_raw(),
     };
-    while total < length {
-        let chunk = (length - total).min(data.len());
-        let address = match buffer.checked_add(total as u64) {
-            Some(address) => address,
-            None => {
-                return if total == 0 {
-                    mnu_abi::status::Error::InvalidAddress.into_raw()
-                } else {
-                    total as u64
-                };
-            }
-        };
-        if let Err(error) = crate::syscall::copy_from_user_native(address, &mut data[..chunk]) {
-            return if total == 0 {
-                error.into_raw()
-            } else {
-                total as u64
-            };
-        }
-        // Faulting the source buffer may load this same backing object. Only
-        // serialize the provider operation and resident-page update afterward.
-        let _io_guard = match identity
+
+    fn write_locked(
+        provider: &ProviderObject,
+        identity: Option<u64>,
+        byte_end: Option<u64>,
+        data: &[u8],
+        response_storage: &mut [u8],
+    ) -> Result<(usize, bool), u64> {
+        let chunk = data.len();
+        let failure = mnu_abi::status::Error::BackingFailure.into_raw();
+        let io_guard = identity
             .map(|identity| crate::mem::vm_object::lock_provider_io(provider, identity))
             .transpose()
-            .map_err(mnu_abi::status::Error::into_raw)
-        {
-            Ok(guard) => guard,
-            Err(error) => return if total == 0 { error } else { total as u64 },
-        };
+            .map_err(mnu_abi::status::Error::into_raw)?;
         let request = mnu_abi::provider::RequestHeader {
             opcode: if byte_end.is_some() {
                 mnu_abi::provider::OP_WRITE_BOUNDED
@@ -452,51 +429,58 @@ pub(super) fn provider_write_impl(
             length: chunk as u32,
             data_length: chunk as u32,
         };
-        let (response, data_len) =
-            match provider_call(provider, request, &data[..chunk], &mut response_storage)
-                .map_err(crate::result::OperationError::into_raw)
-            {
-                Ok(response) => response,
-                Err(error) => return if total == 0 { error } else { total as u64 },
-            };
-        let written = match usize::try_from(response.value) {
-            Ok(written)
-                if (data_len == 8 || (byte_end.is_none() && data_len == 0)) && written <= chunk =>
-            {
-                written
-            }
-            _ => {
-                return if total == 0 {
-                    mnu_abi::status::Error::BackingFailure.into_raw()
-                } else {
-                    total as u64
-                };
-            }
-        };
-        let mut reached_end = false;
-        if written != 0 && data_len == 8 {
-            let start = u64::from_le_bytes(
-                response_storage[mnu_abi::provider::RESPONSE_HEADER_LEN..]
-                    .try_into()
-                    .unwrap(),
-            );
-            if let Some(end) = byte_end {
-                let Some(after) = start
-                    .checked_add(written as u64)
-                    .filter(|after| *after <= end)
-                else {
-                    return if total == 0 {
-                        mnu_abi::status::Error::BackingFailure.into_raw()
-                    } else {
-                        total as u64
-                    };
-                };
-                reached_end = after == end;
-            }
-            if let Some(guard) = &_io_guard {
-                crate::mem::vm_object::update_provider_range(guard, start, &data[..written]);
-            }
+        let (response, data_len) = provider_call(provider, request, data, response_storage)
+            .map_err(crate::result::OperationError::into_raw)?;
+        let written = usize::try_from(response.value).map_err(|_| failure)?;
+        if written > chunk || !(data_len == 8 || (byte_end.is_none() && data_len == 0)) {
+            return Err(failure);
         }
+        if written == 0 || data_len == 0 {
+            return Ok((written, false));
+        }
+
+        let start = u64::from_le_bytes(
+            response_storage[mnu_abi::provider::RESPONSE_HEADER_LEN..]
+                .try_into()
+                .unwrap(),
+        );
+        let reached_end = if let Some(end) = byte_end {
+            let after = start
+                .checked_add(written as u64)
+                .filter(|after| *after <= end)
+                .ok_or(failure)?;
+            after == end
+        } else {
+            false
+        };
+        if let Some(guard) = &io_guard {
+            crate::mem::vm_object::update_provider_range(guard, start, &data[..written]);
+        }
+        Ok((written, reached_end))
+    }
+
+    let progress = |total: usize, error| if total == 0 { error } else { total as u64 };
+    while total < length {
+        let chunk = (length - total).min(data.len());
+        let Some(address) = buffer.checked_add(total as u64) else {
+            return progress(total, mnu_abi::status::Error::InvalidAddress.into_raw());
+        };
+        if let Err(error) = crate::syscall::copy_from_user_native(address, &mut data[..chunk]) {
+            return progress(total, error.into_raw());
+        }
+
+        // コピー元のフォルトで同じ裏付けを読み込む場合がある。
+        // その後のプロバイダ操作と常駐ページ更新だけを直列化する。
+        let (written, reached_end) = match write_locked(
+            provider,
+            identity,
+            byte_end,
+            &data[..chunk],
+            &mut response_storage,
+        ) {
+            Ok(result) => result,
+            Err(error) => return progress(total, error),
+        };
         total += written;
         if written < chunk || reached_end {
             break;
@@ -542,10 +526,9 @@ pub(super) fn provider_seek(
     provider_seek_result(provider, offset, basis).unwrap_or_else(|error| error)
 }
 
-/// Reads one positional object into kernel-owned storage without exposing any
-/// filesystem path or provider identifier to the caller.
-/// Local failures use native statuses; lower I/O failures are propagated intact
-/// while the provider/pager error boundary is migrated separately.
+/// パスやプロバイダ識別子を呼び出し元に公開せず、位置指定可能なオブジェクトを
+/// カーネル所有の領域に読み込む。ローカルの失敗はネイティブ状態で返す。
+/// プロバイダとページャのエラー境界は別途移行するため、下位 I/O エラーはそのまま伝える。
 pub(crate) fn read_all(raw: u64, maximum_length: usize) -> Result<alloc::vec::Vec<u8>, u64> {
     use mnu_abi::status::Error;
 
@@ -558,8 +541,8 @@ pub(crate) fn read_all(raw: u64, maximum_length: usize) -> Result<alloc::vec::Ve
     };
     let identity = provider_cache_identity(&provider)?;
     let capacity = maximum_length.min(mnu_abi::provider::MAX_SHARED_READ_LEN);
-    // Declare this owner before the guard so its Handle is reclaimed after
-    // releasing backing serialization, on every success and failure path.
+    // 成功・失敗の両方で裏付けの排他解除後にハンドルを回収するよう、
+    // この所有者はガードより先に宣言する。
     let transfer = if identity.is_some()
         && capacity > mnu_abi::provider::MAX_DATA_LEN
         && provider.memory_features() & mnu_abi::provider::MEMORY_FEATURE_READ_AT_SHARED != 0
@@ -601,13 +584,11 @@ pub(crate) fn read_all(raw: u64, maximum_length: usize) -> Result<alloc::vec::Ve
         None
     };
     let copy = |offset, bytes: &mut [u8]| {
-        if !declined {
-            if let (Some(transfer), Some(identity)) = (&transfer, identity) {
-                match transfer.read_locked(&provider, identity, Some(offset), bytes)? {
-                    Some(count) => return Ok(count),
-                    None => declined = true,
-                }
+        if let (false, Some(transfer), Some(identity)) = (declined, &transfer, identity) {
+            if let Some(count) = transfer.read_locked(&provider, identity, Some(offset), bytes)? {
+                return Ok(count);
             }
+            declined = true;
         }
         let count = provider_read_at(&provider, offset, bytes)
             .map_err(crate::result::OperationError::into_raw)?;

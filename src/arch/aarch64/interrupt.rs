@@ -1,13 +1,12 @@
-//! Native exception policy over the shared VM, scheduler and upcall machinery.
-//! Interrupt-controller resources and their ownership are supplied separately.
-use crate::arch::gic::{self, NativeTimer};
+//! 共通の VM、スケジューラ、アップコールを使った例外処理。割り込み資源と所有権は別途受け取る。
 use crate::arch::exception::{ExceptionFrame, ExceptionKind, ExceptionOrigin, UserAbort};
+use crate::arch::gic::{self, NativeTimer};
+use crate::arch::memory::paging::{mapper::MapToError, Mapper, Page, Size4KiB};
 use crate::syscall::syscall_entry::{finish_user_trap, retain_user_trap};
 use core::sync::atomic::{AtomicBool, Ordering};
 use mnu_abi::arm64_interrupts::Resources;
 
-// A virtual kernel arena, not a physical board/device address. It stays in
-// TTBR1 independently of the active process's lower address space.
+// プロセスの切り替え後も TTBR1 に残るカーネル仮想領域。物理アドレスとは独立している。
 const CPU_INTERFACE_VA: u64 = 0xffff_c000_0000_0000;
 const DISTRIBUTOR_VA: u64 = CPU_INTERFACE_VA + 8192;
 
@@ -55,14 +54,12 @@ static CONTROLLER: spin::Once<Controller> = spin::Once::new();
 static READY: [AtomicBool; crate::percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; crate::percpu::MAX_CPUS];
 
-/// The Domain gets only its assigned interface. Direct boot additionally owns
-/// the admitted physical Distributor. Both mappings are private to the kernel.
+/// Domain は割り当てられたインターフェースだけを、直接起動時には物理 Distributor もカーネル専用にマップする。
 fn map_controller(routing: Routing) -> crate::Result<()> {
-    use crate::arch::memory::paging::{
-        mapper::MapToError, Mapper, Page, PageTableFlags as Flags, PhysFrame,
-    };
+    use crate::arch::memory::paging::{PageTableFlags as Flags, PhysFrame};
     use crate::arch::memory::{PhysAddr, VirtAddr};
     use crate::result::{Kernel, Memory};
+
     let mut table_guard = crate::mem::paging::PAGE_TABLE.lock();
     let table = table_guard
         .as_mut()
@@ -72,6 +69,7 @@ fn map_controller(routing: Routing) -> crate::Result<()> {
     if pages.iter().any(|page| !table.page_is_vacant(*page)) {
         return Err(Kernel::Memory(Memory::AlreadyMapped));
     }
+
     let mut allocator_guard = crate::mem::frame::lock_allocator();
     let allocator = allocator_guard
         .as_mut()
@@ -82,37 +80,39 @@ fn map_controller(routing: Routing) -> crate::Result<()> {
         | Flags::NO_CACHE
         | Flags::WRITE_THROUGH
         | Flags::BIT_52;
+
     for (index, &page) in pages.iter().enumerate() {
         let physical = mappings[index].1;
         let frame = PhysFrame::containing_address(PhysAddr::new(physical));
-        // SAFETY: Validated boot resources reserve this bank for this kernel.
-        // Both leaves are vacant under the same VM lock; MMIO is borrowed,
-        // privileged RW/Device/XN and must never enter RAM frame accounting.
-        match unsafe { table.map_to(page, frame, flags, allocator) } {
-            Ok(flush) => flush.flush(),
-            Err(error) => {
-                for &previous in &pages[..index] {
-                    // These leaves were just published by this transaction.
-                    // Never free the returned MMIO frame as allocator RAM.
-                    match table.unmap(previous) {
-                        Ok((_, flush)) => flush.flush(),
-                        Err(_) => crate::arch::halt(),
-                    }
-                }
-                return Err(Kernel::Memory(match error {
-                    MapToError::FrameAllocationFailed | MapToError::FrameReleaseFailed => {
-                        Memory::OutOfMemory
-                    }
-                    MapToError::PageAlreadyMapped(_) | MapToError::ParentEntryHugePage => {
-                        Memory::AlreadyMapped
-                    }
-                    MapToError::InvalidPermissions => Memory::PermissionDenied,
-                    _ => Memory::InvalidAddress,
-                }));
-            }
-        }
+        // 検証済みの起動資源でこのバンクを確保し、同じ VM ロック下で両末端の空きを確認済み。
+        // 借用した MMIO は特権 RW/Device/XN とし、RAM フレームの集計から除外する。
+        let flush = unsafe { table.map_to(page, frame, flags, allocator) }.map_err(|error| {
+            rollback_controller(table, &pages[..index]);
+            controller_map_error(error)
+        })?;
+        flush.flush();
     }
     Ok(())
+}
+
+fn rollback_controller(table: &mut impl Mapper<Size4KiB>, pages: &[Page]) {
+    // 今回マップした末端だけを外す。MMIO フレームを RAM として解放しない。
+    for &page in pages {
+        let Ok((_, flush)) = table.unmap(page) else {
+            crate::arch::halt()
+        };
+        flush.flush();
+    }
+}
+
+fn controller_map_error(error: MapToError<Size4KiB>) -> crate::Kernel {
+    use crate::result::Memory;
+    crate::Kernel::Memory(match error {
+        MapToError::FrameAllocationFailed | MapToError::FrameReleaseFailed => Memory::OutOfMemory,
+        MapToError::PageAlreadyMapped(_) | MapToError::ParentEntryHugePage => Memory::AlreadyMapped,
+        MapToError::InvalidPermissions => Memory::PermissionDenied,
+        _ => Memory::InvalidAddress,
+    })
 }
 
 pub fn initialize_scheduler(info: &'static crate::BootInfo) -> crate::Result<()> {
@@ -123,6 +123,7 @@ pub fn initialize_scheduler(info: &'static crate::BootInfo) -> crate::Result<()>
     {
         return Err(Kernel::InvalidParam);
     }
+
     let routing = if info.feature_flags & mnu_abi::boot::BOOT_FEATURE_ARM64_INTERRUPTS != 0 {
         Routing::Guest(info.arm64_interrupts)
     } else if !crate::hypervisor_guest::is_active() && info.cpu_enabled == 1 {
@@ -130,6 +131,7 @@ pub fn initialize_scheduler(info: &'static crate::BootInfo) -> crate::Result<()>
     } else {
         return Err(Kernel::InvalidParam);
     };
+
     let frequency = crate::arch::counter::frequency_hz();
     let controller = CONTROLLER.try_call_once(|| {
         let clock = crate::arch::timer::Clock::new(
@@ -151,6 +153,29 @@ pub fn initialize_scheduler(info: &'static crate::BootInfo) -> crate::Result<()>
     {
         return Err(Kernel::InvalidParam);
     }
+
+    enable_routing(routing)?;
+
+    // 起動時に割り当てたバンクを保持している。
+    let mut interface = unsafe {
+        crate::arch::gic::CpuInterface::new(CPU_INTERFACE_VA, controller.routing.cpu_size())
+    }
+    .map_err(|_| Kernel::Device(Device::HardwareFailure))?;
+    interface
+        .enable()
+        .map_err(|_| Kernel::Device(Device::HardwareFailure))?;
+
+    let mut timer = crate::arch::timer::LocalTimer::new(crate::interrupt::timer::TICKS_PER_SECOND)
+        .map_err(|_| Kernel::InvalidParam)?;
+    timer
+        .start()
+        .map_err(|_| Kernel::Device(Device::HardwareFailure))?;
+    READY[crate::percpu::current_cpu_id()].store(true, Ordering::Release);
+    Ok(())
+}
+
+fn enable_routing(routing: Routing) -> crate::Result<()> {
+    use crate::result::{Device, Kernel};
     match routing {
         Routing::Guest(_) => {
             if crate::hypervisor_guest::invoke(
@@ -164,27 +189,39 @@ pub fn initialize_scheduler(info: &'static crate::BootInfo) -> crate::Result<()>
             }
         }
         Routing::Native(timer) => {
-            // SAFETY: The frontend granted this bank and PPI. The map is
-            // retained, with IRQs masked and only the boot CPU executing.
+            // 許可済みのバンクと PPI を使い、マッピングを維持し、IRQ をマスクして起動 CPU だけで実行する。
             unsafe { gic::enable_timer_ppi(DISTRIBUTOR_VA, timer.interrupt) }
                 .map_err(|_| Kernel::Device(Device::HardwareFailure))?;
         }
     }
-    // SAFETY: The immutable boot transaction retained this assigned bank.
-    let mut interface = unsafe {
-        crate::arch::gic::CpuInterface::new(CPU_INTERFACE_VA, controller.routing.cpu_size())
-    }
-    .map_err(|_| Kernel::Device(Device::HardwareFailure))?;
-    interface
-        .enable()
-        .map_err(|_| Kernel::Device(Device::HardwareFailure))?;
-    let mut timer = crate::arch::timer::LocalTimer::new(crate::interrupt::timer::TICKS_PER_SECOND)
-        .map_err(|_| Kernel::InvalidParam)?;
-    timer
-        .start()
-        .map_err(|_| Kernel::Device(Device::HardwareFailure))?;
-    READY[crate::percpu::current_cpu_id()].store(true, Ordering::Release);
     Ok(())
+}
+
+/// 正常時には再スケジュールの要否を返す。
+fn dispatch_irq(controller: &Controller, number: u32, user: bool) -> Option<bool> {
+    if number == controller.routing.timer_irq() {
+        let mut timer =
+            crate::arch::timer::LocalTimer::new(crate::interrupt::timer::TICKS_PER_SECOND).ok()?;
+        let now = timer.handle().ok()?;
+        crate::interrupt::timer::advance_to(controller.clock.ticks(now));
+        crate::performance::increment(crate::performance::CounterMetric::TimerInterrupts, 1);
+        return Some(crate::task::scheduler_tick(user));
+    }
+
+    // 起床、イベント、管理の割り込みは通知のみ。データは既存の処理が取り出すまで EL2 のキューに残す。
+    match controller.routing {
+        Routing::Guest(r) if number == r.tlb_interrupt => {
+            crate::mem::tlb_shootdown::service_pending();
+        }
+        Routing::Guest(r)
+            if [r.wake_interrupt, r.event_interrupt, r.management_interrupt].contains(&number) => {}
+        _ => {
+            crate::error!("Unassigned ARM IRQ {}", number);
+            return None;
+        }
+    }
+
+    Some(false)
 }
 
 fn handle_irq(frame: &mut ExceptionFrame) -> u64 {
@@ -204,6 +241,7 @@ fn handle_irq(frame: &mut ExceptionFrame) -> u64 {
     } else {
         None
     };
+
     let Some(controller) = CONTROLLER.get() else {
         return 1;
     };
@@ -215,42 +253,19 @@ fn handle_irq(frame: &mut ExceptionFrame) -> u64 {
     let Ok(pending) = interface.acknowledge() else {
         return 1;
     };
+
     let mut schedule = false;
     if let Some(pending) = pending {
-        let number = pending.interrupt();
-        if number == controller.routing.timer_irq() {
-            let Ok(mut timer) =
-                crate::arch::timer::LocalTimer::new(crate::interrupt::timer::TICKS_PER_SECOND)
-            else {
-                return 1;
-            };
-            let Ok(now) = timer.handle() else {
-                return 1;
-            };
-            crate::interrupt::timer::advance_to(controller.clock.ticks(now));
-            crate::performance::increment(crate::performance::CounterMetric::TimerInterrupts, 1);
-            schedule = crate::task::scheduler_tick(user);
-        } else {
-            match controller.routing {
-                Routing::Guest(r) if number == r.tlb_interrupt => {
-                    crate::mem::tlb_shootdown::service_pending();
-                }
-                Routing::Guest(r)
-                    if [r.wake_interrupt, r.event_interrupt, r.management_interrupt]
-                        .contains(&number) => {}
-                _ => {
-                    crate::error!("Unassigned ARM IRQ {}", number);
-                    return 1;
-                }
-            }
-        }
-        // Wake/event/management are level-independent notifications; payloads
-        // remain in their owned EL2 queues for the existing transport to drain.
+        let Some(reschedule) = dispatch_irq(controller, pending.interrupt(), user) else {
+            return 1;
+        };
+        schedule = reschedule;
         if pending.complete().is_err() {
             return 1;
         }
     }
-    // EOI must complete on the acknowledging CPU before stack/CPU scheduling.
+
+    // スタックや CPU を切り替える前に、割り込みを受け付けた CPU で EOI を完了する。
     if schedule {
         crate::task::schedule_and_switch();
     }
@@ -265,8 +280,7 @@ pub fn init() {
     if crate::arch::interrupts::are_enabled() {
         crate::arch::halt();
     }
-    // SAFETY: Boot/secondary initialization retains this CPU's EL1 stack,
-    // enabled FP/SIMD and kernel vector mapping with IRQs still masked.
+    // 起動時と副 CPU の初期化時には IRQ をマスクし、EL1 スタック、FP/SIMD、ベクターのマッピングを維持する。
     unsafe { crate::arch::exception::install_vectors() };
 }
 
@@ -293,8 +307,7 @@ fn resolve_user_abort(abort: UserAbort) -> Result<(), mnu_abi::MemoryFaultCause>
     ) {
         Ok(()) => return Ok(()),
         Err(fault) if fault.is_retryable() => {
-            // The VM resolver has dropped all guards. Retry the original
-            // instruction only after giving the mutation owner CPU time.
+            // VM は全ガードを解放済み。更新側に実行機会を譲ってから元の命令を再試行する。
             crate::task::yield_now();
             return Ok(());
         }
@@ -329,8 +342,7 @@ fn terminate(frame: &ExceptionFrame, cause: mnu_abi::MemoryFaultCause) -> ! {
     crate::task::scheduler::exit_current_process(u64::MAX)
 }
 
-/// The architecture vector entry is the sole caller, supplying its complete
-/// kernel-owned frame. Returning nonzero keeps the vector from executing ERET.
+/// ベクター入口だけがカーネル所有の完全なフレームを渡す。非ゼロを返すと ERET を禁止する。
 #[unsafe(no_mangle)]
 unsafe extern "C" fn mnu_aarch64_exception_dispatch(raw: *mut ExceptionFrame) -> u64 {
     let frame = unsafe { &mut *raw };
@@ -343,8 +355,7 @@ unsafe extern "C" fn mnu_aarch64_exception_dispatch(raw: *mut ExceptionFrame) ->
     if frame.kind() != Some(ExceptionKind::Synchronous)
         || frame.origin() != Some(ExceptionOrigin::LowerAArch64)
     {
-        // FIQ/SError and kernel faults require their dedicated handler; never
-        // them or resume an unknown privileged fault as a successful syscall.
+        // FIQ、SError、カーネル障害には専用処理が必要。未知の特権障害をシステムコール成功として再開しない。
         crate::error!(
             "Unhandled native exception: kind={:?} origin={:?} ESR={:#x} PC={:#x}",
             frame.kind(),

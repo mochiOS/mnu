@@ -1,4 +1,4 @@
-//! Preserve mechanism failure categories without assigning userspace errno.
+//! ユーザー側の errno を割り当てず、失敗の分類を保つ。
 use mnu_abi::{MemoryFaultCause, status::Error};
 
 pub(super) fn resident(error: crate::Kernel) -> Error {

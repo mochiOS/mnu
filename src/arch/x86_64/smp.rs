@@ -2,13 +2,13 @@ use core::arch::{asm, global_asm};
 use core::ptr;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use spin::Once;
-use x86_64::registers::model_specific::{ApicBase, ApicBaseFlags};
 use crate::arch::memory::paging::{Page, PageTableFlags, PhysFrame, Size4KiB};
 use crate::arch::memory::{PhysAddr, VirtAddr};
+use spin::Once;
+use x86_64::registers::model_specific::{ApicBase, ApicBaseFlags};
 
-use crate::{BootInfo, SmpHandoff};
 use crate::smp::boot_info;
+use crate::{BootInfo, SmpHandoff};
 
 const AP_BOOT_STACK_SIZE: usize = 0x2000;
 const X2APIC_SIVR_MSR: u32 = 0x80F;
@@ -65,9 +65,7 @@ fn allocate_ap_boot_stack() -> Option<ApBootStack> {
         .start_address()
         .as_u64()
         .checked_add(crate::mem::paging::physical_memory_offset()?)?;
-    // SAFETY: The frame allocator reserved `page_count` contiguous frames for
-    // this AP, and no other CPU can observe them before the trampoline is
-    // patched below.
+    // フレームアロケーターでこの AP に page_count 個の連続フレームを確保済み。下でトランポリンを書き換えるまで他 CPU からは見えない。
     unsafe {
         (stack_start as *mut u8).write_bytes(0, AP_BOOT_STACK_SIZE);
     }
@@ -371,16 +369,17 @@ pub fn init_local_apic() {
             );
             x2apic_write(X2APIC_SIVR_MSR, APIC_SIVR_ENABLE | 0xff);
             crate::info!("Local APIC initialized in x2APIC mode");
+            return;
+        }
+
+        ApicBase::write(frame, flags | ApicBaseFlags::LAPIC_ENABLE);
+        if crate::mem::paging::physical_memory_offset().is_some() {
+            let _ = xapic_write(0xF0, APIC_SIVR_ENABLE as u32 | 0xff);
+            crate::info!("Local APIC initialized in xAPIC mode");
         } else {
-            ApicBase::write(frame, flags | ApicBaseFlags::LAPIC_ENABLE);
-            if crate::mem::paging::physical_memory_offset().is_some() {
-                let _ = xapic_write(0xF0, APIC_SIVR_ENABLE as u32 | 0xff);
-                crate::info!("Local APIC initialized in xAPIC mode");
-            } else {
-                crate::warn!(
-                    "xAPIC mode selected but physical offset is unavailable; deferring MMIO setup"
-                );
-            }
+            crate::warn!(
+                "xAPIC mode selected but physical offset is unavailable; deferring MMIO setup"
+            );
         }
     }
 }
@@ -469,10 +468,9 @@ pub fn enable_local_scheduler_timer() -> bool {
         && local_apic_write(X2APIC_TIMER_INITIAL_COUNT_MSR, 0x380, count)
 }
 
-/// Starts the hypervisor-provided virtual x2APIC timer for the boot vCPU.
+/// 起動 vCPU 用の仮想 x2APIC タイマーを開始する。
 ///
-/// Unlike physical APIC calibration, the virtual timer advances directly from
-/// the stable TSC frequency published by the hypervisor's CPUID interface.
+/// 仮想タイマーはハイパーバイザーが CPUID で公開した安定した TSC 周波数から直接進める。
 pub fn enable_hypervisor_scheduler_timer() -> bool {
     if !crate::hypervisor_guest::is_active() {
         return false;
@@ -513,10 +511,8 @@ fn wait_for_icr_idle_x2apic() {
 fn wait_for_icr_idle_xapic() {
     loop {
         let icr = unsafe { xapic_read(0x300) };
-        if let Some(icr) = icr {
-            if (icr & (1 << 12)) == 0 {
-                break;
-            }
+        if icr.is_some_and(|value| value & (1 << 12) == 0) {
+            break;
         }
         core::hint::spin_loop();
     }
@@ -542,7 +538,7 @@ fn startup_ipi_command(vector: u8) -> u32 {
     0x0000_0600 | u32::from(vector)
 }
 
-/// Sends a fixed, edge-triggered interrupt to an initialized local APIC.
+/// 初期化済みローカル APIC に固定のエッジトリガー割り込みを送る。
 pub(crate) fn send_fixed_ipi(apic_id: u32, vector: u8) -> bool {
     if vector < 32 {
         return false;
@@ -654,8 +650,7 @@ unsafe fn install_trampoline(boot_info: &'static BootInfo) -> Option<()> {
 
     let kernel_cr3 = handoff()?.kernel_cr3.load(Ordering::Acquire);
     let entry_ptr = handoff()?.kernel_secondary_entry.load(Ordering::Acquire);
-    let boot_info_ptr = crate::smp::boot_info()
-        .map_or(0, |info| info as *const BootInfo as u64);
+    let boot_info_ptr = crate::smp::boot_info().map_or(0, |info| info as *const BootInfo as u64);
     if kernel_cr3 > u32::MAX as u64 {
         crate::warn!("kernel_cr3 too large for AP trampoline: {:#x}", kernel_cr3);
         return None;
@@ -742,8 +737,7 @@ pub fn start_secondary_cpus() {
         return;
     }
 
-    // The bootstrap CPU already ticks via the PIT on native boots or
-    // the virtual APIC under mBoot. Only native APs need PIT calibration.
+    // 起動 CPU は直接起動時に PIT、mBoot 下で仮想 APIC を使用済み。PIT の較正は直接起動の副 CPU だけに必要。
     if !crate::hypervisor_guest::is_active() {
         prepare_secondary_timer();
     }
@@ -839,47 +833,9 @@ pub fn start_secondary_cpus() {
             continue;
         }
 
-        let start_tick = crate::interrupt::timer::get_ticks();
-        loop {
-            let after = handoff.ap_count.load(Ordering::Acquire);
-            if after > before {
-                crate::info!(
-                    "APIC ID {} came online (ap_count {} -> {})",
-                    apic_id,
-                    before,
-                    after
-                );
-                started += 1;
-                let release_start_tick = crate::interrupt::timer::get_ticks();
-                let released = loop {
-                    if take_released_ap_boot_stack(boot_stack.top) {
-                        break true;
-                    }
-                    if crate::interrupt::timer::get_ticks().saturating_sub(release_start_tick) > 250
-                    {
-                        crate::warn!(
-                            "APIC ID {} did not release bootstrap stack at {:#x}; retaining it",
-                            apic_id,
-                            boot_stack.top
-                        );
-                        break false;
-                    }
-                    core::hint::spin_loop();
-                };
-                if released {
-                    free_ap_boot_stack(boot_stack);
-                }
-                break;
-            }
-            if crate::interrupt::timer::get_ticks().saturating_sub(start_tick) > 250 {
-                crate::warn!(
-                    "APIC ID {} startup timed out (ap_count stayed at {})",
-                    apic_id,
-                    before
-                );
-                break;
-            }
-            core::hint::spin_loop();
+        if wait_for_ap(handoff, before, apic_id) {
+            started += 1;
+            reclaim_ap_stack(boot_stack, apic_id);
         }
     }
 
@@ -888,4 +844,49 @@ pub fn start_secondary_cpus() {
         started,
         expected_ap_count
     );
+}
+
+fn wait_for_ap(handoff: &SmpHandoff, before: u64, apic_id: u32) -> bool {
+    let start_tick = crate::interrupt::timer::get_ticks();
+    loop {
+        let after = handoff.ap_count.load(Ordering::Acquire);
+        if after > before {
+            crate::info!(
+                "APIC ID {} came online (ap_count {} -> {})",
+                apic_id,
+                before,
+                after
+            );
+            return true;
+        }
+        if crate::interrupt::timer::get_ticks().saturating_sub(start_tick) > 250 {
+            crate::warn!(
+                "APIC ID {} startup timed out (ap_count stayed at {})",
+                apic_id,
+                before
+            );
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// タイムアウト時には AP がまだスタックを使っている可能性があるため保持する。
+fn reclaim_ap_stack(boot_stack: ApBootStack, apic_id: u32) {
+    let release_start_tick = crate::interrupt::timer::get_ticks();
+    loop {
+        if take_released_ap_boot_stack(boot_stack.top) {
+            free_ap_boot_stack(boot_stack);
+            return;
+        }
+        if crate::interrupt::timer::get_ticks().saturating_sub(release_start_tick) > 250 {
+            crate::warn!(
+                "APIC ID {} did not release bootstrap stack at {:#x}; retaining it",
+                apic_id,
+                boot_stack.top
+            );
+            return;
+        }
+        core::hint::spin_loop();
+    }
 }

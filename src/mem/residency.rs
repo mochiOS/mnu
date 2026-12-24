@@ -1,5 +1,5 @@
-//! RAM-backed user leaf references, independent of accessibility and VM policy.
-//! An inaccessible or suspended leaf still owns its resident RAM frame.
+//! ユーザーの末端エントリーが保持する RAM をアクセス権限とは独立に集計する。
+//! アクセス禁止中や退避中も常駐フレームは保持される。
 pub(crate) const RAM_LEAF: u64 = 1 << 11;
 const USER: u64 = 1 << 2;
 const PAGE_BYTES: u64 = 4096;
@@ -29,8 +29,7 @@ impl Counter {
         self.0
     }
 
-    /// Call exactly once after a committed leaf change under VM exclusion.
-    /// A lost/duplicate decrement makes metrics unavailable, never plausible.
+    /// 排他中に変更を確定した直後、一度だけ呼ぶ。減算の漏れや重複があれば集計値を無効にする。
     pub(crate) fn transition(&mut self, before: u64, after: u64) {
         let Some(mut value) = self.0 else { return };
         let old = is_resident(before);

@@ -1,4 +1,4 @@
-//! Native fault adapters share VM-serialized stack growth and admission.
+//! 各アーキテクチャで共通のスタック拡張と許可判定を VM ロックで直列化する。
 
 /// ユーザースタックの自動拡張を試みる。
 /// fault_addr がスタック下端の直下にある場合、新しいページをマップして true を返す。
@@ -14,9 +14,8 @@ pub(super) fn try_grow_user_stack(fault_addr: u64) -> bool {
         Some(p) => p,
         None => return false,
     };
-    // Capture, admission, PTE edits and metadata publication share the VM
-    // writer lock with faults/unmap/resize. A reservation is not stack space,
-    // even when its backing is absent and its PTEs are currently unused.
+    // 状態取得、許可判定、PTE 編集、メタデータ公開にフォルト、解除、サイズ変更と同じ VM 書き込みロックを使う。
+    // 裏付けがなく PTE が未使用でも予約領域をスタックとして扱わない。
     crate::task::process::with_process_vm(pid, |process, edit| {
         let stack_bottom = process.stack_bottom();
         let stack_top = process.stack_top();
@@ -26,7 +25,7 @@ pub(super) fn try_grow_user_stack(fault_addr: u64) -> bool {
         if stack_bottom == 0 || stack_top == 0 || fault_addr >= stack_bottom {
             return false;
         }
-        // The total limit is relative to the fixed top, not the moving bottom.
+        // 総量の制限は移動する下端ではなく固定された上端から測る。
         if fault_addr < stack_top.saturating_sub(MAX_STACK_SIZE) {
             return false;
         }

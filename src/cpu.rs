@@ -1,4 +1,3 @@
-//! Native CPU initialization and protection mechanisms. Device discovery and
-//! firmware ownership belong to the boot/platform layers.
+//! CPU 初期化と保護機構。デバイス探索とファームウェアの管理は起動・プラットフォーム層が担う。
 pub use crate::arch::cpu::*;
 pub use crate::arch::exception as context;

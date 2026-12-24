@@ -1,5 +1,4 @@
-//! Native ARM snapshot and AAPCS64 callback conventions. No token, process,
-//! capability or user-memory authority is created by a register conversion.
+//! ARM の状態保存と AAPCS64 コールバック規約。レジスタ変換でトークン、プロセス、権限、メモリアクセス権は付与しない。
 use super::exception::UserUpcallContext;
 use super::fp::State;
 
@@ -30,10 +29,10 @@ pub(crate) fn callback_stack(end: u64, _exception: bool) -> u64 {
 }
 pub(crate) fn return_slot(_stack: u64) -> Option<u64> {
     None
-} // LR, not a stack return address.
+} // 戻り先は LR に置く。
 pub(crate) fn exception_argument_slot(_stack: u64) -> Option<u64> {
     None
-} // Seventh argument is x6.
+} // 第 7 引数は x6。
 
 pub(crate) fn callback(
     context: &mut UserUpcallContext,
@@ -43,9 +42,9 @@ pub(crate) fn callback(
 ) {
     context.instruction_pointer = entry;
     context.stack_pointer = stack;
-    context.pstate = 0; // EL0t, ordinary interrupts unmasked.
+    context.pstate = 0; // EL0t で通常割り込みを許可。
     context.registers[..7].copy_from_slice(&arguments);
-    context.registers[30] = 0; // An unexpected callback RET faults in user space.
+    context.registers[30] = 0; // 予期しない RET はユーザー空間でフォルトさせる。
 }
 
 pub(crate) fn decode(snapshot: &mnu_abi::ThreadUpcallSnapshot) -> Option<UserUpcallContext> {
