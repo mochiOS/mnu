@@ -1,9 +1,9 @@
-//! Native adapter used only inside the process-table/mapping lock scope.
+//! プロセス表とマッピングのロック中にだけ使用するページ表操作。
 use super::{mapping_revocation::Backend, paging, tlb_shootdown};
 use mnu_abi::status::Error;
 
 pub(crate) struct Native<'a> {
-    // Retain the borrow for the entire suspension/synchronization transaction.
+    // 退避から同期完了まで参照を保つ。
     roots: Roots<'a>,
     release_frames: bool,
 }
@@ -39,9 +39,8 @@ impl<'a> Native<'a> {
             Roots::Targets { targets, .. } => targets.contains(table, start, end),
         }
     }
-    /// # Safety
-    /// Hold the mapping lock, keep all referenced tables alive, and exclude
-    /// every PTE writer until the complete transaction has restored/released.
+    /// # 安全性
+    /// 復元または解放の完了までマッピングをロックし、対象テーブルを保持してすべての変更を排除する。
     pub(crate) unsafe fn new(table: &'a crate::task::process::ProcessTable) -> Self {
         Self {
             roots: Roots::All(table, &[]),
@@ -49,9 +48,8 @@ impl<'a> Native<'a> {
         }
     }
 
-    /// # Safety
-    /// Same lock/lifetime requirements as new. Pins retain unpublished roots
-    /// until every suspended PTE has been restored or released.
+    /// # 安全性
+    /// 作成時と同じ排他条件を守り、退避した全エントリーの処理が終わるまで未公開ルートを保持する。
     pub(crate) unsafe fn with_detached(
         table: &'a crate::task::process::ProcessTable,
         roots: &'a [alloc::sync::Arc<super::detached_roots::Root>],
@@ -62,9 +60,8 @@ impl<'a> Native<'a> {
         }
     }
 
-    /// # Safety
-    /// Retain the VM lock for the complete transaction as for new. The owned
-    /// target pins retain retired roots, but never substitute for that lock.
+    /// # 安全性
+    /// 対象が使用を終えたルートを保持していても、処理中は仮想メモリのロックが必要。
     pub(crate) unsafe fn for_targets(
         table: &'a crate::task::process::ProcessTable,
         targets: &'a super::mapping_targets::Targets,
@@ -78,9 +75,8 @@ impl<'a> Native<'a> {
         }
     }
 
-    /// # Safety
-    /// As for new, but the retained mapping lock guards one process. Set
-    /// release_frames only for mappings that own RAM frame references.
+    /// # 安全性
+    /// ロックで対象プロセスのマッピングを保護する。RAM フレームを所有する場合だけ解放を指定する。
     pub(crate) unsafe fn for_process(
         process: &'a crate::task::process::Process,
         release_frames: bool,
@@ -100,27 +96,25 @@ impl Backend for Native<'_> {
         if !self.owns(table, start, end) {
             return Err(Error::InvalidAddress);
         }
-        // SAFETY: the retained mapping lock excludes all writers and teardown.
+        // マッピングのロックによって全ての書き込みと破棄を排除している。
         unsafe { paging::next_user_page_entry(table, start, end) }
             .map_err(|_| Error::InvalidAddress)
     }
 
     fn suspend(&mut self, table: u64, address: u64) -> Result<Option<Self::Page>, Error> {
-        // Never walk an arbitrary physical address supplied in a plan. It must
-        // belong to an address space retained in this locked process table.
+        // 指定アドレスを走査する前に、ロック中のプロセス表で保持しているアドレス空間に属することを確認する。
         if !address
             .checked_add(4096)
             .is_some_and(|end| self.owns(table, address, end))
         {
             return Err(Error::InvalidAddress);
         }
-        // SAFETY: Native::new's caller excludes writers/faults/teardown and
-        // retains the locked process table throughout this transaction.
+        // 呼び出し元がプロセス表をロックし、変更、ページ例外、破棄を排除している。
         unsafe { paging::suspend_user_page(table, address) }.map_err(|_| Error::InvalidAddress)
     }
 
     fn restore(&mut self, page: Self::Page) {
-        // SAFETY: same retained table and mapping lock as suspension.
+        // 退避時から同じテーブルとマッピングのロックを保持している。
         unsafe {
             page.restore();
         }
@@ -131,14 +125,11 @@ impl Backend for Native<'_> {
     }
 
     fn release(&mut self, page: Self::Page) {
-        // SAFETY: the transaction calls this only after successful all-CPU
-        // synchronization; its process-table borrow still retains the PTE.
-        unsafe {
-            if self.release_frames {
-                page.release();
-            } else {
-                page.detach();
-            }
+        // 全 CPU の同期成功後に限り呼ばれる。プロセス表の参照がページ表のエントリーを保持している。
+        if self.release_frames {
+            unsafe { page.release() };
+        } else {
+            unsafe { page.detach() };
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Replace one ordinary virtual range under the caller's retained VM lock.
+//! 呼び出し元が仮想メモリのロックを保持した状態で通常の仮想領域を一つ置換する。
 use super::{
     mapping_admission, mapping_revocation as transaction, mapping_revocation_native::Native,
     mapping_usage, paging,
@@ -7,8 +7,8 @@ use crate::task::{MemoryRegion, Process};
 use alloc::vec::Vec;
 use mnu_abi::status::Error;
 
-/// Prepare all metadata and admission checks before removing any translation.
-/// The caller holds PROCESS_TABLE and has validated the new backing authority.
+/// 変換を取り除く前に管理情報の準備と検査を完了する。
+/// 呼び出し元はプロセス表をロックし、新しい共有元の権限を検査している。
 pub(crate) fn replace(
     process: &mut Process,
     region: MemoryRegion,
@@ -37,8 +37,7 @@ pub(crate) fn replace(
         .map_err(|_| Error::ResourceUnavailable)?;
     retained.push(region);
     if let Some(ceiling) = byte_ceiling.filter(|&value| value != u64::MAX) {
-        // Count the proposed metadata union, not old usage + new length. Old
-        // PTEs inside the replacement are covered once by the new reservation.
+        // 置換後の領域の合計を使う。新しい予約範囲内にある以前のページは二重に数えない。
         let projected = mapping_usage::bytes_bounded(
             retained
                 .iter()
@@ -68,15 +67,15 @@ pub(crate) fn replace(
             return Err(Error::ResourceUnavailable);
         }
     }
-    // SAFETY: the caller retains PROCESS_TABLE across planning, every PTE edit
-    // and remote acknowledgement. Faults cannot repopulate suspended entries.
+    // 計画、各エントリーの編集、他の CPU の応答確認までプロセス表のロックを維持する。
+    // ページ例外が退避済みエントリーを再配置することはない。
     let mut backend = unsafe { Native::for_process(process, true) };
     transaction::revoke([(table, start, end)], &mut backend).map_err(|error| match error {
         transaction::Error::InvalidRange => Error::InvalidArgument,
         transaction::Error::Allocation => Error::ResourceUnavailable,
         transaction::Error::Backend(error) => error,
     })?;
-    // Nothing fallible or allocating remains after old frame references retire.
+    // 古いフレームの参照を手放した後は、追加確保や失敗しうる処理を行わない。
     process.set_memory_regions(retained);
     Ok(removed)
 }

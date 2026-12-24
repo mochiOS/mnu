@@ -1,6 +1,5 @@
-//! Owned extent targets selected under VM exclusion. Root pins retain physical
-//! lifetime, not mapping exclusion: PTE access still requires the VM lock and
-//! the caller's backing admission reservation throughout any unlocked period.
+//! 仮想メモリのロック中にサイズ変更の対象を選択する。ルートの保持は物理テーブルの寿命だけを保証する。
+//! エントリーへのアクセスにはロックを、ロックを外す間も共有元の予約を必要とする。
 use super::{
     mapping_preservation_native::PreservedPage, mapping_revocation::virtual_overlap,
     root_lifetime::Pin, vm_object::ObjectKey,
@@ -15,9 +14,15 @@ pub(crate) struct Targets {
     preserved: Vec<PreservedPage>,
 }
 
+struct Selection {
+    start: u64,
+    end: u64,
+    boundary: u64,
+    shared_only: bool,
+}
+
 impl Targets {
-    /// The caller retains the process/mapping lock during capture. No page
-    /// tables or backing bytes change on validation/allocation failure.
+    /// 呼び出し元がプロセス表をロックしている間に対象を取得する。検査や確保の失敗時はページ表と共有元を変更しない。
     pub(crate) fn capture(
         table: &crate::task::process::ProcessTable,
         identity: ObjectKey,
@@ -28,8 +33,7 @@ impl Targets {
         Self::capture_filtered(table, identity, start, end, boundary, false)
     }
 
-    /// Cache refresh targets shared aliases only. Private/COW frames retain
-    /// their independent bytes, including in not-yet-published roots.
+    /// キャッシュ更新の対象は共有マッピングだけ。未公開のルートでも専用ページと書き込み時複製の内容を保つ。
     pub(crate) fn capture_shared(
         table: &crate::task::process::ProcessTable,
         identity: ObjectKey,
@@ -60,51 +64,23 @@ impl Targets {
             return Ok(targets);
         }
         let detached = super::detached_roots::snapshot().map_err(|_| Error::ResourceUnavailable)?;
+        let selection = Selection {
+            start,
+            end,
+            boundary,
+            shared_only,
+        };
         for root in &detached {
-            for mapping in root
-                .mappings()
-                .iter()
-                .filter(|mapping| mapping.identity == identity && (!shared_only || mapping.shared))
-            {
-                targets.add(
-                    root.table(),
-                    mapping.start,
-                    mapping.length,
-                    mapping.offset,
-                    start,
-                    end,
-                    boundary,
-                )?;
-            }
+            targets.add_detached(root, &selection)?;
         }
         for process in table.iter() {
             let Some(root) = process.page_table() else {
                 continue;
             };
-            for region in process.memory_regions() {
-                if shared_only && !region.is_shared() {
-                    continue;
-                }
-                if region
-                    .backing()
-                    .file_object()
-                    .map(|object| object.object_key())
-                    != Some(identity)
-                {
-                    continue;
-                }
-                targets.add(
-                    root,
-                    region.start(),
-                    region.len(),
-                    region.backing().file_offset(),
-                    start,
-                    end,
-                    boundary,
-                )?;
-            }
+            targets.add_regions(root, process.memory_regions(), &selection)?;
         }
-        // Ambiguous/duplicate virtual ownership must fail before suspension.
+
+        // 退避前に仮想範囲の所有権の重複を拒否する。
         targets.ranges.sort_unstable();
         if targets
             .ranges
@@ -116,16 +92,68 @@ impl Targets {
         Ok(targets)
     }
 
+    fn add_detached(
+        &mut self,
+        root: &super::detached_roots::Root,
+        selection: &Selection,
+    ) -> Result<(), Error> {
+        let identity = self.identity;
+        let mappings = root.mappings().iter().filter(|mapping| {
+            mapping.identity == identity && (!selection.shared_only || mapping.shared)
+        });
+        for mapping in mappings {
+            self.add(
+                root.table(),
+                mapping.start,
+                mapping.length,
+                mapping.offset,
+                selection,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn add_regions(
+        &mut self,
+        root: u64,
+        regions: &[crate::task::MemoryRegion],
+        selection: &Selection,
+    ) -> Result<(), Error> {
+        let identity = self.identity;
+        let selected = regions.iter().filter(|region| {
+            (!selection.shared_only || region.is_shared())
+                && region
+                    .backing()
+                    .file_object()
+                    .map(|object| object.object_key())
+                    == Some(identity)
+        });
+        for region in selected {
+            self.add(
+                root,
+                region.start(),
+                region.len(),
+                region.backing().file_offset(),
+                selection,
+            )?;
+        }
+        Ok(())
+    }
+
     fn add(
         &mut self,
         table: u64,
         address: u64,
         length: u64,
         offset: u64,
-        start: u64,
-        end: u64,
-        boundary: u64,
+        selection: &Selection,
     ) -> Result<(), Error> {
+        let Selection {
+            start,
+            end,
+            boundary,
+            ..
+        } = *selection;
         if table == 0
             || (table | address | length | offset) & 4095 != 0
             || !address
@@ -176,8 +204,7 @@ impl Targets {
         &self.preserved
     }
 
-    /// Permission for this particular captured span, not every address in a
-    /// pinned root. This does not by itself authorize page-table access.
+    /// 取得した範囲に限って判定する。ルートの保持だけでページ表の操作は許可されない。
     pub(crate) fn contains(&self, table: u64, start: u64, end: u64) -> bool {
         start < end
             && self

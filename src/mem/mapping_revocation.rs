@@ -1,22 +1,19 @@
-//! Transactional mapping suspension. Native VM code must hold its mapping
-//! lock and exclude new backing population until the enclosing resize commits.
+//! マッピングを一括で退避する。サイズ変更の確定までマッピングのロックを保持し、
+//! 共有元のページの新規配置を排除する。
 use alloc::vec::Vec;
 
 pub(crate) trait Backend {
     type Page;
     type Error;
-    /// Discover an allocated user leaf without editing it. Skip absent
-    /// subtrees; include non-present leaves that still own frame references.
+    /// 未配置の部分木を飛ばし、割り当て済みの末端を変更せずに探す。
+    /// 現在はアクセスできなくてもフレームを所有するエントリーは含める。
     fn next_page(&mut self, table: u64, start: u64, end: u64) -> Result<Option<u64>, Self::Error>;
-    /// Retain the mapping's frame ownership, removing hardware PRESENT only.
-    /// Failure must leave this particular entry unchanged.
+    /// フレームの所有権を保ってハードウェアの存在ビットだけを消す。失敗時はこのエントリーを変更しない。
     fn suspend(&mut self, table: u64, address: u64) -> Result<Option<Self::Page>, Self::Error>;
     fn restore(&mut self, page: Self::Page);
-    /// Must wait for every CPU capable of retaining old translations.
+    /// 古い変換を保持しうる全 CPU の応答を待つ。
     fn synchronize(&mut self) -> Result<(), Self::Error>;
-    /// Clear the suspended entry and release its retained mapping reference.
-    /// Called only after successful synchronization under backend exclusion
-    /// (the retained VM lock for Native).
+    /// 同期成功後に排他を維持したまま、退避したエントリーを消して保持中の参照を解放する。
     fn release(&mut self, page: Self::Page);
 }
 
@@ -40,11 +37,9 @@ impl<B: Backend + ?Sized> Backend for &mut B {
     }
 }
 
-/// Own the backend and every suspended mapping until commit or cancellation.
-/// Dropping an unfinished journal restores ownership before dropping backend
-/// leases. The backend must retain its exclusion/root lifetimes throughout;
-/// in particular Native still requires its original mapping-lock scope. This
-/// type alone does not authorize unlocking VM or waiting for external I/O.
+/// 確定または取り消しまで、退避したマッピングと操作対象を保持する。
+/// 途中で破棄した場合は所有権を復元してから参照を手放す。
+/// 処理中はルートと排他を保持し、仮想メモリのロック解除や外部入出力待機を行わない。
 #[must_use = "drop restores the original mappings; commit explicitly to release them"]
 pub(crate) struct Suspension<B: Backend> {
     backend: B,
@@ -66,9 +61,8 @@ pub(crate) enum Error<E> {
     Backend(E),
 }
 
-/// Ranges are (page-table identity, virtual start, exclusive virtual end).
-/// Plan and reserve storage BEFORE editing any page table. No allocation or
-/// fallible edit remains in the post-synchronization release phase.
+/// 範囲はページ表の識別子、仮想開始アドレス、終端の順に指定する。
+/// 編集前に計画と確保を終え、同期後の解放では領域確保や失敗しうる編集を行わない。
 pub(crate) fn revoke<B: Backend>(
     ranges: impl IntoIterator<Item = (u64, u64, u64)>,
     backend: &mut B,
@@ -76,15 +70,11 @@ pub(crate) fn revoke<B: Backend>(
     revoke_with(ranges, backend, || Ok(()))
 }
 
-/// Run a backing/cache commit after every selected translation is suspended
-/// and remote CPUs have acknowledged invalidation, but before releasing any
-/// retained frame. An unsuccessful commit must leave backing unchanged; its
-/// error restores all original mappings and is returned as `Error::Backend`.
+/// 全変換の退避と他の CPU による無効化の確認後、フレームを解放する前に共有元を更新する。
+/// 失敗時は共有元を変更せず、全マッピングを復元してエラーを返す。
 ///
-/// The caller must keep the mapping/population exclusion held throughout.
-/// `commit` must not wait for IPC, reenter VM mapping operations or access the
-/// suspended virtual addresses. Prepare allocations and external I/O before
-/// entering this transaction; this callback only publishes local state.
+/// 処理中はマッピングとページ配置の排他を保つ。領域確保と外部入出力は事前に済ませ、
+/// 確定時はローカル状態だけを変更する。IPC 待ち、再入、退避済みのアドレスへのアクセスは禁止する。
 pub(crate) fn revoke_with<B: Backend, T>(
     ranges: impl IntoIterator<Item = (u64, u64, u64)>,
     backend: &mut B,
@@ -93,49 +83,66 @@ pub(crate) fn revoke_with<B: Backend, T>(
     Suspension::new(ranges, backend)?.commit_with(|_| commit())
 }
 
+fn checked_plan<E>(
+    ranges: impl IntoIterator<Item = (u64, u64, u64)>,
+) -> Result<Vec<(u64, u64, u64)>, Error<E>> {
+    let mut plan = Vec::new();
+    for (table, start, end) in ranges {
+        if start >= end || table & 4095 != 0 || start & 4095 != 0 || end & 4095 != 0 {
+            return Err(Error::InvalidRange);
+        }
+        plan.try_reserve(1).map_err(|_| Error::Allocation)?;
+        plan.push((table, start, end));
+    }
+    // 同じエントリーの二重処理を防ぐ。異なるページ表で同じアドレスを使用することは許可する。
+    plan.sort_unstable();
+    if plan
+        .windows(2)
+        .any(|pair| pair[0].0 == pair[1].0 && pair[1].1 < pair[0].2)
+    {
+        return Err(Error::InvalidRange);
+    }
+    Ok(plan)
+}
+
+fn collect_pages<B: Backend>(
+    backend: &mut B,
+    table: u64,
+    start: u64,
+    end: u64,
+    pages: &mut Vec<(u64, u64)>,
+) -> Result<(), Error<B::Error>> {
+    let mut cursor = start;
+    while cursor < end {
+        let Some(address) = backend
+            .next_page(table, cursor, end)
+            .map_err(Error::Backend)?
+        else {
+            break;
+        };
+        if address < cursor || address >= end || address & 4095 != 0 {
+            return Err(Error::InvalidRange);
+        }
+        pages.try_reserve(1).map_err(|_| Error::Allocation)?;
+        pages.push((table, address));
+        cursor = address + 4096;
+    }
+    Ok(())
+}
+
 impl<B: Backend> Suspension<B> {
-    /// Reserve all storage before the first edit, then suspend and acknowledge
-    /// every selected translation before handing ownership to the caller.
+    /// 編集前に記録領域を確保し、対象の変換をすべて退避して無効化を確認してから所有権を渡す。
     pub(crate) fn new(
         ranges: impl IntoIterator<Item = (u64, u64, u64)>,
         mut backend: B,
     ) -> Result<Self, Error<B::Error>> {
-        let mut plan = Vec::new();
-        for (table, start, end) in ranges {
-            if start >= end || table & 4095 != 0 || start & 4095 != 0 || end & 4095 != 0 {
-                return Err(Error::InvalidRange);
-            }
-            plan.try_reserve(1).map_err(|_| Error::Allocation)?;
-            plan.push((table, start, end));
-        }
-        // The same PTE must not be suspended/released twice. Distinct page tables
-        // may use identical virtual ranges; overlapping ranges within one cannot.
-        plan.sort_unstable();
-        if plan
-            .windows(2)
-            .any(|pair| pair[0].0 == pair[1].0 && pair[1].1 < pair[0].2)
-        {
-            return Err(Error::InvalidRange);
-        }
-        // Discover first: allocation and walk errors must leave every PTE intact.
-        // Storage scales with allocated leaves, not the virtual reservation size.
+        let plan = checked_plan(ranges)?;
+
+        // 先に全対象を調べ、走査や確保の失敗時にページ表を変更しない。
+        // 予約サイズによらず、割り当て済みの末端に応じた記録領域だけを確保する。
         let mut pages = Vec::new();
         for (table, start, end) in plan {
-            let mut cursor = start;
-            while cursor < end {
-                let Some(address) = backend
-                    .next_page(table, cursor, end)
-                    .map_err(Error::Backend)?
-                else {
-                    break;
-                };
-                if address < cursor || address >= end || address & 4095 != 0 {
-                    return Err(Error::InvalidRange);
-                }
-                pages.try_reserve(1).map_err(|_| Error::Allocation)?;
-                pages.push((table, address));
-                cursor = address + 4096;
-            }
+            collect_pages(&mut backend, table, start, end, &mut pages)?;
         }
         let mut suspended = Vec::new();
         suspended
@@ -146,13 +153,7 @@ impl<B: Backend> Suspension<B> {
             pages: suspended,
         };
         for (table, address) in pages {
-            if let Some(page) = journal
-                .backend
-                .suspend(table, address)
-                .map_err(Error::Backend)?
-            {
-                journal.pages.push(page);
-            }
+            journal.suspend_page(table, address)?;
         }
         if !journal.pages.is_empty() {
             journal.backend.synchronize().map_err(Error::Backend)?;
@@ -160,9 +161,19 @@ impl<B: Backend> Suspension<B> {
         Ok(journal)
     }
 
-    /// All translations are suspended and synchronized. A failed operation
-    /// must leave backing unchanged; automatic rollback restores every PTE.
-    /// Backend exclusion rules apply to both the callback and final release.
+    fn suspend_page(&mut self, table: u64, address: u64) -> Result<(), Error<B::Error>> {
+        if let Some(page) = self
+            .backend
+            .suspend(table, address)
+            .map_err(Error::Backend)?
+        {
+            self.pages.push(page);
+        }
+        Ok(())
+    }
+
+    /// 全変換の退避と同期が完了している。確定に失敗した場合は共有元を変更せず全エントリーを復元する。
+    /// 確定処理と最終解放の両方で排他を保持する。
     pub(crate) fn commit_with<T>(
         mut self,
         commit: impl FnOnce(&mut B) -> Result<T, B::Error>,
@@ -175,8 +186,7 @@ impl<B: Backend> Suspension<B> {
     }
 }
 
-/// Select the virtual overlap of a backing-object range, checking all additions
-/// before touching mappings. Selection is independent of service names/paths.
+/// アドレスの加算をすべて検査してから共有元と重なる仮想範囲を選ぶ。サービス名やパスには依存しない。
 pub(crate) fn virtual_overlap(
     virtual_start: u64,
     length: u64,

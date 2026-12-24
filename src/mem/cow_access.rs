@@ -1,5 +1,5 @@
-//! Software leaf state distinguishes shared private storage from write access.
-//! A COW reference may remain attached while native access is read-only/none.
+//! 専用ページの共有状態と書き込み権限を分ける。
+//! 読み取り専用やアクセス禁止の間も書き込み時複製の参照を保持できる。
 pub(crate) const COPY_ON_WRITE: u64 = 1 << 9;
 pub(crate) const WRITE_DISABLED: u64 = 1 << 10;
 const WRITABLE: u64 = 1 << 1;
@@ -26,8 +26,7 @@ pub(crate) const fn clone_private(flags: u64, write_authorized: bool) -> u64 {
     with_write_access((flags | COPY_ON_WRITE) & !WRITABLE, writable)
 }
 
-/// An eager private copy owns its storage outright, but receives only the
-/// same current access as a COW copy, never permission inferred from a ceiling.
+/// 即時複製したページはフレームを所有する。権限は書き込み時複製と同じく現在の許可だけを使う。
 pub(crate) const fn copy_private(flags: u64, write_authorized: bool) -> u64 {
     let copied = flags & !(COPY_ON_WRITE | WRITE_DISABLED | WRITABLE);
     if write_authorized && flags & NO_EXECUTE != 0 {

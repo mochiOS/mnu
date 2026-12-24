@@ -1,5 +1,5 @@
-//! Owned, not-yet-published VM roots. Weak discovery does not extend lifetime;
-//! snapshot pins retain physical tables even across publication and retirement.
+//! 未公開のページ表ルートを管理する。検索用の弱参照は寿命を延ばさない。
+//! 取得済みの参照は公開や回収をまたいで物理テーブルを保持する。
 use super::vm_object::ObjectKey;
 use crate::interrupt::spinlock::SpinLock;
 use alloc::sync::{Arc, Weak};
@@ -25,8 +25,7 @@ pub(crate) struct Root {
 }
 
 impl Root {
-    /// Takes physical-table ownership immediately, including failure paths.
-    /// Called under the mapping/process lock after cloning completes.
+    /// 複製後にマッピングのロック中に呼ぶ。失敗時の処理を含め、呼び出し直後から物理テーブルを所有する。
     pub(crate) fn new(table: u64, regions: &[crate::task::MemoryRegion]) -> Result<Arc<Self>, ()> {
         let mut root = Self {
             table,
@@ -36,20 +35,7 @@ impl Root {
         };
         root._lifetime = Some(super::root_lifetime_native::pin(table)?);
         for region in regions {
-            if let Some(identity) = region
-                .backing()
-                .file_object()
-                .map(|object| object.object_key())
-            {
-                root.mappings.try_reserve(1).map_err(|_| ())?;
-                root.mappings.push(Mapping {
-                    identity,
-                    start: region.start(),
-                    length: region.len(),
-                    offset: region.backing().file_offset(),
-                    shared: region.is_shared(),
-                });
-            }
+            root.add_mapping(region)?;
         }
         let root = Arc::try_new(root).map_err(|_| ())?;
         let mut roots = ROOTS.lock();
@@ -62,6 +48,26 @@ impl Root {
         Ok(root)
     }
 
+    fn add_mapping(&mut self, region: &crate::task::MemoryRegion) -> Result<(), ()> {
+        let Some(identity) = region
+            .backing()
+            .file_object()
+            .map(|object| object.object_key())
+        else {
+            return Ok(());
+        };
+
+        self.mappings.try_reserve(1).map_err(|_| ())?;
+        self.mappings.push(Mapping {
+            identity,
+            start: region.start(),
+            length: region.len(),
+            offset: region.backing().file_offset(),
+            shared: region.is_shared(),
+        });
+        Ok(())
+    }
+
     pub(crate) fn table(&self) -> u64 {
         self.table
     }
@@ -72,9 +78,8 @@ impl Root {
         self.published.load(Ordering::Acquire)
     }
 
-    /// The process-table lock makes ownership handoff and process insertion
-    /// atomic relative to resize. The creator's guard owns failure cleanup
-    /// after this point; the published process owns successful lifetime.
+    /// プロセス表のロックで所有権の移譲と登録の間にサイズ変更が入るのを防ぐ。
+    /// 以降の失敗時は作成側が後処理を行い、成功時は公開されたプロセスが所有する。
     pub(crate) fn publish(&self) {
         self.published.store(true, Ordering::Release);
     }
@@ -82,18 +87,18 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
-        if !self.published() {
-            if let Err(error) = super::paging::destroy_user_page_table(self.table) {
-                crate::warn!("Failed to release unpublished VM root: {:?}", error);
-            }
+        if self.published() {
+            return;
+        }
+        if let Err(error) = super::paging::destroy_user_page_table(self.table) {
+            crate::warn!("Failed to release unpublished VM root: {:?}", error);
         }
     }
 }
 
-/// Caller holds the mapping/process lock during discovery, mapping inspection
-/// and revocation. Pins may outlive that lock for physical lifetime only: they
-/// do not keep mapping records or PTE contents unchanged after publication.
-/// No process IDs, descriptors, endpoints or names are used for discovery.
+/// 検索、マッピングの検査、解除の間は呼び出し元がプロセス表をロックする。
+/// ロック解除後に参照が保証するのは物理テーブルの寿命だけで、管理情報やエントリーの内容は固定しない。
+/// 検索にプロセス番号、記述子、通信先、名前は使わない。
 pub(crate) fn snapshot() -> Result<Vec<Arc<Root>>, ()> {
     let mut roots = ROOTS.lock();
     roots.retain(|root| root.strong_count() != 0);

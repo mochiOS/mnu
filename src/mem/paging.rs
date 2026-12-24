@@ -9,6 +9,7 @@ use x86_64::{is_preinstalled_user_mapping, required_kernel_ranges};
 
 mod destroy;
 mod edit;
+mod fork;
 mod segment;
 mod protection;
 mod reserved;
@@ -16,6 +17,7 @@ mod reserved;
 pub use destroy::destroy_user_page_table;
 pub(crate) use destroy::destroy_user_page_table_unpinned;
 pub(crate) use edit::TableEdit;
+pub use fork::clone_user_page_table;
 pub(crate) use protection::PreparedProtection;
 pub(crate) use reserved::{check_user_mapping_range, user_mapping_conflict};
 
@@ -361,16 +363,11 @@ pub(crate) fn release_kernel_range(addr: u64, len: u64) -> Result<()> {
     let mut page_addr = start;
     while page_addr < end {
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(page_addr));
-        match unmap_kernel_page(page) {
-            Ok(Some(frame)) => {
-                if let Err(error) = frame::deallocate_frame(frame) {
-                    first_error.get_or_insert(error);
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
+        let result = unmap_kernel_page(page).and_then(|frame| {
+            frame.map_or(Ok(()), frame::deallocate_frame)
+        });
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
         }
         page_addr += 4096;
     }
@@ -736,6 +733,52 @@ pub(crate) fn flush_all_translations_local() {
     arch64::flush_all_local();
 }
 
+enum WriteFault {
+    Rejected,
+    AlreadyWritable,
+    Upgraded,
+    Copied,
+}
+
+fn resolve_write_fault(
+    entry: &mut PageTableEntry,
+    references: &mut FrameReferenceTable,
+    old_phys: u64,
+    replacement_phys: u64,
+    phys_off: u64,
+) -> WriteFault {
+    let flags = entry.flags();
+    if flags.contains(PageTableFlags::WRITABLE) && !flags.contains(COPY_ON_WRITE) {
+        return if flags.contains(PageTableFlags::NO_EXECUTE) {
+            WriteFault::AlreadyWritable
+        } else {
+            WriteFault::Rejected
+        };
+    }
+
+    // フレーム確保中に別の CPU が変更した変換を上書きしない。
+    if entry.addr().as_u64() != old_phys || !super::cow_access::may_resolve(flags.bits()) {
+        return WriteFault::Rejected;
+    }
+
+    let mut writable = flags | PageTableFlags::WRITABLE;
+    writable.remove(COPY_ON_WRITE | COW_WRITE_DISABLED);
+    if references.release(old_phys) {
+        entry.set_addr(PhysAddr::new(old_phys), writable);
+        return WriteFault::Upgraded;
+    }
+
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (old_phys + phys_off) as *const u8,
+            (replacement_phys + phys_off) as *mut u8,
+            4096,
+        );
+    }
+    entry.set_addr(PhysAddr::new(replacement_phys), writable);
+    WriteFault::Copied
+}
+
 pub fn resolve_copy_on_write(table_phys: u64, address: u64) -> Result<bool> {
     let page_addr = address & !0xfff;
     let Some((old_address, old_flags)) =
@@ -751,47 +794,24 @@ pub fn resolve_copy_on_write(table_phys: u64, address: u64) -> Result<bool> {
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
     let replacement = frame::allocate_frame()?;
     let replacement_phys = replacement.start_address().as_u64();
-    let mut used_replacement = false;
-    let mut updated_entry = false;
-    let resolved = {
+
+    let outcome = {
         let mut references = SHARED_USER_FRAMES.lock();
         with_user_leaf_entry_mut(table_phys, page_addr, |entry| {
-            let flags = entry.flags();
-            if flags.contains(PageTableFlags::WRITABLE) && !flags.contains(COPY_ON_WRITE) {
-                return flags.contains(PageTableFlags::NO_EXECUTE);
-            }
-            if entry.addr().as_u64() != old_phys || !super::cow_access::may_resolve(flags.bits()) {
-                return false;
-            }
-
-            let mut writable_flags = flags | PageTableFlags::WRITABLE;
-            writable_flags.remove(COPY_ON_WRITE | COW_WRITE_DISABLED);
-            if references.release(old_phys) {
-                entry.set_addr(PhysAddr::new(old_phys), writable_flags);
-            } else {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        (old_phys + phys_off) as *const u8,
-                        (replacement_phys + phys_off) as *mut u8,
-                        4096,
-                    );
-                }
-                entry.set_addr(PhysAddr::new(replacement_phys), writable_flags);
-                used_replacement = true;
-            }
-            updated_entry = true;
-            true
+            resolve_write_fault(entry, &mut references, old_phys, replacement_phys, phys_off)
         })
-        .unwrap_or(false)
+        .unwrap_or(WriteFault::Rejected)
     };
 
+    let used_replacement = matches!(outcome, WriteFault::Copied);
+    let resolved = !matches!(outcome, WriteFault::Rejected);
     if !used_replacement {
         let _ = frame::deallocate_frame(replacement);
     }
     if resolved {
         flush_page_if_active(table_phys, page_addr);
     }
-    if updated_entry {
+    if matches!(outcome, WriteFault::Upgraded | WriteFault::Copied) {
         crate::performance::record_copy_on_write_fault(used_replacement);
     }
     Ok(resolved)
@@ -1192,300 +1212,6 @@ pub fn create_user_page_table() -> Result<u64> {
     Ok(new_l4_phys)
 }
 
-/// 既存のユーザーアドレス空間をfork用に複製する。
-///
-/// - カーネル共有マッピングは `create_user_page_table()` により初期化
-/// - privateな4KiBページはCopy-on-Writeで共有
-/// - shared mappingは書込み属性を保ったまま共有
-/// - huge pageは分割しながらコピー
-pub fn clone_user_page_table(
-    src_table_phys: u64,
-    page_policy: impl Fn(u64) -> ForkPagePolicy,
-) -> Result<u64> {
-    use crate::arch::memory::paging::PageTableFlags as Flags;
-
-    struct DstTableGuard(Option<u64>);
-    impl DstTableGuard {
-        fn disarm(&mut self) {
-            self.0 = None;
-        }
-    }
-    impl Drop for DstTableGuard {
-        fn drop(&mut self) {
-            if let Some(phys) = self.0 {
-                let _ = destroy_user_page_table(phys);
-            }
-        }
-    }
-
-    let started = crate::performance::process_fork_start();
-    let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // 複製時は特権側の別名マッピングからフレームを読み書きする。
-    #[cfg(not(target_arch = "x86_64"))]
-    let _smap_guard = crate::cpu::SmapSmepGuard::new();
-
-    let dst_table_phys = create_user_page_table()?;
-    let mut dst_guard = DstTableGuard(Some(dst_table_phys));
-
-    let src_l4 = unsafe { &*((src_table_phys + phys_off) as *const PageTable) };
-    let dst_l4 = unsafe { &mut *((dst_table_phys + phys_off) as *mut PageTable) };
-
-    fn ensure_leaf_table_for_vaddr(
-        dst_l4: &mut PageTable,
-        vaddr: u64,
-        phys_off: u64,
-        user_accessible: bool,
-    ) -> Result<*mut PageTable> {
-        use crate::arch::memory::paging::PageTableFlags as Flags;
-
-        let vaddr = VirtAddr::new(vaddr);
-        let l4e = &mut dst_l4[vaddr.p4_index()];
-        let l3_phys = if l4e.is_unused() || !l4e.flags().contains(Flags::PRESENT) {
-            let new_l3_frame = frame::allocate_zeroed_frame()?;
-            let new_l3_phys = new_l3_frame.start_address().as_u64();
-            let mut flags = Flags::PRESENT | Flags::WRITABLE;
-            if user_accessible {
-                flags |= Flags::USER_ACCESSIBLE;
-            }
-            l4e.set_addr(PhysAddr::new(new_l3_phys), flags);
-            new_l3_phys
-        } else {
-            if user_accessible && !l4e.flags().contains(Flags::USER_ACCESSIBLE) {
-                l4e.set_addr(l4e.addr(), l4e.flags() | Flags::USER_ACCESSIBLE);
-            }
-            l4e.addr().as_u64()
-        };
-
-        let l3 = unsafe { &mut *((l3_phys + phys_off) as *mut PageTable) };
-        let l3e = &mut l3[vaddr.p3_index()];
-        if l3e.is_unused() || !l3e.flags().contains(Flags::PRESENT) {
-            let new_l2_frame = frame::allocate_zeroed_frame()?;
-            let new_l2_phys = new_l2_frame.start_address().as_u64();
-            let mut flags = Flags::PRESENT | Flags::WRITABLE;
-            if user_accessible {
-                flags |= Flags::USER_ACCESSIBLE;
-            }
-            l3e.set_addr(PhysAddr::new(new_l2_phys), flags);
-        } else if l3e.flags().contains(Flags::HUGE_PAGE) {
-            return Err(Kernel::Memory(Memory::InvalidAddress));
-        } else if user_accessible && !l3e.flags().contains(Flags::USER_ACCESSIBLE) {
-            l3e.set_addr(l3e.addr(), l3e.flags() | Flags::USER_ACCESSIBLE);
-        }
-
-        let l2_phys = l3e.addr().as_u64();
-        let l2 = unsafe { &mut *((l2_phys + phys_off) as *mut PageTable) };
-        let l2e = &mut l2[vaddr.p2_index()];
-        if l2e.is_unused() || !l2e.flags().contains(Flags::PRESENT) {
-            let new_l1_frame = frame::allocate_zeroed_frame()?;
-            let new_l1_phys = new_l1_frame.start_address().as_u64();
-            let mut flags = Flags::PRESENT | Flags::WRITABLE;
-            if user_accessible {
-                flags |= Flags::USER_ACCESSIBLE;
-            }
-            l2e.set_addr(PhysAddr::new(new_l1_phys), flags);
-        } else if l2e.flags().contains(Flags::HUGE_PAGE) {
-            let old_flags = l2e.flags();
-            let new_l1_frame = frame::allocate_zeroed_frame()?;
-            let new_l1_phys = new_l1_frame.start_address().as_u64();
-            let mut flags = old_flags;
-            flags.remove(Flags::HUGE_PAGE);
-            // 分割後は中間エントリーになる。各ページの権限は複製先の末端エントリーが保持する。
-            flags.remove(Flags::NO_EXECUTE);
-            flags |= Flags::PRESENT | Flags::WRITABLE;
-            if user_accessible {
-                flags |= Flags::USER_ACCESSIBLE;
-            }
-            l2e.set_addr(PhysAddr::new(new_l1_phys), flags);
-        } else if user_accessible && !l2e.flags().contains(Flags::USER_ACCESSIBLE) {
-            l2e.set_addr(l2e.addr(), l2e.flags() | Flags::USER_ACCESSIBLE);
-        }
-
-        let l1_phys = l2e.addr().as_u64();
-        Ok((l1_phys + phys_off) as *mut PageTable)
-    }
-
-    fn copy_page(
-        dst_table_phys: u64,
-        dst_l4: &mut PageTable,
-        vaddr: u64,
-        src_phys: u64,
-        src_flags: Flags,
-        phys_off: u64,
-    ) -> Result<()> {
-        let user_accessible = src_flags.contains(Flags::USER_ACCESSIBLE);
-        let l1_ptr = ensure_leaf_table_for_vaddr(dst_l4, vaddr, phys_off, user_accessible)?;
-        let l1 = unsafe { &mut *l1_ptr };
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr));
-        let l1e = &mut l1[page.p1_index()];
-        let previous_flags = l1e.flags();
-        if !l1e.is_unused() && l1e.flags().contains(Flags::PRESENT) {
-            return Err(Kernel::Memory(Memory::AlreadyMapped));
-        }
-
-        let new_frame = frame::allocate_frame()?;
-        let new_phys = new_frame.start_address().as_u64();
-        let mut dst_flags = src_flags | RESIDENT_RAM;
-        dst_flags.remove(Flags::HUGE_PAGE);
-        l1e.set_addr(PhysAddr::new(new_phys), dst_flags);
-        record_user_leaf_change(dst_table_phys, previous_flags, dst_flags);
-
-        let src_ptr = (src_phys + phys_off) as *const u8;
-        let dst_ptr = (new_phys + phys_off) as *mut u8;
-        unsafe {
-            core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, 4096);
-        }
-        Ok(())
-    }
-
-    fn share_page(
-        dst_table_phys: u64,
-        dst_l4: &mut PageTable,
-        vaddr: u64,
-        src_phys: u64,
-        flags: Flags,
-        phys_off: u64,
-    ) -> Result<()> {
-        let l1_ptr = ensure_leaf_table_for_vaddr(dst_l4, vaddr, phys_off, true)?;
-        let l1 = unsafe { &mut *l1_ptr };
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr));
-        let l1e = &mut l1[page.p1_index()];
-        let previous_flags = l1e.flags();
-        if !l1e.is_unused() && l1e.flags().contains(Flags::PRESENT) {
-            return Err(Kernel::Memory(Memory::AlreadyMapped));
-        }
-
-        retain_shared_user_frame(src_phys)?;
-        l1e.set_addr(PhysAddr::new(src_phys), flags);
-        record_user_leaf_change(dst_table_phys, previous_flags, flags);
-        Ok(())
-    }
-
-    let mut copied_pages = 0u64;
-    let mut shared_pages = 0u64;
-    for l4i in 0usize..256 {
-        let l4e = &src_l4[l4i];
-        if l4e.is_unused() || !l4e.flags().contains(Flags::PRESENT) {
-            continue;
-        }
-        let src_l3 = unsafe { &*((l4e.addr().as_u64() + phys_off) as *const PageTable) };
-        for l3i in 0usize..512 {
-            let l3e = &src_l3[l3i];
-            if l3e.is_unused() || !l3e.flags().contains(Flags::PRESENT) {
-                continue;
-            }
-            if l3e.flags().contains(Flags::HUGE_PAGE) {
-                continue;
-            }
-            let src_l2 = unsafe { &*((l3e.addr().as_u64() + phys_off) as *const PageTable) };
-            for l2i in 0usize..512 {
-                let l2e = &src_l2[l2i];
-                if l2e.is_unused() || !l2e.flags().contains(Flags::PRESENT) {
-                    continue;
-                }
-                let src_flags = l2e.flags();
-                if src_flags.contains(Flags::HUGE_PAGE) {
-                    if !src_flags.contains(Flags::USER_ACCESSIBLE) {
-                        continue;
-                    }
-                    let vaddr_base =
-                        ((l4i as u64) << 39) | ((l3i as u64) << 30) | ((l2i as u64) << 21);
-                    let src_phys_base = l2e.addr().as_u64();
-                    for sub in 0usize..512 {
-                        let vaddr = vaddr_base + ((sub as u64) << 12);
-                        #[cfg(target_arch = "x86_64")]
-                        if is_preinstalled_user_mapping(vaddr) {
-                            continue;
-                        }
-                        let policy = page_policy(vaddr);
-                        if policy == ForkPagePolicy::Exclude {
-                            continue;
-                        }
-                        let copied_flags = if policy == ForkPagePolicy::Shared {
-                            src_flags
-                        } else {
-                            Flags::from_bits_retain(super::cow_access::copy_private(
-                                src_flags.bits(),
-                                policy.private_write_authorized(src_flags),
-                            ))
-                        };
-                        copy_page(
-                            dst_table_phys,
-                            dst_l4,
-                            vaddr,
-                            src_phys_base + ((sub as u64) << 12),
-                            copied_flags,
-                            phys_off,
-                        )?;
-                        copied_pages += 1;
-                    }
-                    continue;
-                }
-                let src_l1 = unsafe { &mut *((l2e.addr().as_u64() + phys_off) as *mut PageTable) };
-                for l1i in 0usize..512 {
-                    let pte = &mut src_l1[l1i];
-                    if pte.is_unused() {
-                        continue;
-                    }
-                    let src_flags = pte.flags();
-                    if !src_flags.contains(Flags::USER_ACCESSIBLE) {
-                        continue;
-                    }
-
-                    let vaddr = ((l4i as u64) << 39)
-                        | ((l3i as u64) << 30)
-                        | ((l2i as u64) << 21)
-                        | ((l1i as u64) << 12);
-                    #[cfg(target_arch = "x86_64")]
-                    if is_preinstalled_user_mapping(vaddr) {
-                        continue;
-                    }
-                    let policy = page_policy(vaddr);
-                    match policy {
-                        ForkPagePolicy::Exclude => continue,
-                        ForkPagePolicy::Shared => {
-                            share_page(
-                                dst_table_phys,
-                                dst_l4,
-                                vaddr,
-                                pte.addr().as_u64(),
-                                src_flags,
-                                phys_off,
-                            )?;
-                            shared_pages += 1;
-                        }
-                        ForkPagePolicy::Private
-                        | ForkPagePolicy::PrivateWritable
-                        | ForkPagePolicy::PrivateReadOnly => {
-                            let shared_flags =
-                                Flags::from_bits_retain(super::cow_access::clone_private(
-                                    src_flags.bits(),
-                                    policy.private_write_authorized(src_flags),
-                                ));
-                            pte.set_addr(pte.addr(), shared_flags);
-                            // フレームを共有する前にキャッシュされた書き込み権限を無効化する。
-                            // 複製元はすでに COW なので、複製先の準備に失敗しても無効化が必要。
-                            flush_page_if_active(src_table_phys, vaddr);
-                            share_page(
-                                dst_table_phys,
-                                dst_l4,
-                                vaddr,
-                                pte.addr().as_u64(),
-                                shared_flags,
-                                phys_off,
-                            )?;
-                            shared_pages += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    dst_guard.disarm();
-    crate::performance::record_process_fork(started, copied_pages, shared_pages);
-    Ok(dst_table_phys)
-}
-
 /// ユーザーページテーブル用のL3/L2/L1階層を指定アドレスまで事前作成
 ///
 /// 物理メモリ直接マップ経由でユーザーL4にアクセスし、必要なL3/L2/L1テーブルを作成
@@ -1550,38 +1276,39 @@ fn ensure_user_page_table_hierarchy(l4_virt: u64, vaddr: u64, phys_off: u64) -> 
     let l2 = unsafe { &mut *(l2_virt as *mut PageTable) };
 
     let l2_flags = l2[l2_index].flags();
-    if l2[l2_index].is_unused() || l2_flags.contains(Flags::HUGE_PAGE) {
-        let l1_frame = frame::allocate_zeroed_frame()?;
-        let l1_phys = l1_frame.start_address().as_u64();
-
-        // 起動時の恒等マッピングには隣接するカーネルページが含まれうる。
-        // 各ページのアドレスと権限を保持して分割する。
-        if l2_flags.contains(Flags::HUGE_PAGE) {
-            let raw_base = l2[l2_index].addr().as_u64();
-            let base = raw_base & !((1 << 21) - 1);
-            let mut leaf_flags = l2_flags;
-            leaf_flags.remove(Flags::HUGE_PAGE);
-            if raw_base & (1 << 12) != 0 {
-                // 巨大ページの PAT はビット 12、4 KiB ページではビット 7 に置く。
-                leaf_flags.insert(Flags::HUGE_PAGE);
-            }
-            let leaves = unsafe { &mut *((l1_phys + phys_off) as *mut PageTable) };
-            for index in 0..512 {
-                leaves[index].set_addr(PhysAddr::new(base + index as u64 * 4096), leaf_flags);
-            }
-        }
-
-        l2[l2_index].set_addr(
-            PhysAddr::new(l1_phys),
-            Flags::PRESENT | Flags::WRITABLE | Flags::USER_ACCESSIBLE,
-        );
-    } else {
+    if !l2[l2_index].is_unused() && !l2_flags.contains(Flags::HUGE_PAGE) {
         let mut flags =
             l2[l2_index].flags() | Flags::PRESENT | Flags::WRITABLE | Flags::USER_ACCESSIBLE;
         flags.remove(Flags::NO_EXECUTE);
         let addr = l2[l2_index].addr();
         l2[l2_index].set_addr(addr, flags);
+        return Ok(());
     }
+
+    let l1_frame = frame::allocate_zeroed_frame()?;
+    let l1_phys = l1_frame.start_address().as_u64();
+
+    // 起動時の恒等マッピングには隣接するカーネルページが含まれうる。
+    // 各ページのアドレスと権限を保持して分割する。
+    if l2_flags.contains(Flags::HUGE_PAGE) {
+        let raw_base = l2[l2_index].addr().as_u64();
+        let base = raw_base & !((1 << 21) - 1);
+        let mut leaf_flags = l2_flags;
+        leaf_flags.remove(Flags::HUGE_PAGE);
+        if raw_base & (1 << 12) != 0 {
+            // 巨大ページの PAT はビット 12、4 KiB ページではビット 7 に置く。
+            leaf_flags.insert(Flags::HUGE_PAGE);
+        }
+        let leaves = unsafe { &mut *((l1_phys + phys_off) as *mut PageTable) };
+        for index in 0..512 {
+            leaves[index].set_addr(PhysAddr::new(base + index as u64 * 4096), leaf_flags);
+        }
+    }
+
+    l2[l2_index].set_addr(
+        PhysAddr::new(l1_phys),
+        Flags::PRESENT | Flags::WRITABLE | Flags::USER_ACCESSIBLE,
+    );
 
     Ok(())
 }
@@ -1746,15 +1473,11 @@ pub(crate) unsafe fn map_and_copy_segment_to(
             page_addr += installed as u64 * 4096;
             continue;
         }
+        if existing {
+            check_segment_overlap(previous_flags, writable, executable)?;
+        }
+
         let phys_frame_addr = if existing {
-            // LOAD セグメントは境界ページを共有できる。新しい区間外のバイトを保ち、
-            // 書き込み権限と実行権限の重複をすべて拒否する。
-            if previous_flags.contains(COPY_ON_WRITE)
-                || (!previous_flags.contains(Flags::NO_EXECUTE) && writable)
-                || (previous_flags.contains(Flags::WRITABLE) && executable)
-            {
-                return Err(Kernel::Memory(Memory::PermissionDenied));
-            }
             needs_protection_pass = true;
             l1[l1_index].addr().as_u64()
         } else if full_page {
@@ -1796,7 +1519,44 @@ pub(crate) unsafe fn map_and_copy_segment_to(
 
     Ok(())
 }
-///
+
+fn check_segment_overlap(previous_flags: PageTableFlags, writable: bool, executable: bool) -> Result<()> {
+    use crate::arch::memory::paging::PageTableFlags as Flags;
+
+    // LOAD セグメントは境界ページを共有できる。新しい区間外のバイトを保ち、
+    // 書き込み権限と実行権限の重複をすべて拒否する。
+    if previous_flags.contains(COPY_ON_WRITE)
+        || (!previous_flags.contains(Flags::NO_EXECUTE) && writable)
+        || (previous_flags.contains(Flags::WRITABLE) && executable)
+    {
+        return Err(Kernel::Memory(Memory::PermissionDenied));
+    }
+    Ok(())
+}
+
+fn user_protection_flags(existing_flags: PageTableFlags, present: bool, writable: bool, executable: bool) -> Result<PageTableFlags> {
+    use crate::arch::memory::paging::PageTableFlags as Flags;
+
+    let mut new_flags = existing_flags;
+    new_flags.remove(Flags::PRESENT | Flags::WRITABLE | Flags::NO_EXECUTE);
+    if present {
+        new_flags |= Flags::PRESENT | Flags::USER_ACCESSIBLE;
+        if writable && existing_flags.contains(COPY_ON_WRITE) {
+            return Err(Kernel::Memory(Memory::PermissionDenied));
+        }
+        if writable {
+            new_flags |= Flags::WRITABLE;
+        }
+        if !executable {
+            new_flags |= Flags::NO_EXECUTE;
+        }
+    } else {
+        new_flags |= Flags::USER_ACCESSIBLE | Flags::NO_EXECUTE;
+    }
+
+    Ok(new_flags)
+}
+
 /// 既存のマッピングの WRITABLE と NO_EXECUTE を更新する。書き込みと実行の同時許可は拒否する。
 pub fn protect_user_range_in_table(
     table_phys: u64,
@@ -1848,23 +1608,7 @@ pub fn protect_user_range_in_table(
             return Err(Kernel::Memory(Memory::NotMapped));
         }
 
-        let mut new_flags = existing_flags;
-        new_flags.remove(Flags::PRESENT | Flags::WRITABLE | Flags::NO_EXECUTE);
-        if present {
-            new_flags |= Flags::PRESENT | Flags::USER_ACCESSIBLE;
-            if writable && existing_flags.contains(COPY_ON_WRITE) {
-                return Err(Kernel::Memory(Memory::PermissionDenied));
-            }
-            if writable {
-                new_flags |= Flags::WRITABLE;
-            }
-            if !executable {
-                new_flags |= Flags::NO_EXECUTE;
-            }
-        } else {
-            new_flags |= Flags::USER_ACCESSIBLE | Flags::NO_EXECUTE;
-        }
-
+        let new_flags = user_protection_flags(existing_flags, present, writable, executable)?;
         let flush = unsafe {
             pt.update_flags(page, new_flags)
                 .map_err(|_| Kernel::Memory(Memory::InvalidAddress))?
@@ -2131,38 +1875,55 @@ pub fn map_physical_range_to_user(
         let previous_flags =
             with_user_leaf_entry_mut(table_phys, virt_start + i * 4096, |entry| entry.flags())
                 .unwrap_or_else(Flags::empty);
-        let map_result = unsafe {
-            let mut alloc_lock = frame::lock_allocator();
-            let alloc_ref = alloc_lock
-                .as_mut()
-                .ok_or(Kernel::Memory(Memory::OutOfMemory))?;
-            pt.map_to(page, frame, flags, alloc_ref)
-        };
-
-        match map_result {
-            Ok(flush) => {
-                flush.ignore();
-                record_user_leaf_change(table_phys, previous_flags, flags);
-            }
-            Err(crate::arch::memory::paging::mapper::MapToError::PageAlreadyMapped(_)) => unsafe {
-                if let Ok((_, flush)) = pt.unmap(page) {
-                    flush.ignore();
-                    record_user_leaf_change(table_phys, previous_flags, Flags::empty());
-                }
-                let mut alloc_lock2 = frame::lock_allocator();
-                let alloc_ref2 = alloc_lock2
-                    .as_mut()
-                    .ok_or(Kernel::Memory(Memory::OutOfMemory))?;
-                pt.map_to(page, frame, flags, alloc_ref2)
-                    .map_err(|_| Kernel::Memory(Memory::InvalidAddress))?
-                    .ignore();
-                drop(alloc_lock2);
-                record_user_leaf_change(table_phys, Flags::empty(), flags);
-            },
-            Err(_) => return Err(Kernel::Memory(Memory::InvalidAddress)),
-        }
+        map_physical_page(&mut pt, table_phys, page, frame, flags, previous_flags)?;
     }
 
+    Ok(())
+}
+
+fn map_physical_page(
+    pt: &mut OffsetPageTable<'_>,
+    table_phys: u64,
+    page: Page<Size4KiB>,
+    frame: PhysFrame<Size4KiB>,
+    flags: PageTableFlags,
+    previous_flags: PageTableFlags,
+) -> Result<()> {
+    use crate::arch::memory::paging::PageTableFlags as Flags;
+
+    let map_result = unsafe {
+        let mut alloc_lock = frame::lock_allocator();
+        let alloc_ref = alloc_lock
+            .as_mut()
+            .ok_or(Kernel::Memory(Memory::OutOfMemory))?;
+        pt.map_to(page, frame, flags, alloc_ref)
+    };
+
+    match map_result {
+        Ok(flush) => {
+            flush.ignore();
+            record_user_leaf_change(table_phys, previous_flags, flags);
+            return Ok(());
+        }
+        Err(crate::arch::memory::paging::mapper::MapToError::PageAlreadyMapped(_)) => {}
+        Err(_) => return Err(Kernel::Memory(Memory::InvalidAddress)),
+    }
+
+    unsafe {
+        if let Ok((_, flush)) = pt.unmap(page) {
+            flush.ignore();
+            record_user_leaf_change(table_phys, previous_flags, Flags::empty());
+        }
+        let mut alloc_lock = frame::lock_allocator();
+        let alloc_ref = alloc_lock
+            .as_mut()
+            .ok_or(Kernel::Memory(Memory::OutOfMemory))?;
+        pt.map_to(page, frame, flags, alloc_ref)
+            .map_err(|_| Kernel::Memory(Memory::InvalidAddress))?
+            .ignore();
+        drop(alloc_lock);
+        record_user_leaf_change(table_phys, Flags::empty(), flags);
+    }
     Ok(())
 }
 
@@ -2547,17 +2308,21 @@ pub fn unmap_private_page_in_table(
     record_user_leaf_change(table_phys, previous_flags, PageTableFlags::empty());
     flush_page_if_active(table_phys, virt_addr);
 
-    if table_is_empty(l1) {
-        l2e.set_unused();
-        deallocate_4k_frame_by_phys(l1_phys);
-        if table_is_empty(l2) {
-            l3e.set_unused();
-            deallocate_4k_frame_by_phys(l2_phys);
-            if table_is_empty(l3) {
-                l4e.set_unused();
-                deallocate_4k_frame_by_phys(l3_phys);
-            }
-        }
+    if !table_is_empty(l1) {
+        return Ok(true);
+    }
+    l2e.set_unused();
+    deallocate_4k_frame_by_phys(l1_phys);
+
+    if !table_is_empty(l2) {
+        return Ok(true);
+    }
+    l3e.set_unused();
+    deallocate_4k_frame_by_phys(l2_phys);
+
+    if table_is_empty(l3) {
+        l4e.set_unused();
+        deallocate_4k_frame_by_phys(l3_phys);
     }
     Ok(true)
 }

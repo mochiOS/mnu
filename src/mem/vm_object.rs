@@ -1,4 +1,4 @@
-//! VM objects and a bounded object page cache.
+//! 仮想メモリオブジェクトと容量制限付きページキャッシュ。
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -19,7 +19,7 @@ pub(crate) use refresh::PreparedRefresh;
 
 pub const PAGE_BYTES: usize = 4096;
 
-/// A failed fault-page preparation, distinct from an ordinary read at EOF.
+/// ページ例外の準備に失敗した理由。通常の読み取りで終端に達した場合と区別する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmPageError {
     OutsideBacking,
@@ -59,16 +59,24 @@ struct PageKey {
     page_index: u64,
 }
 
+struct DirtySnapshot {
+    key: PageKey,
+    bytes: Arc<[u8; PAGE_BYTES]>,
+    dirty_start: usize,
+    dirty_end: usize,
+    version: u64,
+    writer: Arc<ProviderObject>,
+}
+
 struct CachedPage {
     key: PageKey,
-    // Cache data must not outlive its canonical availability/epoch state.
+    // キャッシュが残る間は共有元の利用状態と世代も保持する。
     io_gate: super::object_io::IoLock,
     bytes: Arc<[u8; PAGE_BYTES]>,
     frame_phys: Option<u64>,
     valid_len: usize,
     dirty_range: Option<(usize, usize)>,
-    // Retain the source which accepted these dirty bytes. A read-only alias
-    // can request synchronization without becoming a write authority itself.
+    // 変更を受け付けた書き込み元を保持する。読み取り専用の別名から同期しても書き込み権限を移さない。
     writer: Option<Arc<ProviderObject>>,
     version: u64,
     last_used: u64,
@@ -92,7 +100,7 @@ pub struct VmObject {
     source: VmObjectSource,
 }
 
-/// Pins a cache frame while a fault resolves its backing outside task locks.
+/// プロセスのロックを外して共有元を解決する間、キャッシュのフレームを固定する。
 pub struct PreparedSharedPage {
     frame_phys: u64,
     generation: PreparedGeneration,
@@ -144,7 +152,7 @@ enum VmObjectSource {
     Provider {
         object: Arc<ProviderObject>,
         identity: u64,
-        // Keep the canonical backing gate alive across faults and I/O gaps.
+        // ページ例外や入出力の合間も共有元の排他制御を維持する。
         _io_lock: super::object_io::IoLock,
     },
 }
@@ -197,8 +205,7 @@ impl VmObject {
         }
     }
 
-    /// Typed generation gate for native VM editors. It holds the same backing
-    /// exclusion as page installation, without translating through errno.
+    /// ページ配置と同じ排他制御下で世代を検査し、カーネルのエラー型を保つ。
     pub(crate) fn with_memory_generation_native<T>(
         &self,
         generation: Option<u64>,
@@ -215,9 +222,8 @@ impl VmObject {
         }
     }
 
-    /// Removing an existing mapping needs no usable backing bytes. The caller
-    /// holds mapping exclusion through removal; an extent owner still excludes
-    /// edits until it has resolved its suspended PTEs and released reservation.
+    /// マッピングの解除には共有元のデータを必要としない。解除中は呼び出し元が排他を保持する。
+    /// サイズ変更中は退避したページ表の処理と予約解除が終わるまで編集を許可しない。
     pub(crate) fn check_mapping_removal(&self) -> Result<(), mnu_abi::status::Error> {
         match &self.source {
             VmObjectSource::Memory(memory) => {
@@ -225,11 +231,9 @@ impl VmObject {
             }
             VmObjectSource::Provider { _io_lock, .. } => {
                 let _cache = PAGE_CACHE.lock();
-                if _io_lock.is_reserved() {
-                    Err(mnu_abi::status::Error::NotReady)
-                } else {
-                    Ok(())
-                }
+                (!_io_lock.is_reserved())
+                    .then_some(())
+                    .ok_or(mnu_abi::status::Error::NotReady)
             }
         }
     }
@@ -279,8 +283,8 @@ impl VmObject {
         }
     }
 
-    /// Observe backing RAM without reads, cache population, allocation or LRU
-    /// mutation. File pages already cached may be resident without a user PTE.
+    /// データの読み込み、領域確保、キャッシュ更新を行わず常駐を調べる。
+    /// ユーザーのページ表にないファイルページもキャッシュに常駐しうる。
     pub(crate) fn page_is_resident(&self, index: u64) -> Result<bool, Error> {
         if let VmObjectSource::Memory(memory) = &self.source {
             return Ok(memory.page_is_resident(index));
@@ -299,16 +303,13 @@ impl VmObject {
     }
 
     fn page_error(&self, error: u64) -> VmPageError {
-        // RAM population uses invalid-argument only for an index outside its extent.
-        // A provider's error with the same value must not be guessed as EOF.
-        match (&self.source, error) {
-            (VmObjectSource::Memory(_), error)
-                if Error::from_raw(error) == Some(Error::InvalidArgument) =>
-            {
-                VmPageError::OutsideBacking
-            }
-            _ => VmPageError::Operation(crate::result::OperationError::from_wire(error)),
+        // RAM の範囲外だけを終端として扱う。同じ数値のプロバイダーエラーは区別する。
+        if matches!(&self.source, VmObjectSource::Memory(_))
+            && Error::from_raw(error) == Some(Error::InvalidArgument)
+        {
+            return VmPageError::OutsideBacking;
         }
+        VmPageError::Operation(crate::result::OperationError::from_wire(error))
     }
 
     fn fault_page_with_len(
@@ -321,51 +322,66 @@ impl VmObject {
         if valid_len == 0 {
             return Err(VmPageError::OutsideBacking);
         }
-        // A partial final page remains accessible with its zero-filled tail.
+        // 最終ページの末尾はゼロで埋めたままアクセスを許可する。
         Ok((bytes, valid_len))
     }
 
     fn page_with_len(&self, page_index: u64) -> Result<(Arc<[u8; PAGE_BYTES]>, usize), u64> {
-        if let VmObjectSource::Memory(memory) = &self.source {
-            let offset = page_index
-                .checked_mul(PAGE_BYTES as u64)
-                .ok_or(Error::InvalidArgument.into_raw())?;
-            // Ordinary read_at may return EOF, but a pager must not manufacture
-            // an accessible zero-filled private page beyond its RAM extent.
-            if offset >= memory.length() {
-                return Err(Error::InvalidArgument.into_raw());
-            }
-            let mut bytes = [0u8; PAGE_BYTES];
-            let length = memory
-                .read_at(offset, &mut bytes)
-                .map_err(mnu_abi::status::Error::into_raw)?;
-            return Ok((Arc::new(bytes), length));
-        }
         let offset = page_index
             .checked_mul(PAGE_BYTES as u64)
             .ok_or(Error::InvalidArgument.into_raw())?;
-        let key = self.page_key(page_index);
-        loop {
-            if let Some(page) = cached_page(key)? {
-                return Ok(page);
-            }
-            let epoch = cache_mutation_epoch(key.object);
-            let mut page = [0u8; PAGE_BYTES];
-            let outcome = read_lower_until(&self.source, offset, &mut page);
-            if let Some(errno) = outcome.error {
-                return Err(errno);
-            }
-            let valid_len = outcome.bytes_read;
-            let bytes = Arc::new(page);
-            match cache_or_snapshot_page(key, &bytes[..valid_len], valid_len, Some(epoch)) {
-                Ok(Some(existing)) => return Ok(existing),
-                // Capacity pressure may bypass caching, but only after the
-                // snapshot was validated under the cache lock.
-                Ok(None) => return Ok((bytes, valid_len)),
-                Err(error) if error == Error::NotReady.into_raw() => continue,
-                Err(error) => return Err(error),
-            }
+        let VmObjectSource::Memory(memory) = &self.source else {
+            return self.provider_page(self.page_key(page_index), offset);
+        };
+
+        // 通常の読み取りでは終端を返せるが、範囲外のページをゼロで埋めて公開してはいけない。
+        if offset >= memory.length() {
+            return Err(Error::InvalidArgument.into_raw());
         }
+        let mut bytes = [0u8; PAGE_BYTES];
+        let length = memory
+            .read_at(offset, &mut bytes)
+            .map_err(mnu_abi::status::Error::into_raw)?;
+        Ok((Arc::new(bytes), length))
+    }
+
+    fn provider_page(
+        &self,
+        key: PageKey,
+        offset: u64,
+    ) -> Result<(Arc<[u8; PAGE_BYTES]>, usize), u64> {
+        loop {
+            let Some(page) = self.load_provider_page(key, offset)? else {
+                continue;
+            };
+            return Ok(page);
+        }
+    }
+
+    fn load_provider_page(
+        &self,
+        key: PageKey,
+        offset: u64,
+    ) -> Result<Option<(Arc<[u8; PAGE_BYTES]>, usize)>, u64> {
+        if let Some(page) = cached_page(key)? {
+            return Ok(Some(page));
+        }
+
+        let epoch = cache_mutation_epoch(key.object);
+        let mut page = [0u8; PAGE_BYTES];
+        let outcome = read_lower_until(&self.source, offset, &mut page);
+        if let Some(errno) = outcome.error {
+            return Err(errno);
+        }
+
+        let valid_len = outcome.bytes_read;
+        let bytes = Arc::new(page);
+        let stored = cache_or_snapshot_page(key, &bytes[..valid_len], valid_len, Some(epoch));
+        if matches!(stored, Err(error) if error == Error::NotReady.into_raw()) {
+            return Ok(None);
+        }
+        // 容量不足で登録できない場合もロック中に検証済みの内容だけを返す。
+        Ok(Some(stored?.unwrap_or((bytes, valid_len))))
     }
 
     pub fn invalidate(&self) -> Result<(), u64> {
@@ -381,43 +397,20 @@ impl VmObject {
                 .read_at(offset, output)
                 .map_err(mnu_abi::status::Error::into_raw);
         }
-        let mut copied = 0usize;
+        read_provider(self, offset, output)
+    }
 
-        while copied < output.len() {
-            let current = offset
-                .checked_add(copied as u64)
-                .ok_or(mnu_abi::status::Error::LimitExceeded.into_raw())?;
-
-            let page_index = current / PAGE_BYTES as u64;
-            let page_offset = (current % PAGE_BYTES as u64) as usize;
-
-            let (page, valid_len) = match self.page_with_len(page_index) {
-                Ok(page) => page,
-                Err(error) if copied == 0 => return Err(error),
-                // An ordinary byte read reports the completed prefix. Do not
-                // publish a failed later page or mistake its failure for EOF.
-                Err(_) => break,
-            };
-
-            if page_offset >= valid_len {
-                break;
-            }
-
-            let count = core::cmp::min(
-                output.len() - copied,
-                core::cmp::min(PAGE_BYTES - page_offset, valid_len - page_offset),
-            );
-
-            output[copied..copied + count].copy_from_slice(&page[page_offset..page_offset + count]);
-
-            copied += count;
-
-            if valid_len < PAGE_BYTES {
-                break;
-            }
+    fn read_page_into(&self, offset: u64, output: &mut [u8]) -> Result<(usize, bool), u64> {
+        let index = offset / PAGE_BYTES as u64;
+        let start = (offset % PAGE_BYTES as u64) as usize;
+        let (page, valid) = self.page_with_len(index)?;
+        if start >= valid {
+            return Ok((0, true));
         }
 
-        Ok(copied)
+        let count = output.len().min(PAGE_BYTES.min(valid) - start);
+        output[..count].copy_from_slice(&page[start..start + count]);
+        Ok((count, valid < PAGE_BYTES))
     }
 
     pub fn write_at(&self, offset: u64, input: &[u8]) -> Result<usize, u64> {
@@ -470,45 +463,14 @@ impl VmObject {
 
             let mut cache = PAGE_CACHE.lock();
             ensure_unreserved(key.object)?;
-            let entry_index = if let Some(index) = cache.iter().position(|entry| entry.key == key) {
-                index
-            } else {
-                // Loading and final frame preparation take separate cache locks.
-                // An invalidated snapshot must not repopulate the missing entry.
-                if _io_lock.generation() != epoch {
-                    continue;
-                }
-                cache.push(CachedPage {
-                    key,
-                    io_gate: retain_cache_gate(key.object)?,
-                    bytes: loaded,
-                    frame_phys: None,
-                    valid_len: loaded_len,
-                    dirty_range: None,
-                    writer: None,
-                    version: 0,
-                    last_used: next_cache_access(),
-                });
-                cache.len() - 1
+            let Some(entry_index) =
+                Self::loaded_entry(&mut cache, key, loaded, loaded_len, || {
+                    _io_lock.generation() == epoch
+                })?
+            else {
+                continue;
             };
-            if cache[entry_index].frame_phys.is_none() {
-                // CachedPage owns exactly PAGE_BYTES, including initialized
-                // padding after EOF. Publish only after copying all of them.
-                let bytes: &[u8; PAGE_BYTES] = &cache[entry_index].bytes;
-                let frame = crate::mem::frame::allocate_frame()
-                    .map_err(|_| Error::ResourceUnavailable.into_raw())?;
-                let frame_phys = frame.start_address().as_u64();
-                if let Err(errno) = copy_to_frame(frame_phys, 0, bytes) {
-                    let _ = crate::mem::frame::deallocate_frame(frame);
-                    return Err(VmPageError::Operation(
-                        crate::result::OperationError::from_wire(errno),
-                    ));
-                }
-                cache[entry_index].frame_phys = Some(frame_phys);
-            }
-            let frame_phys = cache[entry_index]
-                .frame_phys
-                .ok_or(Error::ResourceUnavailable.into_raw())?;
+            let frame_phys = Self::prepare_frame(&mut cache[entry_index])?;
             crate::mem::paging::retain_shared_user_frame(frame_phys)
                 .map_err(|_| Error::ResourceUnavailable.into_raw())?;
             cache[entry_index].last_used = next_cache_access();
@@ -517,6 +479,56 @@ impl VmObject {
                 generation: PreparedGeneration::Provider(_io_lock.clone(), _io_lock.generation()),
             });
         }
+    }
+
+    fn loaded_entry(
+        cache: &mut Vec<CachedPage>,
+        key: PageKey,
+        bytes: Arc<[u8; PAGE_BYTES]>,
+        valid_len: usize,
+        current: impl FnOnce() -> bool,
+    ) -> Result<Option<usize>, u64> {
+        if let Some(index) = cache.iter().position(|entry| entry.key == key) {
+            return Ok(Some(index));
+        }
+
+        // 読み込み中に無効化された内容は登録せず、呼び出し側で取得し直す。
+        if !current() {
+            return Ok(None);
+        }
+        cache.push(CachedPage {
+            key,
+            io_gate: retain_cache_gate(key.object)?,
+            bytes,
+            frame_phys: None,
+            valid_len,
+            dirty_range: None,
+            writer: None,
+            version: 0,
+            last_used: next_cache_access(),
+        });
+        Ok(Some(cache.len() - 1))
+    }
+
+    fn prepare_frame(entry: &mut CachedPage) -> Result<u64, VmPageError> {
+        if let Some(frame) = entry.frame_phys {
+            return Ok(frame);
+        }
+
+        // 終端以降の初期化済み領域を含め、一ページ全体のコピー後に公開する。
+        let bytes: &[u8; PAGE_BYTES] = &entry.bytes;
+        let frame = crate::mem::frame::allocate_frame()
+            .map_err(|_| Error::ResourceUnavailable.into_raw())?;
+        let frame_phys = frame.start_address().as_u64();
+        if let Err(errno) = copy_to_frame(frame_phys, 0, bytes) {
+            let _ = crate::mem::frame::deallocate_frame(frame);
+            return Err(VmPageError::Operation(
+                crate::result::OperationError::from_wire(errno),
+            ));
+        }
+
+        entry.frame_phys = Some(frame_phys);
+        Ok(frame_phys)
     }
 
     pub fn mark_page_dirty(&self, page_index: u64) -> Result<(), u64> {
@@ -560,7 +572,7 @@ impl VmObject {
         Ok(())
     }
 
-    /// Stages a write in the shared page cache without writing it to storage.
+    /// 変更内容を共有キャッシュに記録する。永続化は同期時に行う。
     pub fn stage_write_at(&self, offset: u64, input: &[u8]) -> Result<usize, u64> {
         if let VmObjectSource::Memory(memory) = &self.source {
             return memory
@@ -598,25 +610,12 @@ impl VmObject {
             let mut cache = PAGE_CACHE.lock();
             ensure_unreserved(key.object)?;
 
-            let entry_index = if let Some(index) = cache.iter().position(|entry| entry.key == key) {
-                index
-            } else {
-                if cache_mutation_epoch(key.object) != epoch {
-                    continue;
-                }
-                cache.push(CachedPage {
-                    key,
-                    io_gate: retain_cache_gate(key.object)?,
-                    bytes: loaded,
-                    frame_phys: None,
-                    valid_len: loaded_len,
-                    dirty_range: None,
-                    writer: None,
-                    version: 0,
-                    last_used: next_cache_access(),
-                });
-
-                cache.len() - 1
+            let Some(entry_index) =
+                Self::loaded_entry(&mut cache, key, loaded, loaded_len, || {
+                    cache_mutation_epoch(key.object) == epoch
+                })?
+            else {
+                continue;
             };
 
             let entry = &mut cache[entry_index];
@@ -631,9 +630,10 @@ impl VmObject {
 
             entry.bytes = Arc::new(bytes);
 
-            if let Some(frame_phys) = entry.frame_phys {
-                copy_to_frame(frame_phys, page_offset, &input[staged..staged + count])?;
-            }
+            entry
+                .frame_phys
+                .map(|frame| copy_to_frame(frame, page_offset, &input[staged..staged + count]))
+                .transpose()?;
 
             entry.valid_len = core::cmp::max(entry.valid_len, write_end);
 
@@ -659,14 +659,13 @@ impl VmObject {
         Ok(staged)
     }
 
-    /// Writes dirty cache pages intersecting the range back to their object.
+    /// 指定範囲と重なる変更済みページを共有元に書き戻す。
     pub fn flush_range(&self, offset: u64, length: u64) -> Result<(), u64> {
         use mnu_abi::status::Error;
 
         if let VmObjectSource::Memory(_) = &self.source {
-            // RAM stores are already visible to aliases; there is no lower
-            // writeback target. Reservations can exceed the live extent, and
-            // shrink must not make their eventual unmap/sync fail.
+            // RAM への変更は別名からも参照でき、書き戻し先はない。
+            // 縮小後に予約範囲が実体を超えても解除や同期を妨げない。
             return if length == u64::MAX && offset == 0 || offset.checked_add(length).is_some() {
                 Ok(())
             } else {
@@ -679,8 +678,7 @@ impl VmObject {
         let range_end = offset
             .checked_add(length)
             .ok_or_else(|| Error::InvalidArgument.into_raw())?;
-        // Retain ordering through the lower write and cache update. The
-        // registry lock is released before waiting or calling provider IPC.
+        // 書き戻しとキャッシュ更新の順序を保つ。待機と IPC の前に登録表のロックを外す。
         let _io_guard = if matches!(self.source, VmObjectSource::Provider { .. }) {
             Some(lock_provider_key(self.object_key()).map_err(mnu_abi::status::Error::into_raw)?)
         } else {
@@ -689,133 +687,161 @@ impl VmObject {
         self.flush_provider_range(offset, range_end)
     }
 
-    /// The caller owns the canonical I/O gate, either as ordinary I/O or as
-    /// a mapping/cache reservation. No VM exclusion may be held during IPC.
+    /// 呼び出し元は入出力またはマッピングの予約によって共有元の排他を保持する。
+    /// プロバイダーとの通信中は仮想メモリのロックを保持しない。
     fn flush_provider_range(&self, offset: u64, range_end: u64) -> Result<(), u64> {
-        let snapshots = {
-            let mut cache = PAGE_CACHE.lock();
-            let mut snapshots = Vec::new();
-            let object_key = self.object_key();
-            for entry in cache
-                .iter_mut()
-                .filter(|entry| entry.key.object == object_key)
-            {
-                let page_start = entry
-                    .key
-                    .page_index
-                    .checked_mul(PAGE_BYTES as u64)
-                    .ok_or_else(|| Error::BackingFailure.into_raw())?;
-                let page_end = page_start
-                    .checked_add(PAGE_BYTES as u64)
-                    .ok_or_else(|| Error::BackingFailure.into_raw())?;
-                if page_start >= range_end || page_end <= offset {
-                    continue;
-                }
-                let Some((dirty_start, dirty_end)) = entry.dirty_range else {
-                    continue;
-                };
-                if dirty_start > dirty_end || dirty_end > PAGE_BYTES {
-                    return Err(Error::BackingFailure.into_raw());
-                }
-                let writer = entry
-                    .writer
-                    .as_ref()
-                    .ok_or(Error::BackingFailure.into_raw())?;
-                snapshots
-                    .try_reserve(1)
-                    .map_err(|_| Error::ResourceUnavailable.into_raw())?;
-                entry.last_used = next_cache_access();
-                snapshots.push((
-                    entry.key,
-                    snapshot_page(entry)?,
-                    dirty_start,
-                    dirty_end,
-                    entry.version,
-                    writer.clone(),
-                ));
-            }
-            snapshots
-        };
+        let snapshots = self.dirty_snapshots(offset, range_end)?;
+        Self::write_snapshots(&snapshots)?;
+        self.sync_writers(&snapshots)?;
 
-        for (key, bytes, dirty_start, dirty_end, _, writer) in &snapshots {
-            let page_start = key
-                .page_index
-                .checked_mul(PAGE_BYTES as u64)
-                .ok_or_else(|| Error::BackingFailure.into_raw())?;
-            let write_offset = page_start
-                .checked_add(*dirty_start as u64)
-                .ok_or_else(|| Error::BackingFailure.into_raw())?;
-            let written = crate::ipc::provider::write_at(
-                writer,
-                write_offset,
-                &bytes[*dirty_start..*dirty_end],
-            )
-            .map_err(crate::result::OperationError::into_raw)?;
-            if written != dirty_end - dirty_start {
-                return Err(Error::BackingFailure.into_raw());
-            }
-        }
-        if snapshots.is_empty() {
-            if let VmObjectSource::Provider { object, .. } = &self.source {
-                crate::ipc::provider::sync(object)
-                    .map_err(crate::result::OperationError::into_raw)?;
-            }
-        } else {
-            for (index, (_, _, _, _, _, writer)) in snapshots.iter().enumerate() {
-                if !snapshots[..index]
-                    .iter()
-                    .any(|(_, _, _, _, _, prior)| Arc::ptr_eq(prior, writer))
-                {
-                    crate::ipc::provider::sync(writer)
-                        .map_err(crate::result::OperationError::into_raw)?;
-                }
-            }
-        }
-
-        // Publish clean state only after all writes and provider sync succeed.
-        // Otherwise retain every dirty snapshot for retry, including pages
-        // whose individual write completed before a later failure.
+        // 全ての同期が成功するまで変更記録を残し、失敗時は同じ範囲を再試行する。
         let mut cache = PAGE_CACHE.lock();
-        for (key, _, _, _, version, _) in &snapshots {
-            if let Some(entry) = cache
-                .iter_mut()
-                .find(|entry| entry.key == *key && entry.version == *version)
-            {
-                if !entry
-                    .frame_phys
-                    .is_some_and(crate::mem::paging::user_frame_has_multiple_owners)
-                {
-                    entry.dirty_range = None;
-                    entry.writer = None;
-                }
-                entry.last_used = next_cache_access();
-            }
+        for snapshot in &snapshots {
+            Self::complete_write(&mut cache, snapshot);
         }
-        // Snapshot owners keep retired writer references alive until cache
-        // exclusion is released, including the last provider reference.
+        // 書き込み元への最後の参照を手放す前にキャッシュのロックを外す。
         drop(cache);
         Ok(())
     }
 
-    /// Cleanup after PTEs and mapping metadata have already been removed.
-    /// Quarantined data must not be written back, and cannot prevent removal.
-    /// Other writeback errors still propagate; ordinary sync remains strict.
+    fn dirty_snapshots(&self, offset: u64, range_end: u64) -> Result<Vec<DirtySnapshot>, u64> {
+        let mut cache = PAGE_CACHE.lock();
+        let mut snapshots = Vec::new();
+        let object_key = self.object_key();
+        for entry in cache
+            .iter_mut()
+            .filter(|entry| entry.key.object == object_key)
+        {
+            Self::capture_dirty(entry, offset, range_end, &mut snapshots)?;
+        }
+        Ok(snapshots)
+    }
+
+    fn capture_dirty(
+        entry: &mut CachedPage,
+        offset: u64,
+        range_end: u64,
+        snapshots: &mut Vec<DirtySnapshot>,
+    ) -> Result<(), u64> {
+        let page_start = entry
+            .key
+            .page_index
+            .checked_mul(PAGE_BYTES as u64)
+            .ok_or_else(|| Error::BackingFailure.into_raw())?;
+        let page_end = page_start
+            .checked_add(PAGE_BYTES as u64)
+            .ok_or_else(|| Error::BackingFailure.into_raw())?;
+        if page_start >= range_end || page_end <= offset {
+            return Ok(());
+        }
+        let Some((dirty_start, dirty_end)) = entry.dirty_range else {
+            return Ok(());
+        };
+        if dirty_start > dirty_end || dirty_end > PAGE_BYTES {
+            return Err(Error::BackingFailure.into_raw());
+        }
+        let writer = entry
+            .writer
+            .as_ref()
+            .ok_or(Error::BackingFailure.into_raw())?;
+        snapshots
+            .try_reserve(1)
+            .map_err(|_| Error::ResourceUnavailable.into_raw())?;
+        entry.last_used = next_cache_access();
+        snapshots.push(DirtySnapshot {
+            key: entry.key,
+            bytes: snapshot_page(entry)?,
+            dirty_start,
+            dirty_end,
+            version: entry.version,
+            writer: writer.clone(),
+        });
+        Ok(())
+    }
+
+    fn write_snapshots(snapshots: &[DirtySnapshot]) -> Result<(), u64> {
+        snapshots.iter().try_for_each(Self::write_snapshot)
+    }
+
+    fn write_snapshot(snapshot: &DirtySnapshot) -> Result<(), u64> {
+        let DirtySnapshot {
+            key,
+            bytes,
+            dirty_start,
+            dirty_end,
+            writer,
+            ..
+        } = snapshot;
+        let page_start = key
+            .page_index
+            .checked_mul(PAGE_BYTES as u64)
+            .ok_or_else(|| Error::BackingFailure.into_raw())?;
+        let write_offset = page_start
+            .checked_add(*dirty_start as u64)
+            .ok_or_else(|| Error::BackingFailure.into_raw())?;
+        let written =
+            crate::ipc::provider::write_at(writer, write_offset, &bytes[*dirty_start..*dirty_end])
+                .map_err(crate::result::OperationError::into_raw)?;
+        if written != dirty_end - dirty_start {
+            return Err(Error::BackingFailure.into_raw());
+        }
+        Ok(())
+    }
+
+    fn sync_writers(&self, snapshots: &[DirtySnapshot]) -> Result<(), u64> {
+        let sync = |writer: &Arc<ProviderObject>| {
+            crate::ipc::provider::sync(writer).map_err(crate::result::OperationError::into_raw)
+        };
+        if let ([], VmObjectSource::Provider { object, .. }) = (snapshots, &self.source) {
+            return sync(object);
+        }
+
+        // 読み取り専用の別名から同期された場合も、変更を受け付けた書き込み元を使う。
+        let writers = snapshots.iter().enumerate().filter(|(index, snapshot)| {
+            !snapshots[..*index]
+                .iter()
+                .any(|prior| Arc::ptr_eq(&prior.writer, &snapshot.writer))
+        });
+        for (_, snapshot) in writers {
+            sync(&snapshot.writer)?;
+        }
+        Ok(())
+    }
+
+    fn complete_write(cache: &mut [CachedPage], snapshot: &DirtySnapshot) {
+        let Some(entry) = cache
+            .iter_mut()
+            .find(|entry| entry.key == snapshot.key && entry.version == snapshot.version)
+        else {
+            return;
+        };
+
+        if !entry
+            .frame_phys
+            .is_some_and(crate::mem::paging::user_frame_has_multiple_owners)
+        {
+            entry.dirty_range = None;
+            entry.writer = None;
+        }
+        entry.last_used = next_cache_access();
+    }
+
+    /// マッピング解除後の後処理。隔離したデータは書き戻さず、解除も妨げない。
+    /// その他の書き戻しエラーは呼び出し元に返し、通常の同期では検査を省かない。
     pub(crate) fn flush_unmapped_range(&self, offset: u64, length: u64) -> Result<(), u64> {
         let result = self.flush_range(offset, length);
         let unavailable = match &self.source {
             VmObjectSource::Provider { _io_lock, .. } => _io_lock.is_unavailable(),
             VmObjectSource::Memory(_) => false,
         };
-        match result {
-            Err(error)
-                if unavailable
-                    && mnu_abi::status::Error::from_raw(error)
-                        == Some(mnu_abi::status::Error::BackingFailure) =>
-            {
-                Ok(())
-            }
-            result => result,
+        if unavailable
+            && result
+                .as_ref()
+                .is_err_and(|error| Error::from_raw(*error) == Some(Error::BackingFailure))
+        {
+            return Ok(());
         }
+        result
     }
 
     pub fn flush(&self) -> Result<(), u64> {
@@ -890,8 +916,7 @@ fn next_cache_access() -> u64 {
     PAGE_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The key and held gate are inseparable: a delayed reply cannot publish to
-/// an arbitrary backing or outlive the I/O exclusion which admitted it.
+/// 識別子と排他を一緒に保持し、遅れた応答が別の共有元や排他解除後の状態を変更するのを防ぐ。
 pub(crate) struct ProviderIoGuard {
     key: ObjectKey,
     _guard: super::object_io::IoGuard,
@@ -919,7 +944,7 @@ pub(crate) fn lock_provider_io(
     })
 }
 
-/// Overlays resident backing bytes without loading a page or making IPC calls.
+/// ページの読み込みや IPC を行わず、常駐中のデータを重ねる。
 pub(crate) fn overlay_provider_range(
     object: &ProviderObject,
     identity: u64,
@@ -1053,16 +1078,10 @@ fn update_cached_range(guard: &ProviderIoGuard, offset: u64, input: &[u8]) {
 
         entry.bytes = Arc::new(bytes);
 
-        if let Some(frame_phys) = entry.frame_phys {
-            if copy_to_frame(
-                frame_phys,
-                page_offset,
-                &input[input_start..input_start + count],
-            )
-            .is_err()
-            {
-                continue;
-            }
+        if entry.frame_phys.is_some_and(|frame| {
+            copy_to_frame(frame, page_offset, &input[input_start..input_start + count]).is_err()
+        }) {
+            continue;
         }
 
         entry.valid_len = core::cmp::max(entry.valid_len, page_offset + count);
@@ -1126,16 +1145,14 @@ fn read_lower_until(source: &VmObjectSource, offset: u64, output: &mut [u8]) -> 
                 };
             }
 
-            Ok(read) if read <= request_len => {
-                bytes_read += read;
-                if read < request_len {
-                    return LowerReadOutcome {
-                        bytes_read,
-                        eof: true,
-                        error: None,
-                    };
-                }
+            Ok(read) if read < request_len => {
+                return LowerReadOutcome {
+                    bytes_read: bytes_read + read,
+                    eof: true,
+                    error: None,
+                };
             }
+            Ok(read) if read == request_len => bytes_read += read,
 
             Ok(_) => {
                 return LowerReadOutcome {
@@ -1198,8 +1215,7 @@ fn cache_or_snapshot_page(
     };
 
     if cache_mutation_epoch(key.object) != expected_epoch {
-        // This is not a capacity bypass: the lower bytes may predate a write
-        // or invalidation. The loader must retry, not return those bytes.
+        // 読み込んだ内容が変更や無効化より古い可能性がある。容量不足と区別し、読み込みから再試行する。
         return Err(Error::NotReady.into_raw());
     }
 
@@ -1261,7 +1277,7 @@ fn retain_cache_gate(object: ObjectKey) -> Result<super::object_io::IoLock, u64>
         .ok_or(mnu_abi::status::Error::BackingFailure.into_raw())
 }
 
-/// Caller serializes admission with extent reservation through PAGE_CACHE.
+/// 呼び出し元はキャッシュのロックでサイズ変更の予約と受け入れ検査を直列化する。
 fn ensure_unreserved(object: ObjectKey) -> Result<(), u64> {
     if let Some(gate) = PROVIDER_IO.lock().existing(&object) {
         if gate.is_unavailable() {
@@ -1279,8 +1295,7 @@ fn with_cache_generation_native<T>(
     generation: u64,
     install: impl FnOnce() -> Result<T, mnu_abi::status::Error>,
 ) -> Result<T, mnu_abi::status::Error> {
-    // The mapping/process lock is held by the final installer. Taking the
-    // cache lock here excludes mutation until its PTE has been published.
+    // 配置側はマッピングのロックを保持している。ここではページ表への反映までキャッシュの変更を防ぐ。
     let _cache = PAGE_CACHE.lock();
     if gate.is_unavailable() {
         return Err(mnu_abi::status::Error::BackingFailure);
@@ -1295,4 +1310,27 @@ fn bump_cache_mutation_epoch(object: ObjectKey) {
     if let Some(gate) = PROVIDER_IO.lock().existing(&object) {
         gate.advance_generation();
     }
+}
+
+fn read_provider(object: &VmObject, offset: u64, output: &mut [u8]) -> Result<usize, u64> {
+    let mut copied = 0usize;
+
+    while copied < output.len() {
+        let current = offset
+            .checked_add(copied as u64)
+            .ok_or(Error::LimitExceeded.into_raw())?;
+
+        // 後続ページの取得に失敗しても読み取り済みの長さを返す。
+        let result = object.read_page_into(current, &mut output[copied..]);
+        if copied != 0 && result.is_err() {
+            break;
+        }
+        let (count, last) = result?;
+        copied += count;
+        if last {
+            break;
+        }
+    }
+
+    Ok(copied)
 }

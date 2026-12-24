@@ -1,7 +1,6 @@
-//! Physical root lifetime only, not permission to access or edit page tables.
-//! Acquiring pins requires the caller's mapping/ownership lock. A pin does not
-//! replace mapping exclusion and must never justify retaining raw PTE pointers
-//! across concurrent unmap, protection changes or address-space publication.
+//! 物理ルートの寿命だけを保証する。ページ表へのアクセスや編集には別途排他制御が必要。
+//! 保持の開始にはマッピングの所有ロックが必要で、解除、権限変更、アドレス空間の公開をまたいで
+//! エントリーへの生ポインターを保持してはならない。
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -17,10 +16,11 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        if self.retired.load(Ordering::Acquire) {
-            if let Err(error) = super::paging::destroy_user_page_table_unpinned(self.table) {
-                crate::warn!("Failed to release retired VM root: {:?}", error);
-            }
+        if !self.retired.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(error) = super::paging::destroy_user_page_table_unpinned(self.table) {
+            crate::warn!("Failed to release retired VM root: {:?}", error);
         }
     }
 }
@@ -30,8 +30,7 @@ pub(crate) struct Pin {
     _state: Arc<State>,
 }
 
-/// The caller proves that the table is still owned and cannot be retired
-/// during acquisition. Failed allocation never assumes physical ownership.
+/// 取得中にテーブルが回収されないことは呼び出し元が保証する。確保失敗時に所有権は移らない。
 pub(crate) fn pin_with(
     table: u64,
     allocate: impl FnOnce(State) -> Result<Arc<State>, ()>,
@@ -46,8 +45,7 @@ pub(crate) fn pin_with(
         .find(|(key, _)| *key == table)
         .and_then(|(_, root)| root.upgrade())
     {
-        // A rejected acquisition may hold the final retired reference too.
-        // Its physical cleanup must not run under the registry lock.
+        // 取得を拒否した場合も最後の参照になりうる。物理テーブルの解放は登録表のロック外で行う。
         drop(roots);
         return if state.retired.load(Ordering::Acquire) {
             Err(())
@@ -64,9 +62,8 @@ pub(crate) fn pin_with(
     Ok(Pin { _state: state })
 }
 
-/// Transfer the owner's destruction obligation to the final pin, if any.
-/// An absent registration leaves destruction with the original caller. Drop
-/// the upgraded reference outside ROOTS: final release can run native cleanup.
+/// 保持中の参照があれば最後の参照に破棄を任せ、未登録なら呼び出し元が破棄する。
+/// 最後の解放では後処理が走るため、登録表のロック外で参照を手放す。
 pub(crate) fn retire(table: u64) -> bool {
     let state = {
         let roots = ROOTS.lock();

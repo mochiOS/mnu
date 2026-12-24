@@ -16,8 +16,8 @@ pub struct ResourceLimits {
     pub max_threads: usize,
     pub max_ipc_queue: usize,
     pub max_ipc_bytes: usize,
-    /// Maximum extent of each native RAM object created by this process.
-    /// Mapping admission and resident accounting are independent mechanisms.
+    /// プロセスが作成できる RAM オブジェクト一つあたりの最大ページ数。
+    /// マッピングの許可と常駐量の集計は別に行う。
     pub max_memory_object_pages: usize,
     pub max_mmio_ranges: usize,
     pub max_irq_binds: usize,
@@ -58,7 +58,7 @@ pub struct MemoryRegion {
     access_ranges: alloc::vec::Vec<MemoryAccessRange>,
     options: u64,
     backing: MemoryBacking,
-    // Sorted and unique, including after clone, slice and range removal.
+    // 複製や分割、範囲の削除後も昇順で重複させない。
     dirty_pages: alloc::vec::Vec<u64>,
 }
 
@@ -69,11 +69,35 @@ struct MemoryAccessRange {
     access: u64,
 }
 
-/// Prepared under the same VM exclusion as its eventual publication.
+impl MemoryAccessRange {
+    fn merge_adjacent(next: &mut Self, previous: &mut Self) -> bool {
+        if previous.end != next.start || previous.access != next.access {
+            return false;
+        }
+        previous.end = next.end;
+        true
+    }
+
+    fn retain_outside(self, start: u64, end: u64, ranges: &mut Vec<Self>) {
+        if self.end <= start || self.start >= end {
+            ranges.push(self);
+            return;
+        }
+
+        if self.start < start {
+            ranges.push(Self { end: start, ..self });
+        }
+        if self.end > end {
+            ranges.push(Self { start: end, ..self });
+        }
+    }
+}
+
+/// 準備から反映まで同じ仮想メモリの排他制御下で扱う。
 pub(crate) struct PreparedAccess(Vec<MemoryAccessRange>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Generic VM metadata planning failures; syscall status conversion is separate.
+/// 仮想メモリの変更計画で生じるエラー。システムコールの戻り値には呼び出し側で変換する。
 pub enum MemoryRangeError {
     InvalidRange,
     Allocation,
@@ -164,7 +188,7 @@ impl MmioMapping {
 }
 
 impl MemoryRegion {
-    /// Copy exact VM metadata without changing backing authority or offsets.
+    /// 共有元への権限とオフセットを保ったまま管理情報を複製する。
     pub(crate) fn try_clone(&self) -> core::result::Result<Self, mnu_abi::status::Error> {
         fn copied<T: Copy>(source: &[T]) -> core::result::Result<Vec<T>, mnu_abi::status::Error> {
             let mut result = Vec::new();
@@ -253,8 +277,7 @@ impl MemoryRegion {
         &self.backing
     }
 
-    /// Read-only RAM backing observation for an address in this retained
-    /// region. Caller holds VM exclusion; no fault or provider I/O occurs.
+    /// 仮想メモリのロック中に RAM の常駐状態を照会する。ページ例外や入出力を発生させない。
     pub(crate) fn backing_page_is_resident(
         &self,
         address: u64,
@@ -279,8 +302,8 @@ impl MemoryRegion {
         &mut self.backing
     }
 
-    /// Retains an aligned subrange without losing its backing authority,
-    /// object offset, dirty-page indices, or access overrides.
+    /// ページ境界で区切った部分領域に、共有元の権限とオフセット、
+    /// 変更済みページの位置、区間ごとの権限を引き継ぐ。
     fn slice(&self, start: u64, end: u64) -> core::result::Result<Self, MemoryRangeError> {
         use MemoryRangeError::{Allocation, InvalidRange};
         if start < self.start || end > self.end().ok_or(InvalidRange)? || start >= end {
@@ -288,8 +311,7 @@ impl MemoryRegion {
         }
         let delta = start.checked_sub(self.start).ok_or(InvalidRange)?;
         let len = end - start;
-        // This is a preflight operation for VM edits. Never invoke infallible
-        // Vec cloning here: memory pressure must leave the original mapping live.
+        // 変更前の準備では確保失敗を呼び出し元に返し、元のマッピングを維持する。
         let backing = match &self.backing {
             MemoryBacking::File { object, offset } => MemoryBacking::File {
                 object: Arc::clone(object),
@@ -312,27 +334,27 @@ impl MemoryRegion {
             }
         };
         let mut access_ranges = Vec::new();
-        for range in &self.access_ranges {
-            let low = range.start.max(start);
-            let high = range.end.min(end);
-            if low < high {
-                access_ranges.try_reserve(1).map_err(|_| Allocation)?;
-                access_ranges.push(MemoryAccessRange {
-                    start: low,
-                    end: high,
-                    access: range.access,
-                });
-            }
+        let overlaps = self.access_ranges.iter().filter(|range| {
+            range.start.max(start) < range.end.min(end)
+        });
+        for range in overlaps {
+            access_ranges.try_reserve(1).map_err(|_| Allocation)?;
+            access_ranges.push(MemoryAccessRange {
+                start: range.start.max(start),
+                end: range.end.min(end),
+                access: range.access,
+            });
         }
+
         let first_page = delta / 4096;
         let last_page = first_page.checked_add(len / 4096).ok_or(InvalidRange)?;
         let mut dirty_pages = Vec::new();
-        for &page in &self.dirty_pages {
-            if first_page <= page && page < last_page {
-                dirty_pages.try_reserve(1).map_err(|_| Allocation)?;
-                dirty_pages.push(page - first_page);
-            }
+        let span = first_page..last_page;
+        for &page in self.dirty_pages.iter().filter(|page| span.contains(*page)) {
+            dirty_pages.try_reserve(1).map_err(|_| Allocation)?;
+            dirty_pages.push(page - first_page);
         }
+
         Ok(Self {
             start,
             len,
@@ -346,7 +368,7 @@ impl MemoryRegion {
     }
 
     pub fn mark_dirty_page(&mut self, page_index: u64) {
-        // Sequential first writes must not rescan every preceding dirty page.
+        // 連続した初回書き込みで、変更済みページを毎回先頭から走査しない。
         if self
             .dirty_pages
             .last()
@@ -372,8 +394,8 @@ impl MemoryRegion {
         &self.dirty_pages
     }
 
-    /// Bound anonymous read-ahead to a single permission span and leaf table.
-    /// Writable regions still need a write fault to record the first store.
+    /// 匿名ページの先読みは同じ権限の区間と末端テーブルの範囲内に限る。
+    /// 書き込み可能でも初回の変更を記録するため、書き込み例外を残す。
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn private_read_window(&self, page: u64) -> u64 {
         let Some((access, end)) = self.access_span(page) else {
@@ -390,8 +412,8 @@ impl MemoryRegion {
         ((end - page) / 4096).min(512 - (page / 4096) % 512).min(window)
     }
 
-    /// Keep isolated writes sparse. After two adjacent writable pages, allow
-    /// a bounded run within this exact protection interval and L1 table.
+    /// 単発の書き込みでは余分なページを配置しない。連続する二ページへの
+    /// 書き込み後に、同じ権限の区間と末端テーブル内でまとめて配置する。
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn private_write_window(&mut self, page: u64) -> u64 {
         let Some((access, end)) = self.access_span(page) else {
@@ -407,8 +429,8 @@ impl MemoryRegion {
         self.write_window(page, end, 128)
     }
 
-    /// Only prepopulate shared RAM on a sustained write stream. Isolated
-    /// stores and changes in protection stay on the ordinary fault path.
+    /// 共有 RAM は連続書き込み時に限り先行配置する。単発の書き込みや
+    /// 権限の変更は通常のページ例外として処理する。
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn shared_write_window(&mut self, page: u64) -> u64 {
         let Some((access, end)) = self.access_span(page) else {
@@ -434,20 +456,21 @@ impl MemoryRegion {
         if available <= 1 || index < 2 {
             return available.min(1);
         }
-        // Sorted, unique page indices let us check a run by its endpoints.
-        // Ramp up only for sustained streams. Never depend on extra storage
-        // for a speculative run in order to satisfy the faulting write.
+        // ページ番号は昇順で重複しないため両端から連続性を判定できる。
+        // 先行配置用の領域を確保できなくても、例外が起きた一ページは処理する。
         let preceding = self.dirty_pages.partition_point(|&p| p < index);
-        for (prior, window) in [(64, 128), (16, 64), (4, 16), (2, 4)] {
-            if preceding >= prior && self.dirty_pages[preceding - prior] == index - prior as u64 {
-                let count = available.min(window);
-                if self.dirty_pages.try_reserve(count as usize).is_ok() {
-                    return count;
-                }
-                break;
-            }
+        let windows = [(64, 128), (16, 64), (4, 16), (2, 4)];
+        let Some((_, window)) = windows.into_iter().find(|&(prior, _)| {
+            preceding >= prior && self.dirty_pages[preceding - prior] == index - prior as u64
+        }) else {
+            return 1;
+        };
+
+        let count = available.min(window);
+        if self.dirty_pages.try_reserve(count as usize).is_err() {
+            return 1;
         }
-        1
+        count
     }
 
     pub fn is_writable(&self) -> bool {
@@ -475,25 +498,24 @@ impl MemoryRegion {
         };
         let mut address = start;
         while address < end {
-            let Some((access, limit)) = self.access_span(address) else {
+            let writable = self.access_span(address)
+                .filter(|(access, _)| access & mnu_abi::MEMORY_ACCESS_WRITE != 0);
+            let Some((_, limit)) = writable else {
                 return false;
             };
-            if access & mnu_abi::MEMORY_ACCESS_WRITE == 0 {
-                return false;
-            }
             address = limit.min(end);
         }
         true
     }
 
-    /// Exclusive end of the current readable protection interval. A lazy
-    /// reservation requires no resident PTE, but PROT_NONE remains a hole.
+    /// 読み取り可能な区間の終端を返す。遅延配置でも常駐は不要だが、
+    /// アクセスを禁止した区間は読み取り可能な範囲から除く。
     pub(crate) fn readable_until(&self, address: u64) -> Option<u64> {
         let (access, end) = self.access_span(address)?;
         (access != 0).then_some(end)
     }
 
-    /// Prepare every allocation before a PTE edit. Failure leaves metadata intact.
+    /// ページ表の変更前に領域を確保し、失敗時は管理情報を変更しない。
     pub(crate) fn prepare_access(
         &self,
         start: u64,
@@ -518,42 +540,15 @@ impl MemoryRegion {
             .try_reserve_exact(capacity)
             .map_err(|_| Error::ResourceUnavailable)?;
         for &range in &self.access_ranges {
-            if range.end <= start || range.start >= end {
-                ranges.push(range);
-                continue;
-            }
-            if range.start < start {
-                ranges.push(MemoryAccessRange {
-                    end: start,
-                    ..range
-                });
-            }
-            if range.end > end {
-                ranges.push(MemoryAccessRange {
-                    start: end,
-                    ..range
-                });
-            }
+            range.retain_outside(start, end, &mut ranges);
         }
+
         if access != self.access {
             ranges.push(MemoryAccessRange { start, end, access });
         }
         ranges.sort_unstable_by_key(|range| range.start);
-        // Compact in place: publication must never allocate after PTE mutation.
-        let mut used = 0;
-        for index in 0..ranges.len() {
-            let range = ranges[index];
-            if used != 0
-                && ranges[used - 1].end == range.start
-                && ranges[used - 1].access == range.access
-            {
-                ranges[used - 1].end = range.end;
-            } else {
-                ranges[used] = range;
-                used += 1;
-            }
-        }
-        ranges.truncate(used);
+        // ページ表の変更後に確保が発生しないよう、同じ配列内で結合する。
+        ranges.dedup_by(MemoryAccessRange::merge_adjacent);
         Ok(PreparedAccess(ranges))
     }
 
@@ -569,8 +564,7 @@ impl MemoryRegion {
         if !self.contains(address) {
             return None;
         }
-        // prepare_access/slice keep non-overlapping overrides sorted. Binary
-        // search bounds lookup work even for a heavily fragmented region.
+        // 重ならない権限区間を昇順に保ち、細かく分割されても二分探索で検索できるようにする。
         let index = self
             .access_ranges
             .partition_point(|range| range.end <= address);
@@ -606,8 +600,7 @@ impl MemoryBacking {
     }
 }
 
-/// Stable native process lifecycle object retained by `ProcessHandle`s after
-/// execution resources leave the process table.
+/// 実行資源の回収後もプロセスハンドルが保持する状態。
 #[derive(Debug)]
 pub struct ProcessObject {
     id: ProcessId,
@@ -621,8 +614,7 @@ pub struct ProcessObject {
 }
 
 impl ProcessObject {
-    // Internal admission barrier, not a published lifecycle state. Waiters
-    // continue to observe RUNNING until every execution context is stopped.
+    // 内部の受付停止を表す。全スレッドが停止するまで待機側には実行中として見せる。
     const STOPPING: u8 = 3;
 
     fn new(id: ProcessId) -> Self {
@@ -646,7 +638,7 @@ impl ProcessObject {
         self.id
     }
 
-    /// Cumulative execution ticks, including threads which have been reclaimed.
+    /// 回収済みスレッドを含む累積実行時間をティック単位で返す。
     pub fn cpu_ticks(&self) -> u64 {
         self.user_cpu_ticks()
             .saturating_add(self.kernel_cpu_ticks())
@@ -679,8 +671,8 @@ impl ProcessObject {
         self.state.load(Ordering::Acquire) == mnu_abi::PROCESS_STATE_RUNNING as u8
     }
 
-    /// Elect one termination owner without allocating or publishing exit early.
-    /// Thread admission checks the same state under the thread queue lock.
+    /// 終了状態を公開する前に、終了処理の担当を一つだけ選ぶ。
+    /// スレッドの追加時もキューのロック中に同じ状態を確認する。
     pub(crate) fn begin_termination(&self) -> bool {
         self.state
             .compare_exchange(
@@ -704,15 +696,13 @@ impl ProcessObject {
         &self.authority_activity
     }
 
-    /// Image transitions serialize preparation and commit for this process.
-    /// Reserve no value on failure: exhaustion must be detected before any
-    /// irreversible change to the live image, never wrapped or saturated.
+    /// イメージ切り替え中は準備と確定を直列化する。世代番号を使い切った場合は、
+    /// 元に戻せない変更の前に失敗させる。循環や最大値での再利用は行わない。
     pub(crate) fn next_image_revision(&self) -> Option<u64> {
         self.image_revision().checked_add(1)
     }
 
-    /// Called only after a new image and its opaque context are committed,
-    /// while the process's image-transition guard still excludes replacement.
+    /// 新しいイメージとコンテキストの確定後、置換の排他を解除する前に呼ぶ。
     pub(crate) fn commit_image_revision(&self, revision: u64) {
         self.image_revision.store(revision, Ordering::Release);
     }
@@ -749,7 +739,7 @@ pub struct PendingExecSecurity {
     pub identity: ApplicationIdentity,
     pub kind: PendingExecKind,
     pub execution_class: mnu_abi::exec::ExecutionClass,
-    /// Native process authority generation captured at publication.
+    /// 公開時のプロセス権限の世代。
     pub authority_revision: u64,
 }
 
@@ -821,7 +811,7 @@ pub struct Process {
     object: Arc<ProcessObject>,
     /// 検証済みinstall metadataから導出されたapplication identity。
     application_identity: Option<ApplicationIdentity>,
-    /// Measurement of the original loaded bytes, not of mutable runtime pages.
+    /// 読み込み時のイメージから測定した値。実行中のページ変更は反映しない。
     image_digest: Option<[u8; 32]>,
     pending_exec_security: Option<PendingExecSecurity>,
     exec_authority_revision: u64,
@@ -838,14 +828,14 @@ pub struct Process {
     /// ユーザープロセスが自分で capability を増やせると sandbox を回避できるため、
     /// 変更は信頼済みの起動経路からのみ行う。
     capabilities: CapabilitySet,
-    /// object-scoped kernel authority
+    /// オブジェクトに限定したカーネル権限
     kernel_authorities: KernelAuthoritySet,
     /// ページテーブルのアドレス（メモリ空間）。Noneの場合はカーネル空間を共有。
     page_table: Option<u64>,
     /// page_table をこの Process が所有しているかどうか
     page_table_owned: bool,
     pending_image_root: Option<Arc<crate::mem::detached_roots::Root>>,
-    /// Next native VM placement hint; neither a reservation nor memory usage.
+    /// 次の仮想メモリ配置の候補。予約や使用量には含めない。
     mapping_cursor: u64,
     /// DMA 専用仮想アドレス領域の開始
     dma_start: u64,
@@ -865,11 +855,11 @@ pub struct Process {
     foreground: bool,
     /// 終了コード（生存中はNone）
     exit_code: Option<u64>,
-    /// Process-local references to kernel mechanism objects.
+    /// プロセス内だけで有効なカーネルオブジェクトの参照。
     object_handles: alloc::boxed::Box<ObjectHandleTable>,
-    /// Opaque inherited-handle names supplied by the trusted launch path.
+    /// 信頼済みの起動経路から受け取る継承ハンドル名。カーネルは解釈しない。
     launch_context: alloc::boxed::Box<LaunchContext>,
-    /// Native anonymous and object-backed virtual-memory regions.
+    /// 匿名領域とオブジェクトを参照する仮想メモリ領域。
     memory_regions: alloc::vec::Vec<MemoryRegion>,
     /// 借用 MMIO マッピング
     mmio_mappings: Vec<MmioMapping>,
@@ -882,7 +872,7 @@ pub struct Process {
 impl Process {
     /// 新しいプロセスを作成
     ///
-    /// # Arguments
+    /// # 引数
     /// * `name` - プロセス名
     /// * `privilege` - 権限レベル
     /// * `priority` - プロセスの優先度
@@ -978,7 +968,7 @@ impl Process {
         &mut self,
         mut authorization: PendingExecSecurity,
     ) -> core::result::Result<(), mnu_abi::status::Error> {
-        // Exhaustion never wraps back to a previously approved generation.
+        // 世代番号を使い切っても過去に認可した世代に戻さない。
         if self.exec_authority_revision == u64::MAX {
             return Err(mnu_abi::status::Error::LimitExceeded);
         }
@@ -987,10 +977,8 @@ impl Process {
         Ok(())
     }
 
-    /// A replacement may attenuate current authority, never restore a grant
-    /// revoked since its authorization. Caller holds the process-table borrow.
-    /// Explicit installation additionally requires the same measured image
-    /// revision and can install ordinary grants only at the image commit.
+    /// プロセス表のロック中に権限を縮小できるが、認可後に失効した権限は復元しない。
+    /// 明示的な付与には測定時と同じイメージ世代が必要で、通常の権限はイメージ確定時だけ設定する。
     pub(crate) fn permits_image_authorization(&self, authorization: &PendingExecSecurity) -> bool {
         authorization.authority_revision == self.exec_authority_revision
             && self.exec_authority_revision != u64::MAX
@@ -1010,8 +998,8 @@ impl Process {
             }
     }
 
-    /// Current-domain creation cannot restore authority revoked after capture
-    /// or authorization. Its identity and measurement come from this process.
+    /// 現在のドメインからの生成では取得・認可後に失効した権限を復元しない。
+    /// 識別情報と測定値はこのプロセスから引き継ぐ。
     pub(crate) fn permits_inherited_spawn_authorization(
         &self,
         authorization: &PendingExecSecurity,
@@ -1041,8 +1029,7 @@ impl Process {
         {
             return None;
         }
-        // Consume a matching one-shot even when it has become invalid. A
-        // later capability grant must not resurrect an already rejected permit.
+        // 一致した一回限りの許可は無効でも消費し、後の権限付与で復活させない。
         let authorization = self.pending_exec_security.take()?;
         if authorization.authority_revision != self.exec_authority_revision
             || self.exec_authority_revision == u64::MAX
@@ -1093,8 +1080,8 @@ impl Process {
         self.kernel_authorities = authorities;
     }
 
-    /// Every mutable authority access invalidates outstanding permits, even
-    /// when the operation later restores the same set or fails without change.
+    /// 権限を変更できる参照を渡した時点で既存の許可を無効化する。
+    /// 後で元に戻した場合や変更せず失敗した場合も含む。
     fn advance_exec_authority_revision(&mut self) {
         self.exec_authority_revision = self.exec_authority_revision.saturating_add(1);
         self.pending_exec_security = None;
@@ -1138,8 +1125,7 @@ impl Process {
         self.exit_code
     }
 
-    /// Publish the terminal state once, while holding the process table lock.
-    /// Retained lifecycle handles must never observe a replacement exit code.
+    /// 終了状態はプロセス表のロック中に一度だけ公開し、保持中のハンドルから見える終了コードを固定する。
     pub fn mark_exited(&mut self, exit_code: u64) -> bool {
         if self.exit_code.is_some() {
             return false;
@@ -1221,8 +1207,7 @@ impl Process {
         self.stack_top
     }
 
-    /// Tracked virtual extents for native process inspection, not physical RSS.
-    /// A placement hint never reserves or accounts its intervening address gap.
+    /// プロセス照会では管理中の仮想領域の大きさを返す。物理常駐量や配置候補までの隙間は含めない。
     pub fn mapped_memory_bytes(&self) -> u64 {
         let stack = self.stack_top.saturating_sub(self.stack_bottom);
         let mapped_memory = self
@@ -1246,7 +1231,7 @@ impl Process {
         &self.exe_path
     }
 
-    /// Publish an already owned image identity without allocating during commit.
+    /// 所有済みのイメージ識別情報を確定時に追加確保せず公開する。
     pub fn set_exe_path(&mut self, path: String) {
         self.exe_path = path;
     }
@@ -1316,8 +1301,7 @@ impl Process {
         Some(self.memory_regions.remove(idx))
     }
 
-    /// Removes every intersection and keeps the surviving pieces. Build the
-    /// replacement before changing state so an invalid slice changes nothing.
+    /// 重なる範囲を取り除き、残る部分を保持する。分割失敗時は変更せずに戻る。
     pub fn remove_memory_range(
         &mut self,
         start: u64,
@@ -1328,8 +1312,7 @@ impl Process {
         Ok(removed)
     }
 
-    /// Prepare both surviving metadata and writeback references before editing
-    /// PTEs. The caller commits retained metadata only after VM revocation.
+    /// ページ表の編集前に残す管理情報と書き戻し先を準備する。マッピングの解除後に呼び出し元が反映する。
     pub(crate) fn prepare_remove_memory_range(
         &self,
         start: u64,
@@ -1348,23 +1331,35 @@ impl Process {
             .try_reserve(self.memory_regions.len())
             .map_err(|_| Allocation)?;
         for region in &self.memory_regions {
-            use super::memory_range::{cut, Range};
-            let pieces = cut(
-                Range {
-                    start: region.start,
-                    end: region.end().ok_or(InvalidRange)?,
-                },
-                Range { start, end },
-            )
-            .ok_or(InvalidRange)?;
-            if let Some(range) = pieces.removed {
-                removed.push(region.slice(range.start, range.end)?);
-            }
-            for range in [pieces.before, pieces.after].into_iter().flatten() {
-                retained.push(region.slice(range.start, range.end)?);
-            }
+            Self::split_region(region, start, end, &mut retained, &mut removed)?;
         }
         Ok((retained, removed))
+    }
+
+    fn split_region(
+        region: &MemoryRegion,
+        start: u64,
+        end: u64,
+        retained: &mut Vec<MemoryRegion>,
+        removed: &mut Vec<MemoryRegion>,
+    ) -> core::result::Result<(), MemoryRangeError> {
+        use MemoryRangeError::InvalidRange;
+        use super::memory_range::{cut, Range};
+        let pieces = cut(
+            Range {
+                start: region.start,
+                end: region.end().ok_or(InvalidRange)?,
+            },
+            Range { start, end },
+        )
+        .ok_or(InvalidRange)?;
+        if let Some(range) = pieces.removed {
+            removed.push(region.slice(range.start, range.end)?);
+        }
+        for range in [pieces.before, pieces.after].into_iter().flatten() {
+            retained.push(region.slice(range.start, range.end)?);
+        }
+        Ok(())
     }
 
     pub fn has_kernel_authority(&self, authority: &KernelAuthority) -> bool {
@@ -1534,8 +1529,7 @@ impl Process {
         &mut self.launch_context
     }
 
-    /// Drops object handles which were not explicitly selected for the next
-    /// process image. Launch-context keys remain opaque to the kernel.
+    /// 次のイメージへ明示的に継承しないハンドルを閉じる。起動コンテキストのキーは解釈しない。
     pub fn retain_launch_context_handles_for_exec(&mut self) {
         let launch_context = &self.launch_context;
         self.object_handles
@@ -1598,7 +1592,7 @@ impl ProcessTable {
 
     /// プロセスを追加
     ///
-    /// # Returns
+    /// # 戻り値
     /// 成功時はプロセスIDを返す。テーブルが満杯の場合はNone
     pub fn add(&mut self, mut process: Process) -> Option<ProcessId> {
         if self.count >= Self::MAX_PROCESSES {
@@ -1607,19 +1601,14 @@ impl ProcessTable {
 
         let id = process.id();
 
-        // 空きスロットを探す
-        for slot in &mut self.processes {
-            if slot.is_none() {
-                if let Some(root) = process.pending_image_root.take() {
-                    root.publish();
-                }
-                *slot = Some(process);
-                self.count += 1;
-                return Some(id);
-            }
+        let slot = self.processes.iter_mut().find(|slot| slot.is_none())?;
+        if let Some(root) = process.pending_image_root.take() {
+            root.publish();
         }
 
-        None
+        *slot = Some(process);
+        self.count += 1;
+        Some(id)
     }
 
     /// プロセスIDでプロセスを取得
@@ -1638,18 +1627,14 @@ impl ProcessTable {
 
     /// プロセスを削除
     ///
-    /// # Returns
+    /// # 戻り値
     /// 削除されたプロセスを返す。存在しない場合はNone
     pub fn remove(&mut self, id: ProcessId) -> Option<Process> {
-        for slot in &mut self.processes {
-            if let Some(ref process) = slot {
-                if process.id() == id {
-                    self.count -= 1;
-                    return slot.take();
-                }
-            }
-        }
-        None
+        let slot = self.processes.iter_mut().find(|slot| {
+            slot.as_ref().is_some_and(|process| process.id() == id)
+        })?;
+        self.count -= 1;
+        slot.take()
     }
 
     /// すべてのプロセスを反復処理
@@ -1664,8 +1649,7 @@ impl ProcessTable {
 
     /// 名前でプロセスを検索
     pub fn find_by_name(&self, name: &str) -> Option<&Process> {
-        // Labels are opaque caller-supplied metadata, not executable paths,
-        // file extensions, aliases, or a userspace service naming convention.
+        // 呼び出し元が付けた名前をそのまま比較し、パスや別名として解釈しない。
         self.processes
             .iter()
             .filter_map(|s| s.as_ref())
@@ -1673,16 +1657,11 @@ impl ProcessTable {
     }
 
     fn take_exited(&mut self, id: ProcessId) -> Option<Process> {
-        for slot in &mut self.processes {
-            let should_reclaim = slot.as_ref().is_some_and(|process| {
-                process.id() == id && process.state() == ProcessState::Zombie
-            });
-            if should_reclaim {
-                self.count = self.count.saturating_sub(1);
-                return slot.take();
-            }
-        }
-        None
+        let slot = self.processes.iter_mut().find(|slot| {
+            matches!(slot.as_ref(), Some(process) if process.id() == id && process.state() == ProcessState::Zombie)
+        })?;
+        self.count = self.count.saturating_sub(1);
+        slot.take()
     }
 
     /// 現在のプロセス数を取得
@@ -1711,7 +1690,7 @@ static PROCESS_EXIT_WAITERS: SpinLock<[Option<ProcessExitWaiter>; MAX_PROCESS_EX
 static DEFERRED_PROCESS_RECLAIMS: SpinLock<[Option<ProcessId>; ProcessTable::MAX_PROCESSES]> =
     SpinLock::new([None; ProcessTable::MAX_PROCESSES]);
 
-// Update the empty-queue hint only while holding DEFERRED_PROCESS_RECLAIMS.
+// 回収待ちの有無は回収キューのロック中にだけ更新する。
 static RECLAIM_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn defer_process_reclaim(process: ProcessId) {
@@ -1741,12 +1720,13 @@ pub fn register_process_exit_waiter(thread: super::ThreadId, process: ProcessId)
         .flatten()
         .find(|waiter| waiter.thread == thread)
     {
-        if !waiter.processes.contains(&process) {
-            if waiter.processes.try_reserve(1).is_err() {
-                return false;
-            }
-            waiter.processes.push(process);
+        if waiter.processes.contains(&process) {
+            return true;
         }
+        if waiter.processes.try_reserve(1).is_err() {
+            return false;
+        }
+        waiter.processes.push(process);
         return true;
     }
     let Some(slot) = waiters.iter_mut().find(|slot| slot.is_none()) else {
@@ -1761,8 +1741,7 @@ pub fn register_process_exit_waiter(thread: super::ThreadId, process: ProcessId)
     true
 }
 
-// A wait-many operation owns one subscription per thread. Build the entire
-// list before publication so allocation failure never leaves a partial wait.
+// 複数の終了待ちはスレッドごとにまとめて登録する。途中で確保に失敗しても一部だけ登録されないようにする。
 pub(crate) fn register_process_exit_waiters(
     thread: super::ThreadId,
     count: usize,
@@ -1773,13 +1752,15 @@ pub(crate) fn register_process_exit_waiters(
         return false;
     }
     for process in targets {
-        if !processes.contains(&process) {
-            if processes.len() == count {
-                return false;
-            }
-            processes.push(process);
+        if processes.contains(&process) {
+            continue;
         }
+        if processes.len() == count {
+            return false;
+        }
+        processes.push(process);
     }
+
     if processes.is_empty() {
         return false;
     }
@@ -1807,38 +1788,33 @@ pub fn remove_process_exit_waiters(thread: super::ThreadId) {
 pub fn remove_process_exit_waiter(thread: super::ThreadId, process: ProcessId) {
     let mut waiters = PROCESS_EXIT_WAITERS.lock();
     for slot in waiters.iter_mut() {
-        if let Some(waiter) = slot {
-            if waiter.thread != thread {
-                continue;
-            }
-            waiter.processes.retain(|candidate| *candidate != process);
-            if waiter.processes.is_empty() {
-                *slot = None;
-            }
+        let Some(waiter) = slot.as_mut().filter(|waiter| waiter.thread == thread) else {
+            continue;
+        };
+
+        waiter.processes.retain(|candidate| *candidate != process);
+        if waiter.processes.is_empty() {
+            *slot = None;
         }
     }
 }
 
 fn wake_process_exit_waiters(process: ProcessId) {
     let mut wake = [None; MAX_PROCESS_EXIT_WAITERS];
-    let mut count = 0usize;
-    {
-        let mut waiters = PROCESS_EXIT_WAITERS.lock();
-        for slot in waiters.iter_mut() {
-            if slot
-                .as_ref()
-                .is_some_and(|waiter| waiter.processes.contains(&process))
-            {
-                if count < wake.len() {
-                    if let Some(waiter) = slot.as_ref() {
-                        wake[count] = Some(waiter.thread);
-                        count += 1;
-                    }
-                }
-                *slot = None;
-            }
-        }
+    let mut waiters = PROCESS_EXIT_WAITERS.lock();
+    let mut count = 0;
+
+    // 一つの待機枠につき一スレッド。起床処理の前に待機表のロックを外す。
+    for slot in waiters.iter_mut() {
+        let Some(waiter) = slot.as_ref().filter(|waiter| waiter.processes.contains(&process)) else {
+            continue;
+        };
+        wake[count] = Some(waiter.thread);
+        count += 1;
+        *slot = None;
     }
+    drop(waiters);
+
     for thread in wake.into_iter().take(count).flatten() {
         crate::task::wake_registered_waiter(thread);
     }
@@ -1873,8 +1849,8 @@ where
     table.get_mut(id).map(f)
 }
 
-/// Keep a root alive and exclude all VM writers while lending page-edit
-/// authority. The callback cannot retain that authority after releasing PROC.
+/// ページ表の編集権限を貸し出す間はルートを保持し、他の更新を排除する。
+/// プロセス表のロックを外した後は権限を保持できない。
 pub(crate) fn with_process_vm<R>(
     id: ProcessId,
     operation: impl for<'vm> FnOnce(&'vm mut Process, &mut crate::mem::paging::TableEdit<'vm>) -> R,
@@ -1883,14 +1859,13 @@ pub(crate) fn with_process_vm<R>(
     let process = table.get_mut(id)?;
     let root = process.page_table()?;
     let mut exclusion = ();
-    // SAFETY: PROCESS_TABLE is held for this entire callback and owns all
-    // published process roots. The local borrow cannot escape the callback.
+    // 安全性の根拠は、公開済みの全ルートを所有するプロセス表をロックし、
+    // 参照の有効期間をこの呼び出しの中に限定していることにある。
     let mut edit = unsafe { crate::mem::paging::TableEdit::new(root, &mut exclusion) }.ok()?;
     Some(operation(process, &mut edit))
 }
 
-/// Borrow two distinct live processes under one table lock, without exposing
-/// partially committed authority changes to removal or another transfer.
+/// 同じロックで異なる二つのプロセスを参照し、権限の移譲途中に削除や別の移譲が入るのを防ぐ。
 pub(crate) fn with_process_pair_mut<R>(
     source: ProcessId,
     destination: ProcessId,
@@ -1935,11 +1910,10 @@ where
     }
 }
 
-/// Resizes owned RAM backing while excluding user mapping writers and readers.
-/// No names, POSIX descriptors or caller process identities select mappings.
-/// Mapping admission, faults, COW, protection, unmap, usercopy, address waits
-/// and detached-image context validation serialize through PROCESS_TABLE.
-/// Owned target pins retain published and unpublished roots through revocation.
+/// ユーザーマッピングの読み書きを排除して所有する RAM の大きさを変更する。
+/// 対象の選択には名前、ファイル記述子、呼び出し元の識別子を使わない。
+/// 配置、例外、書き込み時の複製、保護、解除、ユーザーコピー、アドレス待機、
+/// 未公開イメージの検査をプロセス表で直列化し、解除まで公開・未公開のルートを保持する。
 pub(crate) fn resize_shared_memory(
     memory: &crate::mem::shared_memory::SharedMemory,
     length: u64,
@@ -1959,8 +1933,7 @@ pub(crate) fn resize_shared_memory(
             end,
             boundary,
         )?;
-        // SAFETY: user mapping exclusion plus the retained table guard
-        // keeps every selected PTE and page-table hierarchy stable.
+        // マッピングの排他制御とテーブルの保持により、操作中の各エントリーと階層は変化しない。
         let native = unsafe { Native::for_targets(&table, &targets) };
         let mut backend = Preserving::new(native, targets.preserved())?;
         transaction::revoke_with(targets.ranges(), &mut backend, || Ok(commit.commit())).map_err(
@@ -1992,7 +1965,7 @@ pub fn mark_process_exited(id: ProcessId, exit_code: u64) -> bool {
         }
         (exit_code != 0 || exception.is_some()).then(|| {
             use mnu_abi::diagnostic::*;
-            let mut record = ExitRecord {
+            ExitRecord {
                 timestamp_ns: crate::syscall::time::monotonic_nanoseconds(),
                 process_id: id.as_u64(),
                 thread_id: current.map(|(tid, _)| tid).unwrap_or(0),
@@ -2007,21 +1980,22 @@ pub fn mark_process_exited(id: ProcessId, exit_code: u64) -> bool {
                 },
                 architecture: 62,
                 ..Default::default()
-            };
-            if let Some(fault) = exception {
-                record.timestamp_ns = fault.timestamp_ns;
-                record.kind = EXIT_KIND_EXCEPTION;
-                record.vector = fault.vector;
-                record.cause = fault.cause;
-                record.error_code = fault.error_code;
-                record.instruction = fault.instruction;
-                record.stack_pointer = fault.stack_pointer;
-                record.address = fault.address;
             }
-            record
         })
     };
-    if let Some(record) = record {
+    if let Some(mut record) = record {
+        use mnu_abi::diagnostic::EXIT_KIND_EXCEPTION;
+
+        if let Some(fault) = exception {
+            record.timestamp_ns = fault.timestamp_ns;
+            record.kind = EXIT_KIND_EXCEPTION;
+            record.vector = fault.vector;
+            record.cause = fault.cause;
+            record.error_code = fault.error_code;
+            record.instruction = fault.instruction;
+            record.stack_pointer = fault.stack_pointer;
+            record.address = fault.address;
+        }
         crate::util::process_diagnostics::publish(record);
     }
     wake_process_exit_waiters(id);
@@ -2051,9 +2025,8 @@ fn destroy_exited_process(process: Process) -> (ProcessId, u64) {
     (pid, exit_code)
 }
 
-/// Reclaims exited execution records from a context which is
-/// not running on the reclaimed process's address space. ProcessHandle state
-/// remains available through its shared `ProcessObject`.
+/// 対象のアドレス空間を使用していない実行環境から終了済みプロセスを回収する。
+/// ハンドルは共有されたプロセスオブジェクトを通じて状態を参照できる。
 pub fn flush_deferred_process_reclaims() {
     if !RECLAIM_PENDING.load(Ordering::Acquire) {
         return;
@@ -2061,7 +2034,7 @@ pub fn flush_deferred_process_reclaims() {
     drain_process_reclaims();
 }
 
-// Keep the batch off the common syscall stack when the queue is empty.
+// 回収待ちがない場合は通常のシステムコール用スタックに一括処理用の配列を置かない。
 #[inline(never)]
 fn drain_process_reclaims() {
     let current = crate::syscall::security::current_process_id();
@@ -2078,17 +2051,14 @@ fn drain_process_reclaims() {
         }
         let mut has_threads = false;
         crate::task::for_each_thread(|thread| {
-            if thread.process_id() == process_id {
-                has_threads = true;
-            }
+            has_threads |= thread.process_id() == process_id;
         });
         if has_threads {
             defer_process_reclaim(process_id);
             continue;
         }
-        // A departing thread leaves the queue before its kernel stack is
-        // detached from this root. Do not lose the destruction obligation in
-        // that window: the paging destructor must reject an attached stack.
+        // 終了スレッドはキューから外れた後もカーネルスタックを保持しうる。
+        // スタックが切り離されるまではルートの破棄を延期する。
         let stack_attached = with_process(process_id, |process| {
             process.page_table_owned()
                 && process
@@ -2100,14 +2070,11 @@ fn drain_process_reclaims() {
             defer_process_reclaim(process_id);
             continue;
         }
-        // Keep failed revocations discoverable in PROCESS_TABLE and retry from
-        // a later reclaim pass. Never destroy a root with live borrowed PTEs.
-        if release_process_borrowed_mappings(process_id).is_err() {
-            if with_process(process_id, |_| ()).is_some() {
-                defer_process_reclaim(process_id);
-            }
+        // 解除に失敗したプロセスを表に残して再試行する。借用中のページを残したままルートを破棄しない。
+        if !revoke_for_reclaim(process_id) {
             continue;
         }
+
         let process = PROCESS_TABLE.lock().take_exited(process_id);
         if let Some(process) = process {
             let _ = destroy_exited_process(process);
@@ -2115,9 +2082,18 @@ fn drain_process_reclaims() {
     }
 }
 
-/// Atomically revoke borrowed PTEs before changing ownership records. Failure
-/// leaves every record and frame owned, allowing exec to fail or exit reclaim
-/// to retry without recycling storage still accessible through remote TLBs.
+fn revoke_for_reclaim(process_id: ProcessId) -> bool {
+    if release_process_borrowed_mappings(process_id).is_ok() {
+        return true;
+    }
+    if with_process(process_id, |_| ()).is_some() {
+        defer_process_reclaim(process_id);
+    }
+    false
+}
+
+/// 所有記録を変更する前に借用ページを一括で解除する。失敗時は記録とフレームを保持し、
+/// 他の CPU の変換キャッシュから参照できる間の再利用を防ぐ。
 pub fn release_process_borrowed_mappings(pid: ProcessId) -> core::result::Result<(), u64> {
     use mnu_abi::status::Error;
     let dma_buffers = with_process_mut(pid, |proc| {
@@ -2150,8 +2126,7 @@ pub fn release_process_borrowed_mappings(pid: ProcessId) -> core::result::Result
                 dma.end().ok_or(Error::InvalidArgument.into_raw())?,
             ));
         }
-        // SAFETY: PROCESS_TABLE excludes hierarchy edits and pins this root.
-        // Borrowed PTEs must be detached, not returned to the RAM frame ledger.
+        // プロセス表のロックで階層を固定する。借用ページは切り離すだけで RAM の管理表には返却しない。
         let mut backend = unsafe { Native::for_process(proc, false) };
         transaction::revoke(ranges, &mut backend).map_err(|error| match error {
             transaction::Error::InvalidRange => Error::InvalidArgument.into_raw(),
