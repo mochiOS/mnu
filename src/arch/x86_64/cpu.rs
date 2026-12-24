@@ -4,7 +4,9 @@
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use spin::Mutex;
+mod rtc;
+use rtc::rtc_entropy_u64;
+pub use rtc::{rtc_utc, RtcDateTime};
 
 static UMIP_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static SMEP_SUPPORTED: AtomicBool = AtomicBool::new(false);
@@ -16,7 +18,6 @@ static CET_SHSTK_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static RDRAND_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static SPEC_CTRL_MASK: AtomicU64 = AtomicU64::new(0);
 static BOOT_ENTROPY: AtomicU64 = AtomicU64::new(0);
-static CMOS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CpuVendor {
@@ -68,8 +69,8 @@ pub fn init() {
 
     unsafe {
         if crate::hypervisor_guest::is_active() {
-            // The hypervisor virtualizes EFER and the syscall/TLS MSRs. It continues to
-            // own speculation-control MSRs and the physical APIC.
+            // ハイパーバイザーは EFER とシステムコール・TLS 用の MSR を仮想化する。
+            // 投機実行制御用の MSR と物理 APIC は引き続きハイパーバイザーが管理する。
             enable_nxe();
             enable_write_protect();
             enable_fpu();
@@ -441,8 +442,7 @@ pub struct SmapSmepGuard {
 }
 
 impl SmapSmepGuard {
-    /// Create a guard that disables SMAP and SMEP if they are currently enabled.
-    /// On drop, the previous state is restored.
+    /// 有効な SMAP と SMEP を一時的に無効にし、ガードの破棄時に元の状態に戻す。
     pub fn new() -> Self {
         unsafe {
             let cr4 = read_cr4();
@@ -452,8 +452,8 @@ impl SmapSmepGuard {
             let smep = (cr4 & CR4_SMEP_BIT) != 0;
             let guarded = cr4 & !(CR4_SMAP_BIT | CR4_SMEP_BIT);
             if guarded != cr4 {
-                // Both protections cover the same guard scope. One CR4 write
-                // preserves that scope without two serializing VM exits.
+                // 両方の保護を同じ範囲で切り替える。CR4 への書き込みを一度にまとめ、
+                // 直列化を伴う VM 離脱が二度発生するのを防ぐ。
                 write_cr4(guarded);
             }
 
@@ -529,146 +529,6 @@ fn aslr_mix64(mut x: u64) -> u64 {
     x ^= x >> 27;
     x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
-}
-
-#[inline]
-fn cmos_read(reg: u8) -> u8 {
-    use x86_64::instructions::port::Port;
-    unsafe {
-        let mut index = Port::<u8>::new(0x70);
-        let mut data = Port::<u8>::new(0x71);
-        index.write(0x80 | reg);
-        data.read()
-    }
-}
-
-#[inline]
-fn bcd_to_bin(v: u8) -> u8 {
-    (v & 0x0f) + ((v >> 4) * 10)
-}
-
-pub use mnu_time_core::UtcDateTime as RtcDateTime;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RawRtcDateTime {
-    second: u8,
-    minute: u8,
-    hour: u8,
-    day: u8,
-    month: u8,
-    year: u8,
-    century: u8,
-    register_b: u8,
-}
-
-fn read_raw_rtc() -> RawRtcDateTime {
-    RawRtcDateTime {
-        second: cmos_read(0x00),
-        minute: cmos_read(0x02),
-        hour: cmos_read(0x04),
-        day: cmos_read(0x07),
-        month: cmos_read(0x08),
-        year: cmos_read(0x09),
-        century: cmos_read(0x32),
-        register_b: cmos_read(0x0b),
-    }
-}
-
-fn wait_for_rtc_update() -> bool {
-    const POLL_LIMIT: usize = 1_000_000;
-    for _ in 0..POLL_LIMIT {
-        if (cmos_read(0x0a) & 0x80) == 0 {
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    false
-}
-
-/// Read a stable UTC date from the platform RTC.
-///
-/// The QEMU machine RTC is configured as UTC by the runner. A changing or
-/// malformed snapshot is rejected by the wall-clock layer.
-pub fn rtc_utc() -> Option<RtcDateTime> {
-    let _guard = CMOS_LOCK.lock();
-    let mut snapshot = None;
-    for _ in 0..4 {
-        if !wait_for_rtc_update() {
-            return None;
-        }
-        let first = read_raw_rtc();
-        if !wait_for_rtc_update() {
-            return None;
-        }
-        let second = read_raw_rtc();
-        if first == second {
-            snapshot = Some(first);
-            break;
-        }
-    }
-    let mut raw = snapshot?;
-    let binary = (raw.register_b & 0x04) != 0;
-    let hour_24 = (raw.register_b & 0x02) != 0;
-    let pm = (raw.hour & 0x80) != 0;
-    raw.hour &= 0x7f;
-    if !binary {
-        raw.second = bcd_to_bin(raw.second);
-        raw.minute = bcd_to_bin(raw.minute);
-        raw.hour = bcd_to_bin(raw.hour);
-        raw.day = bcd_to_bin(raw.day);
-        raw.month = bcd_to_bin(raw.month);
-        raw.year = bcd_to_bin(raw.year);
-        raw.century = bcd_to_bin(raw.century);
-    }
-    if !hour_24 {
-        raw.hour %= 12;
-        if pm {
-            raw.hour = raw.hour.saturating_add(12);
-        }
-    }
-    let year = if (19..=99).contains(&raw.century) {
-        u16::from(raw.century) * 100 + u16::from(raw.year)
-    } else if raw.year >= 70 {
-        1900 + u16::from(raw.year)
-    } else {
-        2000 + u16::from(raw.year)
-    };
-    Some(RtcDateTime {
-        year,
-        month: raw.month,
-        day: raw.day,
-        hour: raw.hour,
-        minute: raw.minute,
-        second: raw.second,
-    })
-}
-
-fn rtc_entropy_u64() -> u64 {
-    let _guard = CMOS_LOCK.lock();
-    while (cmos_read(0x0A) & 0x80) != 0 {
-        core::hint::spin_loop();
-    }
-    let mut sec = cmos_read(0x00);
-    let mut min = cmos_read(0x02);
-    let mut hour = cmos_read(0x04);
-    let mut day = cmos_read(0x07);
-    let mut mon = cmos_read(0x08);
-    let mut year = cmos_read(0x09);
-    let reg_b = cmos_read(0x0B);
-    if (reg_b & 0x04) == 0 {
-        sec = bcd_to_bin(sec);
-        min = bcd_to_bin(min);
-        hour = bcd_to_bin(hour & 0x7f);
-        day = bcd_to_bin(day);
-        mon = bcd_to_bin(mon);
-        year = bcd_to_bin(year);
-    }
-    (sec as u64)
-        | ((min as u64) << 8)
-        | ((hour as u64) << 16)
-        | ((day as u64) << 24)
-        | ((mon as u64) << 32)
-        | ((year as u64) << 40)
 }
 
 /// ASLR 用のブート時エントロピーを返す（同一ブート中は固定、ブート間は変化を期待）。

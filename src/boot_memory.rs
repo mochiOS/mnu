@@ -117,14 +117,13 @@ fn usable_bytes(memory_map: &[MemoryRegion]) -> u64 {
         .fold(0u64, |total, region| total.saturating_add(region.len))
 }
 
-/// Copies boot-owned metadata into the kernel image and reclaims loader pages that are no
-/// longer referenced. The caller must pass the current stack pointer so its UEFI allocation
-/// remains reserved until the kernel switches stacks.
+/// 起動時の管理情報をカーネルにコピーし、参照が残っていないローダーのページを回収する。
+/// スタック切り替えまで UEFI が確保した領域を予約するため、現在のスタックポインターを渡す。
 ///
-/// # Safety
+/// # 安全性
 ///
-/// `source` and every address described by it must remain valid for the duration of this call.
-/// The function must run once on the BSP before another CPU can observe the copied structures.
+/// 呼び出し中は source とそこから参照するすべてのアドレスが有効であること。
+/// 他の CPU がコピー先を参照する前に起動 CPU で一度だけ実行する。
 pub unsafe fn prepare_boot_info(
     source: *const BootInfo,
     kernel_start: u64,
@@ -154,39 +153,25 @@ pub unsafe fn prepare_boot_info(
         .ok_or(BootMemoryError::InvalidKernelRange)?;
     let mut reserved = [EMPTY_RANGE; MAX_RESERVED_RANGES];
     let mut reserved_len = 0usize;
-    push_reserved_range(
-        &mut reserved,
-        &mut reserved_len,
+
+    for range in [
         page_range(kernel_start, kernel_len),
-    )?;
-    push_reserved_range(
-        &mut reserved,
-        &mut reserved_len,
         page_range(source.initfs_addr, source.initfs_size),
-    )?;
-    push_reserved_range(
-        &mut reserved,
-        &mut reserved_len,
         page_range(source.rootfs_addr, source.rootfs_size),
-    )?;
-    push_reserved_range(
-        &mut reserved,
-        &mut reserved_len,
         page_range(source.smp_trampoline_addr, source.smp_trampoline_size),
-    )?;
-    push_reserved_range(
-        &mut reserved,
-        &mut reserved_len,
         boot_stack_range(source_memory_map, stack_pointer)?,
-    )?;
+    ] {
+        push_reserved_range(&mut reserved, &mut reserved_len, range)?;
+    }
 
     if (source.smp_handoff_addr == 0) != (source.smp_handoff_size == 0) {
         return Err(BootMemoryError::InvalidSmpHandoff);
     }
+    if source.smp_handoff_addr != 0 && source.smp_handoff_size as usize != size_of::<SmpHandoff>() {
+        return Err(BootMemoryError::InvalidSmpHandoff);
+    }
+
     if source.smp_handoff_addr != 0 {
-        if source.smp_handoff_size as usize != size_of::<SmpHandoff>() {
-            return Err(BootMemoryError::InvalidSmpHandoff);
-        }
         let source_handoff = (source.smp_handoff_addr as *const SmpHandoff)
             .as_ref()
             .ok_or(BootMemoryError::InvalidSmpHandoff)?;

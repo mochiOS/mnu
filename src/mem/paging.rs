@@ -7,10 +7,14 @@ mod x86_64;
 #[cfg(target_arch = "x86_64")]
 use x86_64::{is_preinstalled_user_mapping, required_kernel_ranges};
 
+mod destroy;
 mod edit;
 mod segment;
 mod protection;
 mod reserved;
+
+pub use destroy::destroy_user_page_table;
+pub(crate) use destroy::destroy_user_page_table_unpinned;
 pub(crate) use edit::TableEdit;
 pub(crate) use protection::PreparedProtection;
 pub(crate) use reserved::{check_user_mapping_range, user_mapping_conflict};
@@ -38,8 +42,8 @@ pub static PAGE_TABLE: Mutex<Option<OffsetPageTable<'static>>> = Mutex::new(None
 static PHYS_OFFSET: spin::Once<u64> = spin::Once::new();
 /// カーネルの元のL4ページテーブルの物理アドレス（init時に設定）
 pub static KERNEL_L4_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// `KERNEL_L4_PHYS` has been initialized. Physical address zero is valid for an
-/// a virtualized guest, so the address itself cannot double as an initialization sentinel.
+/// KERNEL_L4_PHYS の初期化状態。仮想マシンでは物理アドレス 0 も有効なため、
+/// アドレスの値だけでは未初期化と区別できない。
 static KERNEL_L4_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static SHARED_USER_FRAMES: Mutex<FrameReferenceTable> = Mutex::new(FrameReferenceTable::new());
 /// x86-64 canonical ユーザー空間上限
@@ -50,8 +54,8 @@ const COW_WRITE_DISABLED: PageTableFlags =
     PageTableFlags::from_bits_retain(super::cow_access::WRITE_DISABLED);
 
 const RESIDENT_RAM: PageTableFlags = PageTableFlags::from_bits_retain(super::residency::RAM_LEAF);
-/// Hardware-ignored ownership bit for explicit supervisor mappings. Unlike
-/// inherited identity placeholders, these pages must never become user pages.
+/// 明示的に設定した特権マッピングの所有権を、ハードウェアが無視するビットに記録する。
+/// 起動時から引き継いだ恒等マッピングと区別し、ユーザーページへの転用を禁止する。
 const KERNEL_MAPPING: PageTableFlags = PageTableFlags::BIT_52;
 
 fn record_user_leaf_change(table: u64, before: PageTableFlags, after: PageTableFlags) {
@@ -101,8 +105,8 @@ fn kernel_image_range() -> (u64, u64) {
     (0, 0)
 }
 
-// ARM's privileged image is retained in TTBR1, outside every admitted user
-// range. There are no GDT/IDT or trampoline pages to install in TTBR0.
+// ARM の特権イメージはユーザー範囲外の TTBR1 に保持する。
+// TTBR0 に GDT、IDT、移行用のページを設置する必要はない。
 #[cfg(target_arch = "aarch64")]
 fn required_kernel_ranges() -> [(u64, u64); 1] {
     [kernel_image_range()]
@@ -146,7 +150,7 @@ fn protect_kernel_text_pages(page_table: &mut OffsetPageTable<'static>) {
 
 /// ページングシステムを初期化
 ///
-/// ## Arguments
+/// ## 引数
 /// - `boot_info`: ブートローダーから提供される情報（メモリマップ、物理メモリオフセットなど）
 pub fn init(boot_info: &'static crate::BootInfo) -> Result<()> {
     info!("Initializing paging...");
@@ -250,12 +254,12 @@ pub fn init_page_table() -> Result<()> {
 
 /// ページをマップ
 ///
-/// ## Arguments
+/// ## 引数
 /// - `page`: マップする仮想ページ
 /// - `frame`: マップ先の物理フレーム
 /// - `flags`: ページテーブルエントリのフラグ（例: PRESENT, WRITABLE, USER_ACCESSIBLEなど）
 ///
-/// ## Returns
+/// ## 戻り値
 /// 成功した場合は `Ok(())`、失敗した場合はエラーを返す
 pub fn map_page(page: Page, frame: PhysFrame, flags: PageTableFlags) -> Result<()> {
     let mut page_table_lock = PAGE_TABLE.lock();
@@ -304,12 +308,12 @@ pub fn unmap_kernel_page(page: Page<Size4KiB>) -> Result<Option<PhysFrame<Size4K
     }
 }
 
-/// Give a boot frontend temporary read-only access to an admitted device page.
+/// 起動処理に検査済みのデバイスページへの一時的な読み取り権限を与える。
 ///
-/// # Safety
-/// Only the boot CPU runs, with IRQs masked. `physical` names a page of owned
-/// MMIO with safe reads for the callback. The callback may only perform MMIO
-/// reads and must not retain the mapping or reenter the VM or frame allocator.
+/// # 安全性
+/// 起動 CPU だけが動作し、割り込みを禁止していること。physical は所有する MMIO ページを指し、
+/// コールバックによる読み取りが安全であること。コールバックは MMIO の読み取りだけを行い、
+/// マッピングの保持や仮想メモリ管理・フレーム割り当て処理への再入を行わない。
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn with_boot_mmio_page<T>(physical: u64, read: impl FnOnce(u64) -> T) -> Option<T> {
     const APERTURE: u64 = 0xffff_c000_0000_4000;
@@ -333,8 +337,7 @@ pub unsafe fn with_boot_mmio_page<T>(physical: u64, read: impl FnOnce(u64) -> T)
         | PageTableFlags::NO_CACHE
         | PageTableFlags::WRITE_THROUGH
         | PageTableFlags::BIT_52;
-    // SAFETY: The page is vacant, the range is admitted and the page table
-    // remains exclusively borrowed for the entire mapping lifetime.
+    // ページは未使用で範囲は検査済み。マッピングの存続中はページテーブルを排他的に借用する。
     unsafe { table.map_to(page, frame, flags, allocator).ok()?.flush() };
     let result = read(APERTURE);
     let Ok((_, flush)) = table.unmap(page) else {
@@ -376,10 +379,10 @@ pub(crate) fn release_kernel_range(addr: u64, len: u64) -> Result<()> {
 
 /// 仮想アドレスを物理アドレスに変換
 ///
-/// ## Arguments
+/// ## 引数
 /// - `addr`: 変換する仮想アドレス
 ///
-/// ## Returns
+/// ## 戻り値
 /// 変換された物理アドレス、または変換できない場合は `None`
 pub fn translate_addr(addr: VirtAddr) -> Option<PhysAddr> {
     use crate::arch::memory::paging::mapper::Translate;
@@ -393,7 +396,7 @@ pub fn translate_addr_in_table(
     table_phys: u64,
     addr: VirtAddr,
 ) -> Option<(PhysAddr, PageTableFlags)> {
-    // The address supplies indices only. All tables use supervisor aliases.
+    // アドレスは添字の算出だけに使い、各テーブルは特権側の別名マッピングから参照する。
     #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
@@ -471,7 +474,7 @@ pub fn read_u64_in_table(table_phys: u64, vaddr: u64) -> Option<u64> {
 
 /// 物理メモリオフセットを取得
 ///
-/// ## Returns
+/// ## 戻り値
 /// カーネルが使用する物理メモリオフセット（仮想アドレス = 物理アドレス + オフセット）
 pub fn physical_memory_offset() -> Option<u64> {
     PHYS_OFFSET.get().copied()
@@ -481,8 +484,8 @@ fn user_page_flags_in_table(table_phys: u64, page_addr: u64) -> Option<PageTable
     translate_user_addr_in_table(table_phys, page_addr).map(|(_, flags)| flags)
 }
 
-/// Validate the user path and return the address from that same leaf. The
-/// caller retains the table for the walk and any subsequent direct-map copy.
+/// ユーザー空間への経路を検査し、検査した末端エントリーからアドレスを返す。
+/// 呼び出し元は探索中とその後の直接マッピング経由のコピー中にテーブルを保持する。
 fn translate_user_addr_in_table(
     table_phys: u64,
     addr: u64,
@@ -491,8 +494,8 @@ fn translate_user_addr_in_table(
         return None;
     }
     let page_addr = addr & !0xfff;
-    // The x86 direct map is supervisor-only. The user address only supplies
-    // indices, so leave both protections enabled throughout this walk.
+    // x86 の直接マッピングは特権専用。ユーザーアドレスは添字の算出にしか使わないため、
+    // 探索中も両方の保護を有効にしておく。
     #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
@@ -615,8 +618,8 @@ fn with_user_leaf_table<R>(
     }
     let l2 = unsafe { &mut *((l3e.addr().as_u64() + phys_off) as *mut PageTable) };
     let l2e = &mut l2[vaddr.p2_index()];
-    // At a 2 MiB boundary keep the admitted RAM window on the fast
-    // path. Never split a large mapping or change an existing ancestor here.
+    // 2 MiB 境界でも許可済みの RAM 範囲は高速に処理する。
+    // ここでは巨大ページの分割や既存の上位エントリーの変更を行わない。
     #[cfg(target_arch = "x86_64")]
     if l2e.is_unused() && matches!(lookup, LeafLookup::PopulateRam) {
         let table = match frame::allocate_zeroed_frame() {
@@ -635,9 +638,9 @@ fn with_user_leaf_table<R>(
     Some(inspect(l1, ((page_addr >> 12) & 511) as usize))
 }
 
-/// # Safety
-/// Retain the root and exclude every PTE writer until the discovered leaf
-/// has been used. Discovery itself never edits permissions or ownership.
+/// # 安全性
+/// 検出した末端エントリーを使い終えるまでルートを保持し、全書き込みを排除する。
+/// 探索中は権限も所有権も変更しない。
 pub(crate) unsafe fn next_user_page_entry(table: u64, start: u64, end: u64) -> Result<Option<u64>> {
     unsafe {
         next_user_page_entry_bounded(table, start, end, &mut super::scan_budget::Budget::new())
@@ -652,7 +655,7 @@ pub(crate) unsafe fn next_user_page_entry_bounded(
 ) -> Result<Option<u64>> {
     use super::sparse_page_walk::{self, Entry};
     let offset = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // Walk only supervisor direct-map entries, never the user mapping.
+    // 特権用の直接マッピングだけをたどり、ユーザーマッピングには触れない。
     #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     sparse_page_walk::next(table, start, end, |table, index, level| {
@@ -674,8 +677,8 @@ pub(crate) unsafe fn next_user_page_entry_bounded(
         if !flags.contains(PageTableFlags::PRESENT) {
             return Ok(Entry::Absent);
         }
-        // Revocation tokens describe 4KiB leaves. Never silently skip a
-        // huge user mapping that this transaction cannot safely release.
+        // 失効トークンは 4 KiB の末端エントリーを表す。安全に解放できない
+        // 巨大ユーザーページがあれば、見過ごさずに処理を拒否する。
         if flags.contains(PageTableFlags::HUGE_PAGE) {
             return Err(Kernel::Memory(Memory::InvalidAddress));
         }
@@ -694,8 +697,8 @@ pub fn has_user_page_entry_in_table(table_phys: u64, page_addr: u64) -> bool {
     .unwrap_or(false)
 }
 
-/// Observe retained RAM, including PROT_NONE leaves, without materializing a
-/// reservation or disclosing physical frame addresses. Caller holds PROC.
+/// 予約領域を実体化せず、物理フレームのアドレスも公開せずに PROT_NONE を含む
+/// 保持中の RAM を調べる。呼び出し元は PROC のロックを保持する。
 pub(crate) fn user_page_is_resident(table: u64, page: u64) -> bool {
     with_user_leaf_entry_mut(table, page, |entry| {
         super::residency::is_resident(entry.flags().bits())
@@ -727,8 +730,8 @@ fn flush_page_if_active(table_phys: u64, page_addr: u64) {
     }
 }
 
-/// Fully invalidate this CPU, including global and tagged translations.
-/// Call with interrupts disabled and CPU context stable.
+/// 大域変換とタグ付き変換を含め、この CPU の変換キャッシュ全体を無効にする。
+/// 割り込みを禁止し、CPU の実行状態を固定したまま呼び出す。
 pub(crate) fn flush_all_translations_local() {
     arch64::flush_all_local();
 }
@@ -807,14 +810,14 @@ fn nospec_usercopy_barrier() {
 }
 
 pub fn copy_from_user_in_table(table_phys: u64, src_ptr: u64, dst: &mut [u8]) -> Result<()> {
-    // SAFETY: MaybeUninit<u8> has the same layout as u8. The copy below
-    // only writes initialized bytes, even if a later translation fails.
+    // MaybeUninit<u8> は u8 と同じメモリ配置を持つ。途中で変換に失敗しても、
+    // コピーで書き込まれる各バイトは初期化済み。
     let out = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
     copy_from_user_uninit(table_phys, src_ptr, out)
 }
 
-/// Resident copy under the caller's root exclusion. Only success initializes
-/// the entire destination. A failed copy may have filled an arbitrary prefix.
+/// 呼び出し元がルートを排他した状態で常駐ページをコピーする。
+/// 成功時だけ宛先全体が初期化され、失敗時は先頭の一部だけが書き込まれている場合がある。
 pub(crate) fn copy_from_user_uninit(
     table_phys: u64,
     src_ptr: u64,
@@ -826,7 +829,7 @@ pub(crate) fn copy_from_user_uninit(
         return Ok(());
     }
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // The x86 copy uses the supervisor direct map, never the user pointer.
+    // x86 ではユーザーポインターを逆参照せず、特権用の直接マッピングからコピーする。
     #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
@@ -871,7 +874,7 @@ pub fn copy_to_user_in_table(table_phys: u64, dst_ptr: u64, src: &[u8]) -> Resul
         return Ok(());
     }
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // The x86 copy uses the supervisor direct map, never the user pointer.
+    // x86 ではユーザーポインターを逆参照せず、特権用の直接マッピングからコピーする。
     #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
@@ -898,7 +901,7 @@ pub fn copy_to_user_in_table(table_phys: u64, dst_ptr: u64, src: &[u8]) -> Resul
         let (mut phys, mut flags) = lookup()?;
         if flags.contains(COPY_ON_WRITE) {
             resolve_copy_on_write(table_phys, cur)?;
-            // COW may replace the frame. Never use its previous translation.
+            // COW でフレームが変わることがあるため、以前の変換結果は使わない。
             (phys, flags) = lookup()?;
         }
         if !flags.contains(PageTableFlags::WRITABLE) {
@@ -965,8 +968,7 @@ pub fn is_user_range_mapped_in_table(table_phys: u64, addr: u64, len: u64) -> bo
     is_user_range_accessible_in_table(table_phys, addr, len, false)
 }
 
-/// Placement checks must reject even one resident page in an otherwise empty
-/// range. The all-pages-accessible check above is for user buffer validation.
+/// 配置先に常駐ページが一つでもあれば拒否する。上の全ページのアクセス検査はユーザーバッファ用。
 pub(crate) fn is_user_range_occupied_in_table(table_phys: u64, addr: u64, len: u64) -> bool {
     if check_user_mapping_range(table_phys, addr, len).is_err() {
         return true;
@@ -983,8 +985,8 @@ pub(crate) fn is_user_range_occupied_in_table(table_phys: u64, addr: u64, len: u
     }
     let start = addr & !4095;
     let end = ((addr + len - 1) & !4095) + 4096;
-    // Placement callers retain the target root under PROC. A non-present
-    // user leaf still owns storage and must not be overwritten by a new map.
+    // 配置中は PROC のロックで対象のルートを保持する。非常駐のユーザーエントリーも
+    // 記憶領域を所有するため、新しいマッピングで上書きしない。
     unsafe { next_user_page_entry(table_phys, start, end) }.map_or(true, |page| page.is_some())
 }
 
@@ -992,8 +994,8 @@ pub fn is_user_range_writable_in_table(table_phys: u64, addr: u64, len: u64) -> 
     is_user_range_accessible_in_table(table_phys, addr, len, true)
 }
 
-/// Checks an initial CPU context against the destination, not the creator's VM.
-/// COW stack pages are logically writable even before their first write fault.
+/// 初期 CPU 状態は移行先のアドレス空間で検査する。
+/// COW のスタックページは最初の書き込み例外の前から論理的に書き込み可能。
 pub fn is_user_initial_context_in_table(
     table: u64,
     context: &mnu_abi::ThreadCreateContext,
@@ -1029,7 +1031,7 @@ pub fn is_user_initial_context_in_table(
 ///
 /// データはカーネルの恒等マッピング（phys = virt）経由で物理フレームに直接書き込む。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `vaddr`: セグメントの開始仮想アドレス
 /// - `filesz`: セグメントのファイルサイズ（ELFヘッダのp_filesz）
 /// - `memsz`: セグメントのメモリサイズ（ELFヘッダのp_memsz）
@@ -1037,7 +1039,7 @@ pub fn is_user_initial_context_in_table(
 /// - `writable`: セグメントをRWXのどれでマップするか
 /// - `executable`: セグメントをRWXのどれでマップするか
 ///
-/// ## Returns
+/// ## 戻り値
 /// 成功した場合は `Ok(())`、失敗した場合はエラー
 pub fn map_and_copy_segment(
     vaddr: u64,
@@ -1161,9 +1163,9 @@ impl Drop for IncompleteUserPageTable {
     }
 }
 
-/// Create an owned process root. x86 installs its minimal KPTI entry ranges;
-/// ARM creates a private TTBR0 hierarchy, with kernel mappings retained in TTBR1.
-/// The root guard reclaims all unpublished frames on any setup failure.
+/// プロセス専用のルートを作成する。x86 では KPTI に必要な最小範囲を設置し、
+/// ARM ではカーネルの TTBR1 を維持して専用の TTBR0 を作る。
+/// 途中で失敗した場合はルートのガードが未公開の全フレームを回収する。
 pub fn create_user_page_table() -> Result<u64> {
     let _phys_off = match physical_memory_offset() {
         Some(offset) => offset,
@@ -1178,9 +1180,9 @@ pub fn create_user_page_table() -> Result<u64> {
     let new_l4_phys = new_l4_frame.start_address().as_u64();
     let mut incomplete_table = IncompleteUserPageTable(Some(new_l4_phys));
 
-    // x86 KPTI needs a minimal privileged entry mapping in each process root.
-    // AArch64 retains all privileged code/stacks/vectors in the separate TTBR1
-    // regime: a new TTBR0 starts empty and only receives owned user mappings.
+    // x86 の KPTI では各ルートに特権モードへの移行用マッピングが必要。
+    // AArch64 の特権コード、スタック、ベクターは TTBR1 側にあり、
+    // 空の TTBR0 にプロセス所有のユーザーマッピングだけを追加する。
     #[cfg(target_arch = "x86_64")]
     x86_64::initialize_user_root(new_l4_phys, _phys_off)?;
 
@@ -1218,7 +1220,7 @@ pub fn clone_user_page_table(
 
     let started = crate::performance::process_fork_start();
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // The clone reads and writes frames through supervisor aliases.
+    // 複製時は特権側の別名マッピングからフレームを読み書きする。
     #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
 
@@ -1287,8 +1289,7 @@ pub fn clone_user_page_table(
             let new_l1_phys = new_l1_frame.start_address().as_u64();
             let mut flags = old_flags;
             flags.remove(Flags::HUGE_PAGE);
-            // This is now an intermediate entry, not a supervisor huge leaf.
-            // Permissions belong to the individual copied leaf entries.
+            // 分割後は中間エントリーになる。各ページの権限は複製先の末端エントリーが保持する。
             flags.remove(Flags::NO_EXECUTE);
             flags |= Flags::PRESENT | Flags::WRITABLE;
             if user_accessible {
@@ -1461,9 +1462,8 @@ pub fn clone_user_page_table(
                                     policy.private_write_authorized(src_flags),
                                 ));
                             pte.set_addr(pte.addr(), shared_flags);
-                            // Revoke cached write access before sharing the
-                            // frame. Also required when destination setup
-                            // below fails: the source PTE is already COW.
+                            // フレームを共有する前にキャッシュされた書き込み権限を無効化する。
+                            // 複製元はすでに COW なので、複製先の準備に失敗しても無効化が必要。
                             flush_page_if_active(src_table_phys, vaddr);
                             share_page(
                                 dst_table_phys,
@@ -1554,15 +1554,15 @@ fn ensure_user_page_table_hierarchy(l4_virt: u64, vaddr: u64, phys_off: u64) -> 
         let l1_frame = frame::allocate_zeroed_frame()?;
         let l1_phys = l1_frame.start_address().as_u64();
 
-        // A bootstrap identity alias can contain required kernel neighbours.
-        // Split it without discarding their addresses or leaf permissions.
+        // 起動時の恒等マッピングには隣接するカーネルページが含まれうる。
+        // 各ページのアドレスと権限を保持して分割する。
         if l2_flags.contains(Flags::HUGE_PAGE) {
             let raw_base = l2[l2_index].addr().as_u64();
             let base = raw_base & !((1 << 21) - 1);
             let mut leaf_flags = l2_flags;
             leaf_flags.remove(Flags::HUGE_PAGE);
             if raw_base & (1 << 12) != 0 {
-                // Huge PAT (bit 12) becomes 4KiB PAT (bit 7).
+                // 巨大ページの PAT はビット 12、4 KiB ページではビット 7 に置く。
                 leaf_flags.insert(Flags::HUGE_PAGE);
             }
             let leaves = unsafe { &mut *((l1_phys + phys_off) as *mut PageTable) };
@@ -1591,7 +1591,7 @@ fn ensure_user_page_table_hierarchy(l4_virt: u64, vaddr: u64, phys_off: u64) -> 
 /// ページテーブルとデータは物理メモリ直接マップ経由で操作する。
 /// 呼び出し側は対象アドレス空間の変更を直列化する必要がある。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `table_phys`: マップ先のページテーブルの物理アドレス
 /// - `vaddr`: セグメントの開始仮想アドレス
 /// - `filesz`: セグメントのファイルサイズ（ELFヘッダのp_filesz）
@@ -1600,11 +1600,11 @@ fn ensure_user_page_table_hierarchy(l4_virt: u64, vaddr: u64, phys_off: u64) -> 
 /// - `writable`: セグメントをRWXのどれでマップするか
 /// - `executable`: セグメントをRWXのどれでマップするか
 ///
-/// ## Returns
+/// ## 戻り値
 /// 成功した場合は `Ok(())`、失敗した場合はエラー
-/// # Safety
-/// Retain this root and exclude every page-table writer through the edit.
-/// Prefer TableEdit for callers outside bootstrap/hierarchy internals.
+/// # 安全性
+/// 編集中はルートを保持し、他の書き込みを排除する。
+/// 起動処理やページテーブル内部以外からは TableEdit の利用を推奨する。
 pub(crate) unsafe fn map_and_copy_segment_to(
     table_phys: u64,
     vaddr: u64,
@@ -1623,8 +1623,8 @@ pub(crate) unsafe fn map_and_copy_segment_to(
     }
 
     let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    // The kernel source and the destination's direct-map alias are both
-    // supervisor addresses. Keep SMAP and SMEP enabled throughout on x86.
+    // カーネルのコピー元と直接マッピング上の宛先は両方とも特権アドレス。
+    // x86 では処理中も SMAP と SMEP を有効に保つ。
     #[cfg(not(target_arch = "x86_64"))]
     let _smap_guard = crate::cpu::SmapSmepGuard::new();
     if memsz == 0 {
@@ -1646,15 +1646,13 @@ pub(crate) unsafe fn map_and_copy_segment_to(
 
     check_user_mapping_range(table_phys, vaddr, memsz)?;
 
-    // A single temporary kernel VA races across CPUs/address spaces. The
-    // permanent direct map addresses this L4 without modifying shared kernel
-    // mappings or invalidating another CPU's translation.
+    // 一時的なカーネル仮想アドレスを共用すると CPU 間やアドレス空間間で競合する。
+    // 恒久的な直接マッピングで L4 を参照し、共有マッピングの変更や他 CPU の変換の無効化を避ける。
     let l4_virt = table_phys
         .checked_add(phys_off)
         .ok_or(Kernel::Memory(Memory::InvalidAddress))?;
 
-    // Only enter a hierarchy once per leaf table. As in the protection
-    // pass, reject the null page before mutating the root.
+    // 末端テーブルごとに一度だけ階層をたどる。保護設定と同様にルートの変更前にゼロページを拒否する。
     if vaddr < 4096 {
         return Err(Kernel::Memory(Memory::InvalidAddress));
     }
@@ -1664,9 +1662,9 @@ pub(crate) unsafe fn map_and_copy_segment_to(
         final_flags |= Flags::WRITABLE;
     }
     if executable {
-        // Executable segment: don't set NO_EXECUTE (allow instruction fetch)
+        // 実行可能な区間は命令の取得を許可する。
     } else {
-        // Non-executable segment: set NO_EXECUTE
+        // 実行不可の区間には NO_EXECUTE を設定する。
         final_flags |= Flags::NO_EXECUTE;
     }
 
@@ -1726,14 +1724,13 @@ pub(crate) unsafe fn map_and_copy_segment_to(
 
         let previous_flags = l1[l1_index].flags();
         let existing = !l1[l1_index].is_unused() && previous_flags.contains(Flags::USER_ACCESSIBLE);
-        // Only a new, completely file-backed page can have a shared owner.
-        // Each indexed leaf remains read-only, including after a fork. A
-        // separately authorized writable mapping must first go through COW.
+        // 新規ページの全体がファイル由来の場合だけ共有できる。
+        // 複製後も各末端エントリーは読み取り専用とし、別途許可された書き込みには先に COW を適用する。
         let full_page = page_addr >= vaddr && page_addr + 4096 <= file_end;
         if !active && full_page && !existing {
             let src_off = (page_addr - vaddr) as usize;
-            // SAFETY: the caller holds exclusive access to this inactive
-            // table. Limit the run to this admitted segment's file bytes.
+            // 呼び出し元は非アクティブなテーブルを排他している。
+            // 連続処理の範囲は許可されたセグメントのファイル部分に限る。
             let installed = unsafe {
                 segment::install(
                     l1,
@@ -1744,14 +1741,14 @@ pub(crate) unsafe fn map_and_copy_segment_to(
                     code_domain,
                 )?
             };
-            // All fresh leaves have the same resident state, including COW.
+            // 新規ページは COW を含めて常駐状態がすべて等しい。
             super::residency_native::transition_run(table_phys, 0, final_flags.bits(), installed as u64);
             page_addr += installed as u64 * 4096;
             continue;
         }
         let phys_frame_addr = if existing {
-            // LOAD segments can share a boundary page. Preserve the bytes
-            // outside the new segment and reject every W/X overlap.
+            // LOAD セグメントは境界ページを共有できる。新しい区間外のバイトを保ち、
+            // 書き込み権限と実行権限の重複をすべて拒否する。
             if previous_flags.contains(COPY_ON_WRITE)
                 || (!previous_flags.contains(Flags::NO_EXECUTE) && writable)
                 || (previous_flags.contains(Flags::WRITABLE) && executable)
@@ -1761,7 +1758,7 @@ pub(crate) unsafe fn map_and_copy_segment_to(
             needs_protection_pass = true;
             l1[l1_index].addr().as_u64()
         } else if full_page {
-            // The copy below overwrites every byte before PTE publication.
+            // エントリーの公開前に、以下のコピーで全バイトを上書きする。
             frame::allocate_frame()?.start_address().as_u64()
         } else {
             frame::allocate_zeroed_frame()?.start_address().as_u64()
@@ -1790,9 +1787,9 @@ pub(crate) unsafe fn map_and_copy_segment_to(
         page_addr += 4096;
     }
 
-    // Fresh leaves in an inactive x86 root already have final permissions.
-    // Keep the normal architecture-specific update and flush for live roots
-    // and for segments sharing an existing user page.
+    // 非アクティブな x86 ルートの新規ページはすでに最終権限を持つ。
+    // 使用中のルートや既存のユーザーページを共有する区間では、
+    // 各アーキテクチャ固有の更新とキャッシュの無効化を行う。
     if needs_protection_pass {
         protect_user_range_in_table(table_phys, start, end - start, true, writable, executable)?;
     }
@@ -1800,8 +1797,7 @@ pub(crate) unsafe fn map_and_copy_segment_to(
     Ok(())
 }
 ///
-/// Updates WRITABLE / NO_EXECUTE on an existing native mapping.
-/// Writable and executable access together is rejected.
+/// 既存のマッピングの WRITABLE と NO_EXECUTE を更新する。書き込みと実行の同時許可は拒否する。
 pub fn protect_user_range_in_table(
     table_phys: u64,
     addr: u64,
@@ -2050,7 +2046,7 @@ pub fn unmap_range_in_table_preserve_frames(table_phys: u64, addr: u64, length: 
             user_page_flags_in_table(table_phys, page_addr).unwrap_or_else(PageTableFlags::empty);
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(page_addr));
         if let Ok((_, flush)) = pt.unmap(page) {
-            // do not deallocate the physical frame; ownership transferred
+            // 所有権を移譲したため物理フレームは解放しない。
             record_user_leaf_change(table_phys, previous_flags, PageTableFlags::empty());
             flush.ignore();
         }
@@ -2064,132 +2060,11 @@ fn deallocate_4k_frame_by_phys(frame_phys: u64) {
     let _ = frame::deallocate_frame(frame);
 }
 
-fn destroy_user_l1_table(l1_phys: u64, phys_off: u64, vaddr_base: u64) {
-    let l1 = unsafe { &mut *((l1_phys + phys_off) as *mut PageTable) };
-    for i in 0..512 {
-        let entry = l1[i].clone();
-        let flags = entry.flags();
-        if entry.is_unused()
-            || !flags.contains(PageTableFlags::PRESENT)
-            || !flags.contains(PageTableFlags::USER_ACCESSIBLE)
-        {
-            continue;
-        }
-        #[cfg(target_arch = "x86_64")]
-        let vaddr = vaddr_base + (i as u64) * 4096;
-        #[cfg(target_arch = "x86_64")]
-        if is_preinstalled_user_mapping(vaddr) {
-            l1[i].set_unused();
-            continue;
-        }
-        release_user_frame(entry.addr().as_u64());
-        l1[i].set_unused();
-    }
-    deallocate_4k_frame_by_phys(l1_phys);
-}
-
-fn destroy_user_l2_table(l2_phys: u64, phys_off: u64, vaddr_base: u64) {
-    let l2 = unsafe { &mut *((l2_phys + phys_off) as *mut PageTable) };
-    for i in 0..512 {
-        let entry = l2[i].clone();
-        let flags = entry.flags();
-        if entry.is_unused()
-            || !flags.contains(PageTableFlags::PRESENT)
-            || !flags.contains(PageTableFlags::USER_ACCESSIBLE)
-        {
-            continue;
-        }
-        if flags.contains(PageTableFlags::HUGE_PAGE) {
-            l2[i].set_unused();
-            continue;
-        }
-        destroy_user_l1_table(
-            entry.addr().as_u64(),
-            phys_off,
-            vaddr_base + (i as u64) * (1 << 21),
-        );
-        l2[i].set_unused();
-    }
-    deallocate_4k_frame_by_phys(l2_phys);
-}
-
-fn destroy_user_l3_table(l3_phys: u64, phys_off: u64, vaddr_base: u64) {
-    let l3 = unsafe { &mut *((l3_phys + phys_off) as *mut PageTable) };
-    for i in 0..512 {
-        let entry = l3[i].clone();
-        let flags = entry.flags();
-        if entry.is_unused()
-            || !flags.contains(PageTableFlags::PRESENT)
-            || !flags.contains(PageTableFlags::USER_ACCESSIBLE)
-        {
-            continue;
-        }
-        if flags.contains(PageTableFlags::HUGE_PAGE) {
-            l3[i].set_unused();
-            continue;
-        }
-        destroy_user_l2_table(
-            entry.addr().as_u64(),
-            phys_off,
-            vaddr_base + (i as u64) * (1 << 30),
-        );
-        l3[i].set_unused();
-    }
-    deallocate_4k_frame_by_phys(l3_phys);
-}
-
-/// 所有者が手放したユーザーページテーブルを、最後のpinの解放後に破棄する。
-pub fn destroy_user_page_table(table_phys: u64) -> Result<()> {
-    destroy_user_page_table_inner(table_phys, true)
-}
-
-/// Final-pin cleanup bypasses registration, never native safety validation.
-pub(crate) fn destroy_user_page_table_unpinned(table_phys: u64) -> Result<()> {
-    destroy_user_page_table_inner(table_phys, false)
-}
-
-fn destroy_user_page_table_inner(table_phys: u64, may_defer: bool) -> Result<()> {
-    if table_phys == 0 || (table_phys & 0xfff) != 0 {
-        return Err(Kernel::InvalidParam);
-    }
-    if crate::task::kernel_stack_table_in_use(table_phys) {
-        return Err(Kernel::Memory(Memory::PermissionDenied));
-    }
-    let phys_off = physical_memory_offset().ok_or(Kernel::Memory(Memory::NotMapped))?;
-    if may_defer && super::root_lifetime::retire(table_phys) {
-        return Ok(());
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _smap_guard = crate::cpu::SmapSmepGuard::new();
-    let l4 = unsafe { &mut *((table_phys + phys_off) as *mut PageTable) };
-
-    for i in 0usize..256 {
-        let entry = l4[i].clone();
-        let flags = entry.flags();
-        if entry.is_unused()
-            || !flags.contains(PageTableFlags::PRESENT)
-            || !flags.contains(PageTableFlags::USER_ACCESSIBLE)
-        {
-            continue;
-        }
-        if flags.contains(PageTableFlags::HUGE_PAGE) {
-            l4[i].set_unused();
-            continue;
-        }
-        destroy_user_l3_table(entry.addr().as_u64(), phys_off, (i as u64) * (1 << 39));
-        l4[i].set_unused();
-    }
-
-    super::residency_native::retire(table_phys);
-    deallocate_4k_frame_by_phys(table_phys);
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 pub enum MappingCache {
-    /// Known shared RAM; includes a resident RAM reference in the user root.
+    /// 共有 RAM。ユーザールートが常駐 RAM への参照を保持する。
     WriteBack,
-    /// Borrowed device storage; not resident process RAM.
+    /// 借用したデバイス領域。プロセスの常駐 RAM には含めない。
     Uncached,
 }
 
@@ -2207,7 +2082,7 @@ impl MappingCache {
 /// フレームバッファなどの MMIO 領域をユーザー空間へ公開するために使用する。
 /// 新規フレームは割り当てず、指定された物理アドレスのページをそのままマップする。
 ///
-/// ## Arguments
+/// ## 引数
 /// * `table_phys` - ユーザープロセスの L4 ページテーブルの物理アドレス
 /// * `virt_addr`  - マップ先の仮想アドレス (4KiB アライン済み)
 /// * `phys_addr`  - マップ元の物理アドレス (4KiB アライン済み)
@@ -2234,7 +2109,7 @@ pub fn map_physical_range_to_user(
     let l4 = unsafe { &mut *((table_phys + phys_off) as *mut PageTable) };
     let mut pt = unsafe { OffsetPageTable::new(l4, VirtAddr::new(phys_off)) };
 
-    // MMIO must remain uncached; shared RAM must match its write-back aliases.
+    // MMIO はキャッシュ禁止。共有 RAM は別名マッピングと同じ書き戻し方式にする。
     let flags = Flags::PRESENT
         | Flags::WRITABLE
         | Flags::USER_ACCESSIBLE
@@ -2291,8 +2166,8 @@ pub fn map_physical_range_to_user(
     Ok(())
 }
 
-/// Maps one cache-owned RAM frame into a user page table and records the
-/// mapping as an additional owner of that frame.
+/// キャッシュ所有の RAM フレームをユーザー空間にマッピングし、
+/// 新しい所有者としてそのマッピングを記録する。
 pub fn map_shared_frame_to_user(
     table_phys: u64,
     virt_addr: u64,
@@ -2330,8 +2205,8 @@ pub fn map_shared_frame_to_user(
             release_user_frame(frame_phys);
             return Err(Kernel::Memory(Memory::OutOfMemory));
         };
-        // The leaf enforces access. Ancestors must permit later dirty-fault
-        // upgrades of an initially read-only shared page.
+        // アクセス権限は末端で強制する。読み取り専用で共有したページへの書き込み例外で
+        // 後から権限を更新できるように、上位エントリーでは書き込みを許可する。
         let parent_flags = Flags::PRESENT | Flags::WRITABLE | Flags::USER_ACCESSIBLE;
         unsafe { page_table.map_to_with_table_flags(page, frame, flags, parent_flags, allocator) }
     };
@@ -2351,10 +2226,10 @@ pub fn map_shared_frame_to_user(
 
 /// プロセスのユーザーアドレス空間を指定したルートに切り替える
 ///
-/// ## Arguments
+/// ## 引数
 /// - `table_phys`: 切り替えるページテーブルの物理アドレス
 ///
-/// ## Safety
+/// ## 安全性
 /// - `table_phys`が有効なページテーブルの物理アドレスであることを呼び出し元が保証する必要がある
 pub fn switch_page_table(table_phys: u64) {
     if table_phys == 0 || (table_phys & 0xfff) != 0 {
@@ -2372,11 +2247,11 @@ pub fn switch_page_table(table_phys: u64) {
 
 /// 指定したページテーブル上で仮想アドレスを物理アドレスへ変換する（簡易版）
 ///
-/// # Arguments
+/// # 引数
 /// * `table_phys` - ページテーブルの物理アドレス
 /// * `virt_addr` - 変換する仮想アドレス
 ///
-/// # Returns
+/// # 戻り値
 /// 成功時: 物理アドレス
 /// エラー時: None
 pub fn virt_to_phys_in_table(table_phys: u64, virt_addr: u64) -> Option<u64> {
@@ -2385,18 +2260,18 @@ pub fn virt_to_phys_in_table(table_phys: u64, virt_addr: u64) -> Option<u64> {
 
 /// 指定したページテーブルに物理ページをマップする
 ///
-/// # Arguments
+/// # 引数
 /// * `table_phys` - ページテーブルの物理アドレス
 /// * `virt_addr` - マップ先の仮想アドレス（ページアラインド済み）
 /// * `phys_addr` - 物理ページアドレス（ページアラインド済み）
 /// * `writable` - 書き込み可能フラグ
 /// * `user_accessible` - ユーザーアクセス可能フラグ
 ///
-/// # Returns
+/// # 戻り値
 /// 成功時: Ok(())
 /// エラー時: Err(Kernel::Memory(Memory::*)
-/// # Safety
-/// Retain this root and exclude every hierarchy writer for the full call.
+/// # 安全性
+/// 呼び出し中はルートを保持し、階層への他の書き込みを排除する。
 pub(crate) unsafe fn map_page_in_table(
     table_phys: u64,
     virt_addr: u64,
@@ -2538,11 +2413,11 @@ pub(crate) unsafe fn map_page_in_table(
 
 /// 指定したページテーブルから仮想ページをアンマップする
 ///
-/// # Arguments
+/// # 引数
 /// * `table_phys` - ページテーブルの物理アドレス
 /// * `virt_addr` - アンマップする仮想アドレス（ページアラインド済み）
 ///
-/// # Returns
+/// # 戻り値
 /// 成功時: Ok(())
 /// エラー時: Err(Kernel::Memory(Memory::*)
 pub fn unmap_page_in_table(table_phys: u64, virt_addr: u64) -> Result<()> {

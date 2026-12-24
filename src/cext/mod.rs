@@ -1,7 +1,7 @@
 //! cext 境界の共通定義
 //!
-//! Block-device implementations are isolated behind their CExt ABI adapter.
-//! Filesystem services and POSIX metadata do not execute through this boundary.
+//! ブロックデバイスの実装を CExt の ABI 境界で隔離する。
+//! ファイルシステムサービスや POSIX のメタデータはここでは扱わない。
 //! このモジュールは、cext の登録・停止・endpoint・resource limit を束ねる
 //! 最小の信頼基盤を表す。
 
@@ -19,7 +19,10 @@ use spin::Mutex;
 use crate::task::ResourceLimits;
 
 pub mod disk;
+mod package;
 mod provider;
+
+use package::parse_cext;
 pub use provider::CextKind;
 use provider::provider_kind;
 
@@ -227,21 +230,6 @@ fn register_disk_provider(init_addr: u64, module_version: u16) -> bool {
     !ops.is_null() && disk::activate_bundle(module_version, ops)
 }
 
-struct CextHeader {
-    module_version: u16,
-    name_len: usize,
-    dep_count: usize,
-    header_size: usize,
-    elf_size: usize,
-}
-
-struct CextMeta {
-    name: String,
-    _deps: Vec<String>,
-    module_version: u16,
-    elf: Vec<u8>,
-}
-
 fn register_provider(kind: CextKind, init_addr: u64, version: u16) -> bool {
     match kind {
         CextKind::BlockDevice => register_disk_provider(init_addr, version),
@@ -303,79 +291,6 @@ fn load_boot_modules() -> bool {
         }
     }
     loaded
-}
-
-fn parse_cext(bytes: &[u8]) -> Option<CextMeta> {
-    let header = parse_header(bytes)?;
-    if header.header_size > bytes.len() {
-        return None;
-    }
-
-    let mut cursor = 0usize;
-    cursor += 32;
-    let name_end = cursor.checked_add(header.name_len)?;
-    let name = core::str::from_utf8(bytes.get(cursor..name_end)?).ok()?;
-    cursor = name_end;
-
-    let mut deps = Vec::with_capacity(header.dep_count);
-    for _ in 0..header.dep_count {
-        let dep_len = read_u16(bytes, cursor)? as usize;
-        cursor = cursor.checked_add(2)?;
-        let dep_end = cursor.checked_add(dep_len)?;
-        let dep = core::str::from_utf8(bytes.get(cursor..dep_end)?).ok()?;
-        deps.push(dep.to_string());
-        cursor = dep_end;
-    }
-    if cursor != header.header_size {
-        return None;
-    }
-    let elf_start = header.header_size;
-    let elf_end = elf_start.checked_add(header.elf_size)?;
-    if elf_end > bytes.len() {
-        return None;
-    }
-
-    Some(CextMeta {
-        name: name.to_string(),
-        _deps: deps,
-        module_version: header.module_version,
-        elf: bytes[elf_start..elf_end].to_vec(),
-    })
-}
-
-fn parse_header(bytes: &[u8]) -> Option<CextHeader> {
-    if bytes.len() < 32 {
-        return None;
-    }
-    if bytes.get(0..4)? != b"MCEX" {
-        return None;
-    }
-    let abi = read_u16(bytes, 4)?;
-    if abi != MCX_CEXT_ABI {
-        return None;
-    }
-    let module_version = read_u16(bytes, 6)?;
-    let name_len = read_u16(bytes, 8)? as usize;
-    let dep_count = read_u16(bytes, 10)? as usize;
-    let header_size = read_u32(bytes, 12)? as usize;
-    let elf_size = read_u64(bytes, 16)? as usize;
-    if header_size < 32 {
-        return None;
-    }
-
-    Some(CextHeader {
-        module_version,
-        name_len,
-        dep_count,
-        header_size,
-        elf_size,
-    })
-}
-
-#[inline]
-fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    let raw = bytes.get(offset..offset + 2)?;
-    Some(u16::from_le_bytes([raw[0], raw[1]]))
 }
 
 #[inline]

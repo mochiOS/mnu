@@ -2,6 +2,9 @@
 //!
 //! IDTの初期化と例外ハンドラの定義
 
+mod diagnostics;
+use diagnostics::dump_invalid_opcode_diagnostics;
+
 use crate::{debug, error, mem::gdt, syscall, warn};
 use spin::Once;
 use super::user_stack::try_grow_user_stack;
@@ -101,8 +104,8 @@ pub fn init() {
         idt.general_protection_fault
             .set_handler_fn(general_protection_fault_handler);
         unsafe {
-            // The assembly entry saves all GPRs and consumes the CPU error
-            // word before IRET; a Rust interrupt ABI would hide those GPRs.
+            // Rust の割り込み ABI では汎用レジスタが隠れるため、入口のアセンブリで
+            // 全汎用レジスタを保存し、IRET の前に CPU のエラーコードを取り除く。
             idt.page_fault.set_handler_addr(crate::arch::memory::VirtAddr::new(
                 super::page_fault::entry as *const () as u64,
             ));
@@ -182,7 +185,7 @@ pub fn init() {
 ///
 /// 一般的なCPU例外（例: ゼロ除算、無効命令など）を処理するためのハンドラ
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn tlb_shootdown_handler(mut stack_frame: InterruptStackFrame) {
     let entered_from_user = enter_from_user(&stack_frame);
@@ -247,7 +250,7 @@ extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame)
 ///
 /// デバッグ例外は、ブレークポイントやシングルステップなどのデバッグイベントで発生する
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn debug_handler(stack_frame: InterruptStackFrame) {
     let entered_from_user = enter_from_user(&stack_frame);
@@ -260,7 +263,7 @@ extern "x86-interrupt" fn debug_handler(stack_frame: InterruptStackFrame) {
 ///
 /// NMIはマスクできない割り込みで、通常はハードウェアの障害や緊急事態を知らせるために使用される
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
     let _entered_from_user = enter_from_user(&stack_frame);
@@ -273,7 +276,7 @@ extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
 ///
 /// ブレークポイント例外は、INT3命令によって発生する。デバッグ目的で使用する
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
     let entered_from_user = enter_from_user(&stack_frame);
@@ -286,7 +289,7 @@ extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
 ///
 /// オーバーフロー例外は、INTO命令によって発生する。算術演算の結果がオーバーフローした場合に使用される
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn overflow_handler(stack_frame: InterruptStackFrame) {
     let _entered_from_user = enter_from_user(&stack_frame);
@@ -312,7 +315,7 @@ extern "x86-interrupt" fn overflow_handler(stack_frame: InterruptStackFrame) {
 ///
 /// BOUND RANGE EXCEEDED例外は、BOUND命令によって発生する。配列の範囲外アクセスなどで使用される
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn bound_range_exceeded_handler(stack_frame: InterruptStackFrame) {
     let _entered_from_user = enter_from_user(&stack_frame);
@@ -334,267 +337,11 @@ extern "x86-interrupt" fn bound_range_exceeded_handler(stack_frame: InterruptSta
     }
 }
 
-fn read_phys_u8(phys_off: u64, phys_addr: u64) -> Option<u8> {
-    let virt = phys_addr.checked_add(phys_off)? as *const u8;
-    Some(unsafe { core::ptr::read_volatile(virt) })
-}
-
-fn read_phys_u64_le(phys_off: u64, phys_addr: u64) -> Option<u64> {
-    let mut bytes = [0u8; 8];
-    for (i, b) in bytes.iter_mut().enumerate() {
-        let addr = phys_addr.checked_add(i as u64)?;
-        *b = read_phys_u8(phys_off, addr)?;
-    }
-    Some(u64::from_le_bytes(bytes))
-}
-
-fn read_page_table_entry(phys_off: u64, table_phys: u64, index: usize) -> Option<u64> {
-    let entry_addr = table_phys.checked_add((index as u64).checked_mul(8)?)?;
-    read_phys_u64_le(phys_off, entry_addr)
-}
-
-fn log_page_table_entry(level: &str, index: usize, entry: u64) {
-    const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-    error!(
-        "{} entry {}: raw={:#018x}, addr={:#x}, P={}, W={}, U={}, PS={}, NX={}",
-        level,
-        index,
-        entry,
-        entry & ADDR_MASK,
-        (entry & (1 << 0)) != 0,
-        (entry & (1 << 1)) != 0,
-        (entry & (1 << 2)) != 0,
-        (entry & (1 << 7)) != 0,
-        (entry & (1 << 63)) != 0
-    );
-}
-
-fn translate_virt_to_phys(l4_phys: u64, phys_off: u64, virt_addr: u64) -> Option<u64> {
-    use crate::arch::memory::VirtAddr;
-
-    const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-
-    let _ = VirtAddr::try_new(virt_addr).ok()?;
-
-    let l4_idx = ((virt_addr >> 39) & 0x1ff) as usize;
-    let l3_idx = ((virt_addr >> 30) & 0x1ff) as usize;
-    let l2_idx = ((virt_addr >> 21) & 0x1ff) as usize;
-    let l1_idx = ((virt_addr >> 12) & 0x1ff) as usize;
-
-    let e4 = read_page_table_entry(phys_off, l4_phys, l4_idx)?;
-    if (e4 & 1) == 0 {
-        return None;
-    }
-
-    let l3_phys = e4 & ADDR_MASK;
-    let e3 = read_page_table_entry(phys_off, l3_phys, l3_idx)?;
-    if (e3 & 1) == 0 {
-        return None;
-    }
-    if (e3 & (1 << 7)) != 0 {
-        let base = e3 & 0x000f_ffff_c000_0000;
-        return Some(base | (virt_addr & 0x3fff_ffff));
-    }
-
-    let l2_phys = e3 & ADDR_MASK;
-    let e2 = read_page_table_entry(phys_off, l2_phys, l2_idx)?;
-    if (e2 & 1) == 0 {
-        return None;
-    }
-    if (e2 & (1 << 7)) != 0 {
-        let base = e2 & 0x000f_ffff_ffe0_0000;
-        return Some(base | (virt_addr & 0x1f_ffff));
-    }
-
-    let l1_phys = e2 & ADDR_MASK;
-    let e1 = read_page_table_entry(phys_off, l1_phys, l1_idx)?;
-    if (e1 & 1) == 0 {
-        return None;
-    }
-
-    let base = e1 & ADDR_MASK;
-    Some(base | (virt_addr & 0xfff))
-}
-
-fn read_virtual_u8(l4_phys: u64, phys_off: u64, virt_addr: u64) -> Option<u8> {
-    let phys = translate_virt_to_phys(l4_phys, phys_off, virt_addr)?;
-    read_phys_u8(phys_off, phys)
-}
-
-fn read_virtual_u64_le(l4_phys: u64, phys_off: u64, virt_addr: u64) -> Option<u64> {
-    let mut bytes = [0u8; 8];
-    for (i, b) in bytes.iter_mut().enumerate() {
-        let addr = virt_addr.checked_add(i as u64)?;
-        *b = read_virtual_u8(l4_phys, phys_off, addr)?;
-    }
-    Some(u64::from_le_bytes(bytes))
-}
-
-fn dump_invalid_opcode_diagnostics(stack_frame: &InterruptStackFrame) {
-    use x86_64::registers::control::Cr3;
-
-    const DUMP_BYTES: usize = 16;
-    const STACK_WORDS: usize = 8;
-    const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-    const UNREADABLE_BYTE: u8 = 0xff;
-    const UNREADABLE_WORD: u64 = u64::MAX;
-
-    error!("===== INVALID OPCODE DEBUG DUMP BEGIN =====");
-    error!("{:#?}", stack_frame);
-
-    let current_tid = crate::task::current_thread_id();
-    error!("Current context: tid={:?}", current_tid);
-
-    let Some(phys_off) = crate::mem::paging::physical_memory_offset() else {
-        error!("Cannot dump address-space details: physical_memory_offset unavailable");
-        error!("===== INVALID OPCODE DEBUG DUMP END =====");
-        return;
-    };
-
-    let (cr3_frame, _) = Cr3::read();
-    let l4_phys = cr3_frame.start_address().as_u64();
-    error!("Active CR3 L4 physical address: {:#x}", l4_phys);
-
-    let rip = stack_frame.instruction_pointer.as_u64();
-    let rsp = stack_frame.stack_pointer.as_u64();
-
-    if let Some(pa) = translate_virt_to_phys(l4_phys, phys_off, rip) {
-        error!("RIP mapping: virt={:#x} -> phys={:#x}", rip, pa);
-    } else {
-        error!(
-            "RIP mapping: virt={:#x} is not mapped or non-canonical",
-            rip
-        );
-    }
-
-    let mut inst = [UNREADABLE_BYTE; DUMP_BYTES];
-    for (i, b) in inst.iter_mut().enumerate() {
-        let Some(addr) = rip.checked_add(i as u64) else {
-            break;
-        };
-        if let Some(v) = read_virtual_u8(l4_phys, phys_off, addr) {
-            *b = v;
-        }
-    }
-    error!(
-        "Instruction bytes @ {:#x}: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
-        rip,
-        inst[0], inst[1], inst[2], inst[3],
-        inst[4], inst[5], inst[6], inst[7],
-        inst[8], inst[9], inst[10], inst[11],
-        inst[12], inst[13], inst[14], inst[15],
-    );
-    let l4_idx = ((rip >> 39) & 0x1ff) as usize;
-    let l3_idx = ((rip >> 30) & 0x1ff) as usize;
-    let l2_idx = ((rip >> 21) & 0x1ff) as usize;
-    let l1_idx = ((rip >> 12) & 0x1ff) as usize;
-
-    if let Some(e4) = read_page_table_entry(phys_off, l4_phys, l4_idx) {
-        log_page_table_entry("P4", l4_idx, e4);
-        if (e4 & 1) != 0 {
-            let l3_phys = e4 & ADDR_MASK;
-            if let Some(e3) = read_page_table_entry(phys_off, l3_phys, l3_idx) {
-                log_page_table_entry("P3", l3_idx, e3);
-                if (e3 & 1) != 0 {
-                    if (e3 & (1 << 7)) != 0 {
-                        error!("P3 entry indicates 1GiB huge page mapping");
-                    } else {
-                        let l2_phys = e3 & ADDR_MASK;
-                        if let Some(e2) = read_page_table_entry(phys_off, l2_phys, l2_idx) {
-                            log_page_table_entry("P2", l2_idx, e2);
-                            if (e2 & 1) != 0 {
-                                if (e2 & (1 << 7)) != 0 {
-                                    error!("P2 entry indicates 2MiB huge page mapping");
-                                } else {
-                                    let l1_phys = e2 & ADDR_MASK;
-                                    if let Some(e1) =
-                                        read_page_table_entry(phys_off, l1_phys, l1_idx)
-                                    {
-                                        log_page_table_entry("P1", l1_idx, e1);
-                                    } else {
-                                        error!("Failed to read P1 entry {}", l1_idx);
-                                    }
-                                }
-                            } else {
-                                error!("P2 entry {} is not present", l2_idx);
-                            }
-                        } else {
-                            error!("Failed to read P2 entry {}", l2_idx);
-                        }
-                    }
-                } else {
-                    error!("P3 entry {} is not present", l3_idx);
-                }
-            } else {
-                error!("Failed to read P3 entry {}", l3_idx);
-            }
-        } else {
-            error!("P4 entry {} is not present", l4_idx);
-        }
-    } else {
-        error!("Failed to read P4 entry {}", l4_idx);
-    }
-
-    let mut stack_words = [UNREADABLE_WORD; STACK_WORDS];
-    for (i, w) in stack_words.iter_mut().enumerate() {
-        let Some(addr) = rsp.checked_add((i as u64) * 8) else {
-            break;
-        };
-        if let Some(v) = read_virtual_u64_le(l4_phys, phys_off, addr) {
-            *w = v;
-        }
-    }
-    error!(
-        "Stack @ RSP {:#x}: {:#018x} {:#018x} {:#018x} {:#018x} {:#018x} {:#018x} {:#018x} {:#018x}",
-        rsp,
-        stack_words[0], stack_words[1], stack_words[2], stack_words[3],
-        stack_words[4], stack_words[5], stack_words[6], stack_words[7],
-    );
-    for (i, &candidate) in stack_words.iter().enumerate() {
-        if (0x4000_0000u64..0x5000_0000u64).contains(&candidate) {
-            let func_va = candidate.checked_add(0x40);
-            match func_va.and_then(|addr| read_virtual_u64_le(l4_phys, phys_off, addr)) {
-                Some(func_ptr) => {
-                    error!(
-                        "Possible FILE at stack[{}] {:#x}: funcptr[+0x40] = {:#x}",
-                        i, candidate, func_ptr
-                    );
-                }
-                None => {
-                    error!(
-                        "Possible FILE at stack[{}] {:#x}: funcptr[+0x40] unreadable",
-                        i, candidate
-                    );
-                }
-            }
-
-            let mut bytes = [UNREADABLE_BYTE; DUMP_BYTES];
-            for (j, b) in bytes.iter_mut().enumerate() {
-                if let Some(addr) = candidate.checked_add(j as u64) {
-                    if let Some(v) = read_virtual_u8(l4_phys, phys_off, addr) {
-                        *b = v;
-                    }
-                }
-            }
-            error!(
-                "Bytes @ {:#x}: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
-                candidate,
-                bytes[0], bytes[1], bytes[2], bytes[3],
-                bytes[4], bytes[5], bytes[6], bytes[7],
-                bytes[8], bytes[9], bytes[10], bytes[11],
-                bytes[12], bytes[13], bytes[14], bytes[15],
-            );
-        }
-    }
-
-    error!("===== INVALID OPCODE DEBUG DUMP END =====");
-}
-
 /// 無効命令例外ハンドラ
 ///
 /// 無効命令例外は、CPUが認識できない命令が実行されたときに発生する。ユーザーモードで発生した場合はプロセスを終了させ、カーネルモードで発生した場合はシステム全体を停止する
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
     let _entered_from_user = enter_from_user(&stack_frame);
@@ -627,7 +374,7 @@ extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFram
 ///
 /// デバイス利用不可例外は、FPUやSIMD命令を使用しようとしたときに、対応するデバイスが利用できない場合に発生する。通常はFPUの初期化が必要な場合に発生することが多い
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn device_not_available_handler(stack_frame: InterruptStackFrame) {
     let _entered_from_user = enter_from_user(&stack_frame);
@@ -653,7 +400,7 @@ extern "x86-interrupt" fn device_not_available_handler(stack_frame: InterruptSta
 ///
 /// ダブルフォルトは、例外が発生した際にさらに例外が発生した場合に発生する。通常はスタックオーバーフローや重大なシステムエラーが原因で発生することが多い。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 /// - `error_code`: ダブルフォルトのエラーコード（通常は0だが、特定の条件下で値が設定されることがある）
 extern "x86-interrupt" fn double_fault_handler(
@@ -670,7 +417,7 @@ extern "x86-interrupt" fn double_fault_handler(
 ///
 /// TSS無効例外は、タスクスイッチングや特定のスタック操作が行われた際に、TSSが無効である場合に発生する。通常はTSSの設定ミスや不正なタスクスイッチングが原因で発生することが多い。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 /// - `error_code`: TSS無効例外のエラーコード（通常は0だが、特定の条件下で値が設定されることがある）
 extern "x86-interrupt" fn invalid_tss_handler(stack_frame: InterruptStackFrame, error_code: u64) {
@@ -698,7 +445,7 @@ extern "x86-interrupt" fn invalid_tss_handler(stack_frame: InterruptStackFrame, 
 ///
 /// セグメント不存在例外は、セグメントレジスタが無効なセグメントを指している場合に発生する。通常はGDTやLDTの設定ミスが原因で発生することが多い。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 /// - `error_code`: セグメント不存在例外のエラーコード（通常は0だが、特定の条件下で値が設定されることがある）
 extern "x86-interrupt" fn segment_not_present_handler(
@@ -729,7 +476,7 @@ extern "x86-interrupt" fn segment_not_present_handler(
 ///
 /// スタックセグメントフォルトは、スタックセグメントにアクセスしようとした際に、スタックセグメントが無効である場合に発生する。通常はスタックオーバーフローや不正なスタック操作が原因で発生することが多い。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 /// - `error_code`: スタックセグメントフォルトのエラーコード（通常は0だが、特定の条件下で値が設定されることがある）
 extern "x86-interrupt" fn stack_segment_fault_handler(
@@ -762,7 +509,7 @@ extern "x86-interrupt" fn stack_segment_fault_handler(
 ///
 /// 一般保護例外は、セグメント違反やアクセス違反などの保護違反が発生した場合に発生する。ユーザーモードで発生した場合はプロセスを終了させ、カーネルモードで発生した場合はシステム全体を停止する。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 /// - `error_code`: 一般保護例外のエラーコード（エラーコードのビットフィールドには、外部割り込みか、どのテーブルからの例外かなどの情報が含まれる）
 extern "x86-interrupt" fn general_protection_fault_handler(
@@ -803,8 +550,8 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     warn!("{:#?}", stack_frame);
 
     if is_user_mode {
-        // Match the invalid-opcode path: user register values must not select
-        // unrestricted physical-memory reads through the active kernel CR3.
+        // 無効命令例外と同様に、ユーザーのレジスタ値でカーネルの CR3 経由の
+        // 物理メモリを任意に読み取れないようにする。
         error!("User-mode protection diagnostics are redacted in this path");
         error!("Terminating faulting user process");
         terminate_user_exception(&stack_frame, 13, error_code, 0, 0);
@@ -819,8 +566,8 @@ fn translate_current_user_fault(expected_root: u64, address: u64) -> Option<u64>
         if process.page_table() != Some(expected_root) {
             return None;
         }
-        // Keep the root and its page-table hierarchy alive until translation
-        // completes. No physical-frame reference escapes into log formatting.
+        // 変換が完了するまでルートと下位のページテーブルを保持する。
+        // ログの整形には物理フレームへの参照を渡さない。
         crate::mem::paging::virt_to_phys_in_table(expected_root, address)
     })
     .flatten()
@@ -830,7 +577,7 @@ fn translate_current_user_fault(expected_root: u64, address: u64) -> Option<u64>
 ///
 /// ページフォルトは、仮想メモリ管理に関連する例外で、アクセス違反やページの不在などが原因で発生する。ユーザーモードで発生した場合はプロセスを終了させ、カーネルモードで発生した場合はシステム全体を停止する。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 /// - `error_code`: ページフォルトのエラーコード（エラーコードのビットフィールドには、ページが存在しないか、書き込みアクセスか、ユーザーモードかなどの情報が含まれる）
 pub(super) fn page_fault_handler(
@@ -854,9 +601,8 @@ pub(super) fn page_fault_handler(
         registers.iret.cs = crate::mem::gdt::user_code_selector() as u64 | 3;
         registers.iret.ss = crate::mem::gdt::user_data_selector() as u64 | 3;
     }
-    // Normal demand faults already acquire the root under with_process_vm.
-    // Only COW and the final diagnostic need a separate root lookup. Keep
-    // the same snapshot for both if COW resolution fails.
+    // 通常の要求時ページ割り当てでは with_process_vm がルートを取得する。
+    // 別途取得するのは COW と最終診断だけで、COW の解決に失敗した場合も同じルートを使う。
     let user_page_table = core::cell::LazyCell::new(|| {
         crate::task::current_thread_id()
             .and_then(|tid| crate::task::with_thread(tid, |thread| thread.process_id()))
@@ -902,9 +648,8 @@ pub(super) fn page_fault_handler(
                 return;
             }
             Err(fault) if fault.is_retryable() => {
-                // Every VM/cache guard has been dropped by the resolver. Let
-                // the owner finish its mutation, then retry the original user
-                // instruction without changing registers or delivering an upcall.
+                // 解決処理は仮想メモリとキャッシュのガードをすべて解放済み。
+                // 所有者の更新が終わるまで待ち、レジスタの変更やユーザーへの通知を行わずに元の命令を再試行する。
                 crate::task::yield_now();
                 leave_to_user(entered_from_user);
                 return;
@@ -1010,7 +755,7 @@ pub(super) fn page_fault_handler(
 /// x87浮動小数点例外は、x87 FPU命令の実行中にエラーが発生した場合に発生する。通常はFPUの状態が不正な場合や、無効な操作が行われた場合に発生することが多い。
 /// ユーザーモードで発生した場合はプロセスを終了させ、カーネルモードで発生した場合はシステム全体を停止する。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn x87_floating_point_handler(stack_frame: InterruptStackFrame) {
     let _entered_from_user = enter_from_user(&stack_frame);
@@ -1037,7 +782,7 @@ extern "x86-interrupt" fn x87_floating_point_handler(stack_frame: InterruptStack
 /// アライメントチェック例外は、特定のデータアクセスが適切にアライメントされていない場合に発生する。通常は、CPUが要求するアライメント要件を満たさないメモリアクセスが原因で発生することが多い。
 /// ユーザーモードで発生した場合はプロセスを終了させ、カーネルモードで発生した場合はシステム全体を停止する。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 /// - `error_code`: アライメントチェック例外のエラーコード（エラーコードのビットフィールドには、ユーザーモードか、外部割り込みかなどの情報が含まれる）
 extern "x86-interrupt" fn alignment_check_handler(
@@ -1068,7 +813,7 @@ extern "x86-interrupt" fn alignment_check_handler(
 ///
 /// マシンチェック例外は、ハードウェアの障害や重大なエラーが発生した場合に発生する。通常はCPUやメモリの障害、電源の問題などが原因で発生することが多い。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame) -> ! {
     error!("EXCEPTION: MACHINE CHECK");
@@ -1080,7 +825,7 @@ extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame
 /// SIMD浮動小数点例外は、SIMD命令の実行中にエラーが発生した場合に発生する。通常は、SIMDレジスタの状態が不正な場合や、無効な操作が行われた場合に発生することが多い。
 /// ユーザーモードで発生した場合はプロセスを終了させ、カーネルモードで発生した場合はシステム全体を停止する。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn simd_floating_point_handler(stack_frame: InterruptStackFrame) {
     let _entered_from_user = enter_from_user(&stack_frame);
@@ -1106,7 +851,7 @@ extern "x86-interrupt" fn simd_floating_point_handler(stack_frame: InterruptStac
 /// 仮想化例外は、仮想化機能を使用している環境で、仮想化関連のエラーが発生した場合に発生する。通常は、仮想化機能の設定ミスや、仮想化環境でサポートされていない操作が原因で発生することが多い。
 /// ユーザーモードで発生した場合はプロセスを終了させ、カーネルモードで発生した場合はシステム全体を停止する。
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 extern "x86-interrupt" fn virtualization_handler(stack_frame: InterruptStackFrame) {
     let _entered_from_user = enter_from_user(&stack_frame);
@@ -1156,7 +901,7 @@ extern "x86-interrupt" fn mouse_interrupt_handler(mut stack_frame: InterruptStac
 /// 一般的なハードウェア割り込み（例: キーボード、マウス、ネットワークカードなど）を処理するためのスタブハンドラ
 /// とりあえず、割り込みが発生したことをログに出力し、EOIを送信するだけの簡単な実装
 ///
-/// ## Arguments
+/// ## 引数
 /// - `stack_frame`: 割り込み発生時のCPU状態を表す構造体
 ///
 /// このハンドラは、将来的に各デバイスに対応した具体的な処理を実装するためのプレースホルダとして使用される予定

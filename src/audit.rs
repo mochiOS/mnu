@@ -110,8 +110,8 @@ impl AuditFile {
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
-        // At cursor exhaustion retain the last valid history, never wrap a
-        // reader into unrelated bytes. Console reporting remains independent.
+        // カーソルが上限に達したら最後の有効な履歴を保持し、折り返して無関係なデータを読ませない。
+        // コンソールへの出力は独立して続ける。
         let _ = self.data.append(bytes);
     }
 
@@ -146,19 +146,16 @@ impl<'a> SliceWriter<'a> {
 
 impl fmt::Write for SliceWriter<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
         let remaining = self.buf.len().saturating_sub(self.pos);
-        if bytes.len() > remaining {
-            let mut take = remaining;
-            while !s.is_char_boundary(take) {
-                take -= 1;
-            }
-            self.buf[self.pos..self.pos + take].copy_from_slice(&bytes[..take]);
-            self.pos += take;
+        let take = s.floor_char_boundary(remaining);
+
+        self.buf[self.pos..self.pos + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.pos += take;
+
+        if take != s.len() {
             return Err(fmt::Error);
         }
-        self.buf[self.pos..self.pos + bytes.len()].copy_from_slice(bytes);
-        self.pos += bytes.len();
+
         Ok(())
     }
 }
@@ -168,7 +165,7 @@ static AUDIT_LOG: SpinLock<[AuditRecord; AUDIT_CAPACITY]> =
 static AUDIT_FILE: SpinLock<AuditFile> = SpinLock::new(AuditFile::new());
 static AUDIT_SEQ: AtomicUsize = AtomicUsize::new(1);
 
-/// Format bounded diagnostics without heap allocation, including under OOM.
+/// メモリ不足時でもヒープを使わず、上限を設けて診断メッセージを整形する。
 pub fn log_args(kind: AuditEventKind, arguments: fmt::Arguments<'_>) {
     let mut bytes = [0; AUDIT_MSG_LEN];
     let mut writer = SliceWriter::new(&mut bytes);
@@ -181,6 +178,7 @@ pub fn log_args(kind: AuditEventKind, arguments: fmt::Arguments<'_>) {
 pub fn log(kind: AuditEventKind, message: &str) {
     let seq = AUDIT_SEQ.fetch_add(1, Ordering::Relaxed) as u64;
     let idx = (seq as usize) % AUDIT_CAPACITY;
+
     {
         let mut log = AUDIT_LOG.lock();
         let slot = &mut log[idx];
@@ -188,6 +186,7 @@ pub fn log(kind: AuditEventKind, message: &str) {
         slot.kind = kind;
         slot.write_message(message);
     }
+
     {
         let mut file = AUDIT_FILE.lock();
         file.append_record(seq, kind, message);
@@ -201,23 +200,24 @@ pub fn snapshot_into(out: &mut [AuditRecord]) -> usize {
     }
     let next_seq = AUDIT_SEQ.load(Ordering::Acquire) as u64;
     let start_seq = next_seq.saturating_sub(AUDIT_CAPACITY as u64).max(1);
+
     let log = AUDIT_LOG.lock();
+    let records = (start_seq..next_seq).filter_map(|seq| {
+        let record = &log[(seq as usize) % AUDIT_CAPACITY];
+        (record.seq == seq).then_some(record)
+    });
+
     let mut written = 0;
-    for seq in start_seq..next_seq {
-        if written >= out.len() {
-            break;
-        }
-        let idx = (seq as usize) % AUDIT_CAPACITY;
-        if log[idx].seq == seq {
-            out[written] = log[idx];
-            written += 1;
-        }
+    for (dest, record) in out.iter_mut().zip(records) {
+        *dest = *record;
+        written += 1;
     }
+
     written
 }
 
-/// Read-only diagnostic bytes with a reader-owned absolute cursor. Permission
-/// checks belong to the native API which exposes this internal mechanism.
+/// 読み手自身が管理する絶対位置から診断データを読み取る。
+/// 権限はこの機能を公開するカーネル API が検査する。
 pub fn read_cursor(
     cursor: u64,
     out: &mut [u8],

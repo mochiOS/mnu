@@ -224,7 +224,7 @@ pub enum Capability {
 }
 
 impl Capability {
-    /// Validate an opaque label without interning it or assigning authority.
+    /// 名前の妥当性だけを調べる。名前の登録や権限の付与は行わない。
     pub(crate) fn valid_name(name: &str) -> bool {
         valid_capability_name(name)
     }
@@ -270,11 +270,12 @@ impl Capability {
         Self::try_intern(s).ok()
     }
 
-    /// Register a name without publishing an ID until storage is prepared.
+    /// 格納領域を確保してから名前に対応する ID を公開する。
     pub fn try_intern(s: &str) -> Result<Self, mnu_abi::status::Error> {
         if !valid_capability_name(s) {
             return Err(mnu_abi::status::Error::InvalidArgument);
         }
+
         match builtin_capability(s) {
             Some(capability) => Ok(capability),
             None => intern_dynamic_capability(s),
@@ -431,8 +432,7 @@ pub fn capability_implies(parent: Capability, child: Capability) -> bool {
 /// capability の集合
 #[derive(Clone, Debug, Default)]
 pub struct CapabilitySet {
-    // Sorted and unique, preserving the previous set's iteration order while
-    // allowing native callers to reserve storage before changing authority.
+    // 重複のない昇順で従来の走査順を保つ。権限を変更する前に必要な容量を予約できる。
     caps: Vec<Capability>,
 }
 
@@ -468,26 +468,27 @@ impl CapabilitySet {
         }
     }
 
-    /// Add a capability without changing the set if storage cannot be reserved.
+    /// 領域を確保できない場合は集合を変更せずに失敗を返す。
     pub fn try_insert(&mut self, cap: Capability) -> Result<(), mnu_abi::status::Error> {
-        if let Err(index) = self.caps.binary_search(&cap) {
-            self.caps
-                .try_reserve(1)
-                .map_err(|_| mnu_abi::status::Error::ResourceUnavailable)?;
-            self.caps.insert(index, cap);
-        }
+        let Err(index) = self.caps.binary_search(&cap) else {
+            return Ok(());
+        };
+
+        self.caps
+            .try_reserve(1)
+            .map_err(|_| mnu_abi::status::Error::ResourceUnavailable)?;
+        self.caps.insert(index, cap);
         Ok(())
     }
 
-    /// capability を削除
+    /// 指定した権限があれば削除する。
     pub fn remove(&mut self, cap: Capability) -> bool {
-        match self.caps.binary_search(&cap) {
-            Ok(index) => {
-                self.caps.remove(index);
-                true
-            }
-            Err(_) => false,
-        }
+        let Ok(index) = self.caps.binary_search(&cap) else {
+            return false;
+        };
+
+        self.caps.remove(index);
+        true
     }
 
     /// capability の個数を返す
@@ -565,14 +566,16 @@ impl KernelAuthoritySet {
         }
     }
 
-    /// Add an exact authority, leaving the set unchanged on allocation failure.
+    /// 対象まで一致する権限がなければ追加する。領域を確保できない場合は集合を変更しない。
     pub fn try_insert(&mut self, authority: KernelAuthority) -> Result<(), mnu_abi::status::Error> {
-        if !self.authorities.contains(&authority) {
-            self.authorities
-                .try_reserve(1)
-                .map_err(|_| mnu_abi::status::Error::ResourceUnavailable)?;
-            self.authorities.push(authority);
+        if self.authorities.contains(&authority) {
+            return Ok(());
         }
+
+        self.authorities
+            .try_reserve(1)
+            .map_err(|_| mnu_abi::status::Error::ResourceUnavailable)?;
+        self.authorities.push(authority);
         Ok(())
     }
 
@@ -584,6 +587,7 @@ impl KernelAuthoritySet {
         else {
             return false;
         };
+
         self.authorities.remove(index);
         true
     }

@@ -55,7 +55,7 @@ pub struct IpcConfig {
 
 #[derive(Clone, Copy)]
 pub struct MemoryConfig {
-    /// Per-object logical extent, not an aggregate resident-page quota.
+    /// 個々のメモリオブジェクトの論理サイズ上限。常駐ページの総量はここでは制限しない。
     pub max_object_pages: usize,
 }
 
@@ -158,18 +158,21 @@ fn load_kernel_config(module_bytes: &[u8]) -> KernelConfig {
         return config;
     };
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        apply_key_value(&mut config, key.trim(), value.trim());
+    for (key, value) in text.lines().filter_map(setting) {
+        apply_key_value(&mut config, key, value);
     }
 
     config
+}
+
+fn setting(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+
+    let (key, value) = line.split_once('=')?;
+    Some((key.trim(), value.trim()))
 }
 
 fn parse_u64(value: &str) -> Option<u64> {
@@ -183,148 +186,62 @@ fn parse_u64(value: &str) -> Option<u64> {
     }
 }
 
-fn parse_usize(value: &str) -> Option<usize> {
-    parse_u64(value).and_then(|v| usize::try_from(v).ok())
-}
-
-fn parse_u8(value: &str) -> Option<u8> {
-    parse_u64(value).and_then(|v| u8::try_from(v).ok())
+/// 設定先の型に収まらない値は無視し、直前の設定を維持する。
+fn assign<T: TryFrom<u64>>(target: &mut T, value: u64) {
+    if let Ok(value) = T::try_from(value) {
+        *target = value;
+    }
 }
 
 fn apply_key_value(config: &mut KernelConfig, key: &str, value: &str) {
+    let Some(value) = parse_u64(value) else {
+        return;
+    };
+
     match key {
         "scheduler.default_time_slice_ms" => {
-            if let Some(v) = parse_u64(value) {
-                config.scheduler.default_time_slice_ms = v;
-            }
+            assign(&mut config.scheduler.default_time_slice_ms, value)
         }
-        "scheduler.interactive_min_ms" => {
-            if let Some(v) = parse_u64(value) {
-                config.scheduler.interactive_min_ms = v;
-            }
-        }
-        "scheduler.interactive_mid_ms" => {
-            if let Some(v) = parse_u64(value) {
-                config.scheduler.interactive_mid_ms = v;
-            }
-        }
-        "scheduler.interactive_max_ms" => {
-            if let Some(v) = parse_u64(value) {
-                config.scheduler.interactive_max_ms = v;
-            }
-        }
-        "scheduler.normal_ms" => {
-            if let Some(v) = parse_u64(value) {
-                config.scheduler.normal_ms = v;
-            }
-        }
-        "scheduler.cpu_bound_ms" => {
-            if let Some(v) = parse_u64(value) {
-                config.scheduler.cpu_bound_ms = v;
-            }
-        }
-        "scheduler.background_ms" => {
-            if let Some(v) = parse_u64(value) {
-                config.scheduler.background_ms = v;
-            }
-        }
+        "scheduler.interactive_min_ms" => assign(&mut config.scheduler.interactive_min_ms, value),
+        "scheduler.interactive_mid_ms" => assign(&mut config.scheduler.interactive_mid_ms, value),
+        "scheduler.interactive_max_ms" => assign(&mut config.scheduler.interactive_max_ms, value),
+        "scheduler.normal_ms" => assign(&mut config.scheduler.normal_ms, value),
+        "scheduler.cpu_bound_ms" => assign(&mut config.scheduler.cpu_bound_ms, value),
+        "scheduler.background_ms" => assign(&mut config.scheduler.background_ms, value),
         "scheduler.low_priority_threshold" => {
-            if let Some(v) = parse_u8(value) {
-                config.scheduler.low_priority_threshold = v;
-            }
+            assign(&mut config.scheduler.low_priority_threshold, value)
         }
         "scheduler.cpu_bias_priority_threshold" => {
-            if let Some(v) = parse_u8(value) {
-                config.scheduler.cpu_bias_priority_threshold = v;
-            }
+            assign(&mut config.scheduler.cpu_bias_priority_threshold, value)
         }
         "scheduler.interactive_priority_threshold" => {
-            if let Some(v) = parse_u8(value) {
-                config.scheduler.interactive_priority_threshold = v;
-            }
+            assign(&mut config.scheduler.interactive_priority_threshold, value)
         }
-        "ipc.mailbox_cap" => {
-            if let Some(v) = parse_usize(value) {
-                config.ipc.mailbox_cap = v;
-            }
+
+        "ipc.mailbox_cap" => assign(&mut config.ipc.mailbox_cap, value),
+        "ipc.max_msg_size" => assign(&mut config.ipc.max_msg_size, value),
+
+        "memory.max_object_pages" if value != 0 && value <= (usize::MAX / 4096) as u64 => {
+            assign(&mut config.memory.max_object_pages, value)
         }
-        "ipc.max_msg_size" => {
-            if let Some(v) = parse_usize(value) {
-                config.ipc.max_msg_size = v;
-            }
-        }
-        "memory.max_object_pages" => {
-            if let Some(pages) =
-                parse_usize(value).filter(|pages| *pages != 0 && *pages <= usize::MAX / 4096)
-            {
-                config.memory.max_object_pages = pages;
-            }
-        }
-        "capability.max_name_len" => {
-            if let Some(v) = parse_usize(value) {
-                config.capability.max_name_len = v;
-            }
-        }
-        "exec.stack_top_base" => {
-            if let Some(v) = parse_u64(value) {
-                config.exec.stack_top_base = v;
-            }
-        }
-        "exec.stack_aslr_max_pages" => {
-            if let Some(v) = parse_u64(value) {
-                config.exec.stack_aslr_max_pages = v;
-            }
-        }
-        "exec.user_stack_size_pages" => {
-            if let Some(v) = parse_usize(value) {
-                config.exec.user_stack_size_pages = v;
-            }
-        }
-        "exec.tls_base_min" => {
-            if let Some(v) = parse_u64(value) {
-                config.exec.tls_base_min = v;
-            }
-        }
-        "exec.tls_aslr_max_pages" => {
-            if let Some(v) = parse_u64(value) {
-                config.exec.tls_aslr_max_pages = v;
-            }
-        }
-        "exec.initial_tls_size" => {
-            if let Some(v) = parse_u64(value) {
-                config.exec.initial_tls_size = v;
-            }
-        }
-        "exec.memory_map_base_min" => {
-            if let Some(v) = parse_u64(value) {
-                config.exec.memory_map_base_min = v;
-            }
-        }
+
+        "capability.max_name_len" => assign(&mut config.capability.max_name_len, value),
+
+        "exec.stack_top_base" => assign(&mut config.exec.stack_top_base, value),
+        "exec.stack_aslr_max_pages" => assign(&mut config.exec.stack_aslr_max_pages, value),
+        "exec.user_stack_size_pages" => assign(&mut config.exec.user_stack_size_pages, value),
+        "exec.tls_base_min" => assign(&mut config.exec.tls_base_min, value),
+        "exec.tls_aslr_max_pages" => assign(&mut config.exec.tls_aslr_max_pages, value),
+        "exec.initial_tls_size" => assign(&mut config.exec.initial_tls_size, value),
+        "exec.memory_map_base_min" => assign(&mut config.exec.memory_map_base_min, value),
         "exec.memory_map_aslr_max_pages" => {
-            if let Some(v) = parse_u64(value) {
-                config.exec.memory_map_aslr_max_pages = v;
-            }
+            assign(&mut config.exec.memory_map_aslr_max_pages, value)
         }
-        "exec.kernel_thread_stack_size" => {
-            if let Some(v) = parse_usize(value) {
-                config.exec.kernel_thread_stack_size = v;
-            }
-        }
-        "cext.module_load_base_start" => {
-            if let Some(v) = parse_u64(value) {
-                config.cext.module_load_base_start = v;
-            }
-        }
-        "cext.module_load_guard" => {
-            if let Some(v) = parse_u64(value) {
-                config.cext.module_load_guard = v;
-            }
-        }
-        "cext.max_read_bytes" => {
-            if let Some(v) = parse_usize(value) {
-                config.cext.max_read_bytes = v;
-            }
-        }
+        "exec.kernel_thread_stack_size" => assign(&mut config.exec.kernel_thread_stack_size, value),
+
+        "cext.module_load_base_start" => assign(&mut config.cext.module_load_base_start, value),
+        "cext.module_load_guard" => assign(&mut config.cext.module_load_guard, value),
+        "cext.max_read_bytes" => assign(&mut config.cext.max_read_bytes, value),
         _ => {}
     }
 }

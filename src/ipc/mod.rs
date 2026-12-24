@@ -1,12 +1,14 @@
-//! Endpoint identity, owned messages, mailboxes and kernel IPC transport.
+//! エンドポイントの識別、メッセージの所有権、メールボックスとカーネル内の IPC 通信。
 
 use crate::interrupt::spinlock::{SpinLock, SpinLockGuard};
-use alloc::alloc::{alloc, Layout};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
+
+mod message_cache;
+pub(crate) use message_cache::{allocate_message, release_message};
 
 pub(crate) mod lifetime;
 pub(crate) mod provider;
@@ -58,17 +60,16 @@ pub(crate) struct EndpointRecord {
     pub(crate) rights: EndpointRights,
 }
 
-// Global endpoint IDs occupy a disjoint opaque range from process-local
-// object Handles. Decode addressing policy at the syscall boundary.
-// The sender handle is carried in the upper 32 bits of a successful syscall
-// result, so it must also stay below bit 31 to keep that result non-negative.
+// 大域エンドポイント ID とプロセス内のオブジェクトハンドルは値域を分け、
+// システムコールの入口で宛先の種類を判別する。送信元ハンドルは成功時の戻り値の
+// 上位 32 ビットを使うため、戻り値が負にならないようビット 31 を立てない。
 pub(crate) const ENDPOINT_HANDLE_BASE: u64 = 0x4000_0000;
 pub(crate) const ENDPOINT_HANDLE_LIMIT: u64 = 0x7fff_ffff;
 pub(crate) static NEXT_ENDPOINT_HANDLE: AtomicU64 = AtomicU64::new(ENDPOINT_HANDLE_BASE);
 pub(crate) static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) static ENDPOINTS: Mutex<Option<BTreeMap<u64, EndpointRecord>>> = Mutex::new(None);
-// Keys are globally unique IPC lifetimes, not reusable native thread IDs.
+// キーには再利用されるスレッド ID を使わず、IPC の有効期間ごとに一意の値を使う。
 pub(crate) static DEFAULT_ENDPOINTS_BY_GENERATION: Mutex<Option<BTreeMap<u64, u64>>> =
     Mutex::new(None);
 
@@ -170,8 +171,8 @@ pub(crate) fn endpoint_handle_for_thread(thread_id: u64) -> Option<u64> {
 pub(crate) fn ensure_endpoint_for_thread(thread_id: u64) -> Option<u64> {
     let endpoint = endpoint_for_thread(thread_id)?;
     let rights = endpoint_rights_for_thread(thread_id);
-    // Serialize creation of a default for this lifetime. Concurrent callers
-    // must agree on the sender identity used to authenticate synchronous replies.
+    // 同一世代の既定エンドポイント作成を直列化し、並行する呼び出しでも
+    // 同期応答の認証に同じ送信元を使う。
     let handle = with_default_endpoints_mut(|defaults| {
         if !endpoint_is_valid(endpoint) {
             return None;
@@ -200,8 +201,8 @@ pub(crate) fn ensure_endpoint_for_thread(thread_id: u64) -> Option<u64> {
         defaults.insert(endpoint.generation, handle);
         Some(handle)
     })?;
-    // Replacement may commit while creating this record. Its generation key
-    // cannot overwrite the new image's default; clean a late old insertion.
+    // 作成中にイメージの置換が確定することがある。世代別のキーで新しい既定値を保護し、
+    // 遅れて挿入された旧世代のレコードを削除する。
     if !endpoint_is_valid(endpoint) {
         retire_endpoint_records(endpoint);
         return None;
@@ -216,7 +217,7 @@ pub(crate) fn record_matches_endpoint(record: &EndpointRecord, endpoint: IpcEndp
 }
 
 pub(crate) fn retire_endpoint_records(endpoint: IpcEndpoint) {
-    // Same lock order as default creation; no thread/queue lock is held.
+    // 既定エンドポイント作成時と同じ順序でロックする。スレッドやキューのロックは保持しない。
     with_default_endpoints_mut(|defaults| {
         defaults.remove(&endpoint.generation);
         with_endpoints_mut(|endpoints| {
@@ -281,7 +282,7 @@ pub(crate) fn remove_endpoint_waiter(endpoint: IpcEndpoint, waiter: crate::task:
 }
 
 pub(crate) fn ipc_mailbox_cap() -> usize {
-    // At least one ordinary message and one synchronous reply must fit.
+    // 通常メッセージと同期応答を最低一件ずつ格納できること。
     crate::config::kernel()
         .ipc
         .mailbox_cap
@@ -404,8 +405,7 @@ pub(crate) struct Mailbox {
     pub(crate) free_count: usize,
     /// メッセージ待ちでスリープ中のスレッドID (0=なし)
     pub(crate) waiter: u64,
-    /// Endpoints whose synchronous calls this thread has received and may
-    /// answer later.
+    /// このスレッドが受け取った同期呼び出しに後で応答できるエンドポイント。
     pub(crate) reply_targets: Vec<ReplyTarget>,
     pub(crate) reply_owner: Option<(u64, u64)>,
 }
@@ -439,16 +439,16 @@ impl Mailbox {
         owner: (u64, u64),
     ) -> Result<Option<ReplyTarget>, u64> {
         use mnu_abi::status::Error;
-        // Mailboxes are indexed by reusable thread slots. Reply authority may
-        // never survive into a different thread or a new slot generation.
+        // メールボックスの添字は再利用可能なスレッドスロット。
+        // 別のスレッドや新しい世代に応答権限を引き継がせない。
         if self.reply_owner != Some(owner) {
             self.reply_targets.clear();
             self.reply_owner = Some(owner);
         }
         self.reply_targets
             .retain(|target| endpoint_is_valid(target.source));
-        // A caller can retire after enqueue. Consume its request without
-        // minting stale reply authority rather than wedging the receive queue.
+        // キューへの追加後に呼び出し元が終了する場合がある。
+        // 受信を滞らせず、失効した応答権限も発行せずに要求を取り出す。
         let Some(record) = endpoint_record_from_handle(endpoint) else {
             return Ok(None);
         };
@@ -494,8 +494,7 @@ impl Mailbox {
     }
 
     pub(crate) fn reserve_slot(&mut self, is_reply: bool) -> Option<usize> {
-        // A caller waiting for a reply cannot drain ordinary notifications.
-        // Keep one queue slot available for its outstanding synchronous call.
+        // 応答を待つ呼び出し元は通常通知を処理できないため、同期応答用に一枠を残す。
         let limit = ipc_mailbox_cap().saturating_sub(usize::from(!is_reply));
         if self.free_count == 0 || self.count >= limit {
             return None;
@@ -519,9 +518,8 @@ impl Mailbox {
         Some(idx)
     }
 
-    /// Rejected messages remain caller-owned so their attached resources can
-    /// be released after the mailbox lock is dropped. None means corrupted
-    /// storage has already been retired by quarantine.
+    /// 拒否したメッセージは呼び出し元に返し、メールボックスのロック解放後に添付資源を解放する。
+    /// None は破損した領域をすでに隔離して破棄したことを示す。
     pub(crate) fn enqueue_message(
         &mut self,
         message: Box<Message>,
@@ -589,8 +587,8 @@ impl Mailbox {
             .and_then(Option::as_deref_mut)
             .ok_or(())?;
         if message.message_id == 0 {
-            // Rotating an existing queue entry keeps its identity. Never wrap
-            // and let a delayed receive commit consume a reused allocation.
+            // キュー内を移動しても識別子は維持する。遅れて確定する受信処理が再利用後の領域を
+            // 取り出さないように、識別子の周回を許さない。
             message.message_id = NEXT_MESSAGE_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| ())?;
@@ -611,9 +609,8 @@ impl Mailbox {
         Some(idx)
     }
 
-    /// Detach only the retired destination's messages. The caller releases
-    /// their attachments after dropping the mailbox lock. Filtering preserves
-    /// FIFO order for a newer generation already occupying this reusable slot.
+    /// 廃止した宛先のメッセージだけを外し、呼び出し元がロック解放後に添付資源を解放する。
+    /// 同じスロットを使う新しい世代のメッセージは到着順を保つ。
     pub(crate) fn retire_destination(
         &mut self,
         endpoint: IpcEndpoint,
@@ -727,8 +724,7 @@ impl Mailbox {
             let copy_len = core::cmp::min(msg.len, output.len());
             output[..copy_len].copy_from_slice(&msg.data[..copy_len]);
             let from = msg.from;
-            // Remove just the selected reply. Rotating the prefix during the
-            // scan moves earlier notifications behind later ones.
+            // 指定された応答だけを取り出す。走査中に先頭部分を末尾に回すと通知の順序が崩れる。
             if offset == 0 {
                 self.dequeue_slot()?;
             } else {
@@ -757,99 +753,6 @@ impl Mailbox {
     }
 }
 
-pub(crate) struct MessageCache {
-    pub(crate) slots: [Option<Box<Message>>; MESSAGE_CACHE_CAP],
-    pub(crate) count: usize,
-}
-
-impl MessageCache {
-    pub(crate) const fn new() -> Self {
-        Self {
-            slots: [const { None }; MESSAGE_CACHE_CAP],
-            count: 0,
-        }
-    }
-
-    pub(crate) fn take(&mut self) -> Option<Box<Message>> {
-        if self.count == 0 {
-            return None;
-        }
-        self.count -= 1;
-        match self.slots[self.count].take() {
-            Some(message) => Some(message),
-            None => {
-                self.quarantine("ipc message cache count points to an empty slot");
-                None
-            }
-        }
-    }
-
-    pub(crate) fn put(&mut self, message: Box<Message>) -> Result<(), Box<Message>> {
-        if self.count >= MESSAGE_CACHE_CAP {
-            return Err(message);
-        }
-        if self.slots[self.count].is_some() {
-            self.quarantine("ipc message cache points to an occupied slot");
-            return Err(message);
-        }
-        self.slots[self.count] = Some(message);
-        self.count += 1;
-        Ok(())
-    }
-
-    pub(crate) fn quarantine(&mut self, reason: &'static str) {
-        crate::audit::log(crate::audit::AuditEventKind::Quarantine, reason);
-        for message in self.slots.iter_mut().filter_map(Option::take) {
-            drop(wipe_message(message));
-        }
-        self.count = 0;
-    }
-}
-
-pub(crate) fn wipe_message(mut message: Box<Message>) -> Box<Message> {
-    // Volatile stores do not drop the overwritten value. Release any authority
-    // still owned by a discarded message before erasing its reusable storage.
-    drop(core::mem::replace(
-        &mut message.object_handles,
-        ObjectHandleAttachments::empty(),
-    ));
-    // The volatile replacement keeps message contents from surviving in a
-    // reusable kernel heap allocation after the queue releases them.
-    unsafe {
-        core::ptr::write_volatile(message.as_mut(), Message::empty());
-    }
-    message
-}
-
-pub(crate) fn release_message(message: Box<Message>) {
-    let message = wipe_message(message);
-    if let Err(message) = MESSAGE_CACHE.lock().put(message) {
-        drop(message);
-    }
-}
-
-pub(crate) fn allocate_message() -> Option<Box<Message>> {
-    if let Some(message) = MESSAGE_CACHE.lock().take() {
-        return Some(message);
-    }
-    let layout = Layout::new::<Message>();
-    // SAFETY: The returned pointer is checked before it is initialized and
-    // converted into a Box with the same global allocator and layout.
-    let pointer = unsafe { alloc(layout) }.cast::<Message>();
-    if pointer.is_null() {
-        return None;
-    }
-    // SAFETY: `pointer` is non-null, suitably aligned for Message, and owns one
-    // allocation of exactly `Layout::new::<Message>()` bytes.
-    let message = unsafe {
-        pointer.write(Message::empty());
-        Box::from_raw(pointer)
-    };
-    crate::performance::increment(crate::performance::CounterMetric::IpcSendAllocations, 1);
-    Some(message)
-}
-
-pub(crate) static MESSAGE_CACHE: SpinLock<MessageCache> = SpinLock::new(MessageCache::new());
 pub(crate) static MAILBOXES: SpinLock<[Mailbox; MAX_THREADS]> =
     SpinLock::new([const { Mailbox::new() }; MAX_THREADS]);
 
@@ -863,10 +766,10 @@ pub(crate) fn lock_mailboxes() -> SpinLockGuard<'static, [Mailbox; MAX_THREADS]>
     guard
 }
 
-/// Commit the kept native thread's new IPC lifetime after image installation.
-/// Changing the generation precedes mailbox retirement: an old send which
-/// already validated under MAILBOXES must finish before retirement acquires
-/// that lock; later sends fail validation. Purge completes before user entry.
+/// イメージの設置後、存続するスレッドの IPC 世代を確定する。
+/// 先に世代を更新し、MAILBOXES のロック内で検査済みの旧送信が完了してから
+/// 旧メールボックスを破棄する。以降の旧世代宛て送信は検査に失敗する。
+/// ユーザー空間に戻る前に旧メッセージをすべて取り除く。
 pub(crate) fn replace_thread_image_endpoint(
     thread: crate::task::ThreadId,
     generation: crate::task::ipc_generation::Reserved,
@@ -874,9 +777,8 @@ pub(crate) fn replace_thread_image_endpoint(
     if let Some((slot, previous)) =
         crate::task::thread::replace_ipc_generation(thread, generation.into_raw())
     {
-        // This is the kept current thread, still inside image replacement.
-        // It cannot yet have installed a new-image inbox wait. Delayed generic
-        // retirement cannot infer that from the unchanged native TID alone.
+        // 現在のスレッドはイメージ置換中なので、新しい受信待ちをまだ登録していない。
+        // 遅れて実行される一般の破棄処理では、変化しないスレッド ID だけからこの状態を判断できない。
         {
             let mut boxes = lock_mailboxes();
             if boxes[slot].waiter == thread.as_u64() {
@@ -892,8 +794,8 @@ pub(crate) fn replace_thread_image_endpoint(
     lifetime::remove_waiter(thread);
 }
 
-/// The caller has published termination and released the thread queue lock.
-/// Exact destination filtering also tolerates delayed cleanup after slot reuse.
+/// 呼び出し元は終了を公開し、スレッドキューのロックを解放済み。
+/// 宛先を厳密に照合するため、スロットの再利用後でも旧世代だけを破棄できる。
 pub(crate) fn retire_endpoint(endpoint: IpcEndpoint) {
     if (endpoint.slot as usize) < MAX_THREADS {
         let retired = {
@@ -973,14 +875,13 @@ pub fn send_from_kernel(dest_thread_id: u64, data: &[u8]) -> bool {
     })
 }
 
-/// Sends one non-blocking message to an exact provider endpoint identity.
+/// 指定されたプロバイダーのエンドポイントに、待機せず一件送信する。
 pub(crate) fn send_provider_from_kernel(endpoint: IpcEndpoint, data: &[u8]) -> bool {
     if data.len() > ipc_max_msg_size() || !endpoint_is_valid(endpoint) {
         return false;
     }
-    // Release notifications expect no reply. Reuse an existing sender, or the
-    // already supported kernel/no-sender value; never allocate endpoint maps
-    // while reclaiming a reference under memory pressure.
+    // 解放通知には応答が不要なので、既存の送信元かカーネル用の送信元なしの値を使う。
+    // メモリ不足で参照を回収する際にエンドポイント表を新たに確保しない。
     let sender = crate::task::current_thread_id()
         .and_then(|thread| endpoint_handle_for_thread(thread.as_u64()))
         .unwrap_or(0);
@@ -1015,8 +916,7 @@ pub(crate) fn send_provider_from_kernel(endpoint: IpcEndpoint, data: &[u8]) -> b
     true
 }
 
-/// Performs a synchronous kernel-originated call against an exact endpoint
-/// identity rather than a process-visible endpoint handle.
+/// エンドポイントを直接指定してカーネルから同期呼び出しを行う。プロセス内のハンドルは使わない。
 pub(crate) fn call_provider_from_kernel(
     endpoint: IpcEndpoint,
     request: &[u8],
@@ -1040,8 +940,8 @@ pub(crate) fn call_provider_from_kernel(
     )
 }
 
-/// Attach only handles from the authenticated caller's own table, through the
-/// same attenuation enforcement as user-originated IPC.
+/// 認証済みの呼び出し元が所有する表からのみハンドルを添付する。
+/// ユーザー起点の IPC と同じ権限縮小の規則を適用する。
 pub(crate) fn call_provider_with_handle_from_kernel(
     endpoint: IpcEndpoint,
     request: &[u8],
@@ -1094,8 +994,8 @@ pub(crate) fn call_endpoint_with_attachments_from_kernel(
                 *slot as u16 == endpoint.slot && *generation == endpoint.generation
             })
             .ok_or_else(|| Error::NotFound.into_raw())?;
-    // Resolve the reply destination before publishing a request: an absent
-    // caller slot cannot receive a result and must not cause external work.
+    // 要求を公開する前に応答先を解決する。呼び出し元のスロットがなく
+    // 結果を受け取れない場合は、外部の処理を開始させない。
     let (caller_slot, caller_generation) =
         crate::task::ipc_slot_index_and_generation_by_u64(caller)
             .ok_or_else(|| Error::NotReady.into_raw())?;
@@ -1127,7 +1027,7 @@ pub(crate) fn call_endpoint_with_attachments_from_kernel(
             record_ipc_copy(request.len());
             message.object_handles = attachments;
             if mailbox.enqueue_slot(slot).is_err() {
-                // Keep ownership while retrying rather than discarding handles.
+                // 再試行中はハンドルを破棄せず、所有権を保持する。
                 let message = mailbox.slots[slot]
                     .as_deref_mut()
                     .ok_or_else(|| Error::BackingFailure.into_raw())?;

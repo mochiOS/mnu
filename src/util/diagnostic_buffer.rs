@@ -1,5 +1,5 @@
-// Bounded byte history with reader-owned absolute cursors. No filesystem,
-// process identity, service name, allocator, or persistence policy is involved.
+// 固定容量のバイト履歴。読み手がそれぞれ絶対位置を管理する。
+// ファイルシステム、プロセス ID、サービス名、メモリ割り当て、永続化方針には依存しない。
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorError {
@@ -44,12 +44,13 @@ impl<const N: usize> ByteRing<N> {
         self.length
     }
 
-    /// All cursor arithmetic is checked before changing the retained bytes.
+    /// 保存済みのデータを変更する前に、カーソルの加算が範囲内に収まることを確認する。
     pub fn append(&mut self, bytes: &[u8]) -> Result<(), CursorError> {
         let tail = self
             .end()
             .checked_add(bytes.len() as u64)
             .ok_or(CursorError::Exhausted)?;
+
         if bytes.len() >= N {
             self.data.copy_from_slice(&bytes[bytes.len() - N..]);
             self.start = 0;
@@ -57,10 +58,12 @@ impl<const N: usize> ByteRing<N> {
             self.head = tail - N as u64;
             return Ok(());
         }
+
         let evict = bytes.len().saturating_sub(N - self.length);
         self.start = (self.start + evict) % N;
         self.length -= evict;
         self.head += evict as u64;
+
         let mut write = (self.start + self.length) % N;
         for &byte in bytes {
             self.data[write] = byte;
@@ -70,18 +73,21 @@ impl<const N: usize> ByteRing<N> {
         Ok(())
     }
 
-    /// Reading never changes the buffer or any other reader's position. The
-    /// caller advances its cursor only after accepting/persisting this result.
+    /// 読み取りはバッファや他の読み手の位置を変更しない。
+    /// 呼び出し側は読み取り結果の受理や保存を終えてから自分の位置を進める。
     pub fn read(&self, cursor: u64, output: &mut [u8]) -> Result<ReadResult, CursorError> {
         if cursor > self.end() {
             return Err(CursorError::Ahead);
         }
+
         let begin = cursor.max(self.head);
         let offset = (begin - self.head) as usize;
         let bytes = output.len().min(self.length - offset);
+
         for (index, byte) in output[..bytes].iter_mut().enumerate() {
             *byte = self.data[(self.start + offset + index) % N];
         }
+
         Ok(ReadResult {
             bytes,
             next: begin + bytes as u64,

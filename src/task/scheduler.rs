@@ -1,13 +1,16 @@
+mod time_slice;
+
 use crate::interrupt::spinlock::SpinLock;
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Once;
 
+use self::time_slice::time_slice_ticks_for_thread;
 use super::context::switch_to_thread_with_slots;
-use super::ids::{SchedulingClass, ThreadId, ThreadState};
+use super::ids::{ThreadId, ThreadState};
 use super::thread::{
-    current_thread_id, current_thread_slot, remove_thread, set_current_thread, set_thread_state,
-    set_thread_state_at_slot, with_thread, with_thread_at_slot_mut,
-    with_thread_mut, THREAD_QUEUE,
+    THREAD_QUEUE, current_thread_id, current_thread_slot, remove_thread, set_current_thread,
+    set_thread_state, set_thread_state_at_slot, with_thread, with_thread_at_slot_mut,
+    with_thread_mut,
 };
 
 /// CPUごとのタイムスライス
@@ -47,68 +50,6 @@ impl Scheduler {
     }
 }
 
-fn classify_thread(
-    is_foreground: bool,
-    process_priority: u8,
-    interactive_score: u8,
-    cpu_burst_score: u8,
-) -> SchedulingClass {
-    let scheduler = crate::config::kernel().scheduler;
-    if is_foreground {
-        SchedulingClass::Interactive
-    } else if process_priority >= scheduler.low_priority_threshold {
-        SchedulingClass::Background
-    } else if cpu_burst_score >= 4 || process_priority >= scheduler.cpu_bias_priority_threshold {
-        SchedulingClass::CpuBound
-    } else if interactive_score >= 2 || process_priority <= scheduler.interactive_priority_threshold
-    {
-        SchedulingClass::Interactive
-    } else {
-        SchedulingClass::Normal
-    }
-}
-
-fn class_time_slice_ticks(
-    class: SchedulingClass,
-    is_foreground: bool,
-    interactive_score: u8,
-    process_priority: u8,
-) -> u64 {
-    let scheduler = crate::config::kernel().scheduler;
-    match class {
-        SchedulingClass::Interactive => {
-            if is_foreground || interactive_score >= 6 || process_priority <= 7 {
-                scheduler.interactive_min_ticks()
-            } else if interactive_score >= 4 || process_priority <= 15 {
-                scheduler.interactive_mid_ticks()
-            } else {
-                scheduler.interactive_max_ticks()
-            }
-        }
-        SchedulingClass::Normal => scheduler.normal_ticks(),
-        SchedulingClass::CpuBound => scheduler.cpu_bound_ticks(),
-        SchedulingClass::Background => {
-            scheduler.background_ticks()
-                + ((process_priority.saturating_sub(scheduler.low_priority_threshold)) / 16) as u64
-        }
-    }
-}
-
-fn time_slice_ticks_for_thread(
-    is_foreground: bool,
-    process_priority: u8,
-    interactive_score: u8,
-    cpu_burst_score: u8,
-) -> u64 {
-    let class = classify_thread(
-        is_foreground,
-        process_priority,
-        interactive_score,
-        cpu_burst_score,
-    );
-    class_time_slice_ticks(class, is_foreground, interactive_score, process_priority)
-}
-
 // 他のCPUのタイマー割り込みと同じキャッシュラインを更新しない。
 #[repr(align(64))]
 struct CpuScheduler(Once<SpinLock<Scheduler>>);
@@ -135,7 +76,7 @@ pub fn is_scheduler_enabled() -> bool {
 
 /// タイマー割り込み時に呼ばれる（タイマー割り込みハンドラから呼び出す）
 ///
-/// # Returns
+/// # 戻り値
 /// スケジューリングが必要な場合はtrue
 pub fn scheduler_tick(user_mode: bool) -> bool {
     #[cfg(feature = "performance-instrumentation")]
@@ -157,8 +98,7 @@ pub fn scheduler_tick(user_mode: bool) -> bool {
     }
 
     let should_schedule = scheduler().lock().tick();
-    // A wake is not an exhausted slice. Only shorten user work, never a
-    // kernel critical section or a syscall interrupted by the timer.
+    // 起床通知では時間枠を使い切っていない。カーネルの臨界区間やシステムコールを中断しない。
     if !should_schedule && !(user_mode && wake_pending()) {
         return false;
     }
@@ -177,8 +117,8 @@ pub fn scheduler_tick(user_mode: bool) -> bool {
     true
 }
 
-/// A remote wake can shorten user work without advancing the clock or
-/// charging another tick. Kernel continuations keep the normal safe points.
+/// 他の CPU からの起床通知でユーザー処理を切り替える。時計や消費時間は進めない。
+/// カーネル処理の切り替えは通常の安全な時点まで待つ。
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn reschedule_on_wake(user_mode: bool) {
     if !user_mode || !wake_pending() || !is_scheduler_enabled() {
@@ -213,8 +153,8 @@ fn schedule_with_slot() -> Option<(ThreadId, usize)> {
     selected
 }
 
-// Set and cleared under THREAD_QUEUE. A local wake must not mask a
-// remote request before this CPU has made a scheduling decision.
+// THREAD_QUEUE のロック中に更新する。次のスレッドを選ぶまで、
+// 自 CPU の通知で他の CPU からの要求を消さない。
 static WAKE_PENDING: [core::sync::atomic::AtomicU8; crate::percpu::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU8::new(0) }; crate::percpu::MAX_CPUS];
 
@@ -226,7 +166,8 @@ fn wake_pending() -> bool {
 }
 
 pub(crate) fn remote_wake_pending() -> bool {
-    WAKE_PENDING[crate::percpu::current_cpu_id()].load(core::sync::atomic::Ordering::Relaxed) == REMOTE_WAKE
+    WAKE_PENDING[crate::percpu::current_cpu_id()].load(core::sync::atomic::Ordering::Relaxed)
+        == REMOTE_WAKE
 }
 
 fn record_wake(owner: usize) {
@@ -253,51 +194,44 @@ fn select_next_thread() -> Option<(ThreadId, usize)> {
     let current_slot = current.and_then(|id| running_slot(&queue, id));
 
     // 現在のスレッドの状態を Running から Ready に戻す
-    if let Some(slot) = current_slot {
-        if queue
+    let running = current_slot.filter(|&slot| {
+        queue
             .get_slot(slot)
             .is_some_and(|thread| thread.state() == ThreadState::Running)
-        {
-            queue.set_state_at_slot(slot, ThreadState::Ready);
-        }
+    });
+    if let Some(slot) = running {
+        queue.set_state_at_slot(slot, ThreadState::Ready);
     }
 
     // 次の Ready スレッドを探す
     let next_slot = queue.next_ready_slot_for_cpu_after(current_slot, cpu)?;
+    let thread = queue.get_slot_mut(next_slot)?;
     #[cfg(feature = "performance-instrumentation")]
-    let mut wakeup_started = None;
-    let (next_id, next_pid, interactive_score, cpu_burst_score) =
-        queue.get_slot_mut(next_slot).map(|thread| {
-            #[cfg(feature = "performance-instrumentation")]
-            {
-                wakeup_started = thread.take_wakeup_started_cycles();
-            }
-            if cpu != 0 && thread.cpu_affinity().is_none() {
-                crate::debug!(
-                    "SMP CPU {} claimed thread {:?} '{}' rsp={:#x} rip={:#x}",
-                    cpu,
-                    thread.id(),
-                    thread.name(),
-                    thread.context().stack_pointer(),
-                    thread.context().instruction_pointer(),
-                );
-            }
-            thread.note_dispatch(cpu);
-            (
-                thread.id(),
-                thread.process_id(),
-                thread.interactive_score(),
-                thread.cpu_burst_score(),
-            )
-        })?;
+    let wakeup_started = thread.take_wakeup_started_cycles();
+
+    if cpu != 0 && thread.cpu_affinity().is_none() {
+        crate::debug!(
+            "SMP CPU {} claimed thread {:?} '{}' rsp={:#x} rip={:#x}",
+            cpu,
+            thread.id(),
+            thread.name(),
+            thread.context().stack_pointer(),
+            thread.context().instruction_pointer(),
+        );
+    }
+
+    thread.note_dispatch(cpu);
+    let next_id = thread.id();
+    let next_pid = thread.process_id();
+    let interactive_score = thread.interactive_score();
+    let cpu_burst_score = thread.cpu_burst_score();
 
     // 見つけた次のスレッドを Running 状態に設定
     queue.set_state_at_slot(next_slot, ThreadState::Running);
 
-    // Handle teardown and exit notifications can wake a thread while holding
-    // process state. Never take the process-table lock with THREAD_QUEUE held:
-    // the reverse process -> wake -> queue edge would deadlock across CPUs.
-    // Selection/state transitions are complete; retain only copied metadata.
+    // ハンドルの破棄や終了通知ではプロセスをロックしたままスレッドを起こす。
+    // 逆順のロックによる CPU 間のデッドロックを避けるため、選択と状態遷移を終えたら
+    // 必要な情報だけを残し、プロセス表に触れる前にキューのロックを外す。
     drop(queue);
 
     let (process_priority, is_foreground) = crate::task::with_process(next_pid, |process| {
@@ -329,8 +263,8 @@ fn select_next_thread() -> Option<(ThreadId, usize)> {
 ///
 /// スケジューラを呼び出して次のスレッドに切り替える
 pub fn yield_now() {
-    // Waiting backing I/O and transient faults must also make deferred VM
-    // cancellation progress. Flush only tries the VM lock and never waits/IPC.
+    // 入出力待ちや一時的な障害の間も、保留中の仮想メモリ操作の取り消しを進める。
+    // ロック取得を試すだけで、待機や IPC は行わない。
     crate::mem::extent_transaction::flush();
     if !is_scheduler_enabled() {
         return;
@@ -338,34 +272,38 @@ pub fn yield_now() {
 
     // スケジューリングと切り替えは割り込み禁止区間で実行し、
     // 状態更新と実際の切替の間に割り込みが入る競合窓を防ぐ。
-    crate::arch::interrupts::without_interrupts(|| {
-        if let Some((next_id, next_slot)) = schedule_with_slot() {
-            let current = current_thread_id();
-            // 次のスレッドが現在のスレッドと異なる場合のみ切り替え
-            if Some(next_id) != current {
-                unsafe {
-                    switch_to_thread_with_slots(current, next_id, next_slot);
-                }
-            }
-        }
-    });
+    crate::arch::interrupts::without_interrupts(switch_after_yield);
+}
+
+fn switch_after_yield() {
+    let Some((next_id, next_slot)) = schedule_with_slot() else {
+        return;
+    };
+
+    let current = current_thread_id();
+    if Some(next_id) == current {
+        return;
+    }
+
+    unsafe { switch_to_thread_with_slots(current, next_id, next_slot) };
 }
 
 /// スレッドをブロック状態にする
 ///
 /// 現在のスレッドをBlocked状態にして、次のスレッドにスケジューリング
 pub fn block_current_thread() {
-    if let Some(current_id) = current_thread_id() {
-        let _ = with_thread_mut(current_id, |thread| thread.note_voluntary_yield());
-        if let Some(slot) = current_thread_slot() {
-            set_thread_state_at_slot(slot, ThreadState::Blocked);
-        } else {
-            set_thread_state(current_id, ThreadState::Blocked);
-        }
+    let Some(current_id) = current_thread_id() else {
+        return;
+    };
 
-        // 次のスレッドにスケジューリング
-        yield_now();
+    let _ = with_thread_mut(current_id, |thread| thread.note_voluntary_yield());
+    if let Some(slot) = current_thread_slot() {
+        set_thread_state_at_slot(slot, ThreadState::Blocked);
+    } else {
+        set_thread_state(current_id, ThreadState::Blocked);
     }
+
+    yield_now();
 }
 
 /// スレッドをスリープ状態にする
@@ -386,22 +324,20 @@ pub fn wake_thread(id: ThreadId) {
     wake_waiter(id, false);
 }
 
-/// Wake a thread that has registered itself with a kernel wait queue.
+/// カーネルの待ち行列に登録されたスレッドを起こす。
 ///
-/// A registered waiter can still be Running in the short interval before it
-/// transitions to Sleeping. Latch that wakeup so `sleep_thread_unless_woken`
-/// cannot miss a notification delivered in that interval.
+/// 登録直後はまだ実行中のことがある。休眠に入るまでの通知を保持し、
+/// sleep_thread_unless_woken が通知を取りこぼさないようにする。
 pub fn wake_registered_waiter(id: ThreadId) {
     wake_waiter(id, true);
 }
 
-/// Wake an idle remote CPU without advancing its timer or preempting kernel
-/// work. Its idle loop rechecks the ready queue after the interrupt returns.
+/// 待機中の別の CPU を起こす。タイマーを進めず、カーネル処理も中断しない。
+/// 割り込みから戻ると待機ループが実行可能なスレッドを再確認する。
 pub(crate) const WAKE_VECTOR: u8 = 50;
 
-/// State, wake latch, and ready bitmap must change under the same queue lock.
-/// Otherwise a concurrently selected thread could be marked Ready while it
-/// is already running, or lose a wakeup between the state check and latch.
+/// 状態、起床通知、実行可能ビットを同じロックで更新する。
+/// 実行中のスレッドを再び実行可能にしたり、状態確認中に通知を失ったりしないため。
 fn wake_waiter(id: ThreadId, latch_running: bool) {
     let mut queue = THREAD_QUEUE.lock();
     let Some(slot) = queue.slot_index(id) else {
@@ -414,11 +350,7 @@ fn wake_waiter(id: ThreadId, latch_running: bool) {
         ThreadState::Sleeping | ThreadState::Blocked => {
             thread.note_interactive_wakeup();
             let cpu = thread.cpu_affinity();
-            if let Some(owner) = cpu {
-                if !thread.is_scheduling_suspended() {
-                    record_wake(owner);
-                }
-            }
+            record_runnable_wake(cpu.filter(|_| !thread.is_scheduling_suspended()));
             queue.set_state_at_slot(slot, ThreadState::Ready);
             cpu
         }
@@ -432,23 +364,26 @@ fn wake_waiter(id: ThreadId, latch_running: bool) {
         }
         _ => None,
     };
-    // Never send an IPI while holding the thread queue: the awakened CPU
-    // needs the same lock before it can select its now-ready thread.
+    // 起床先の CPU もスレッドの選択に同じロックを使う。解放してから IPI を送る。
     drop(queue);
-    if let Some(cpu) = wake_cpu {
-        if cpu != crate::percpu::current_cpu_id() {
-            let _ = crate::smp::send_fixed_ipi(cpu as u32, WAKE_VECTOR);
-        }
+    if let Some(cpu) = wake_cpu.filter(|&cpu| cpu != crate::percpu::current_cpu_id()) {
+        let _ = crate::smp::send_fixed_ipi(cpu as u32, WAKE_VECTOR);
+    }
+}
+
+fn record_runnable_wake(cpu: Option<usize>) {
+    if let Some(owner) = cpu {
+        record_wake(owner);
     }
 }
 
 /// 現在のスレッドをスリープ状態にする。
 ///
 /// pending_wakeup フラグが立っていれば眠らずに即座に返す（競合回避）。
-/// # Returns
+/// # 戻り値
 /// `true` なら実行を譲る。`false` なら通知済みなので待機条件を再確認する。
 pub fn sleep_thread_unless_woken(id: ThreadId) -> bool {
-    // Consume a wake or enter Sleeping under the same lock as wake_waiter.
+    // wake_waiter と同じロックの下で、通知の消費か休眠への遷移を行う。
     let mut queue = THREAD_QUEUE.lock();
     let Some(slot) = running_slot(&queue, id) else {
         return true;
@@ -475,7 +410,7 @@ pub fn terminate_thread(id: ThreadId) {
 
     if Some(id) == current_thread_id() {
         crate::syscall::address_wait::remove_waiter(id);
-        // SAFETY: current-thread termination never resumes this syscall.
+        // 終了したスレッドがこのシステムコールに復帰することはない。
         let kernel_stack = unsafe { remove_thread(id) }
             .map(|thread| thread.kernel_stack_base())
             .unwrap_or(0);
@@ -496,8 +431,7 @@ pub fn terminate_thread(id: ThreadId) {
         return;
     }
     crate::syscall::address_wait::remove_waiter(id);
-    // SAFETY: termination excludes dispatch, and the CPU reference check above
-    // proved no remote CPU still executes this thread.
+    // 終了済みのため再選択されず、他の CPU も実行していないことを確認済み。
     if let Some(thread) = unsafe { remove_thread(id) } {
         crate::task::free_kernel_stack(thread.kernel_stack_base());
     }
@@ -507,10 +441,9 @@ pub(crate) struct ImageQuiescence {
     held: [Option<ThreadId>; super::thread::ThreadQueue::MAX_THREADS],
 }
 
-/// The caller owns the image-transition gate, but holds no process/VM lock.
-/// Queue exclusion stops new dispatch; CPU handoff markers prove that outgoing
-/// contexts have also stopped. Do not freeze arbitrary CPUs inside kernel
-/// allocator/VM critical sections: wait for normal scheduler handoff instead.
+/// 呼び出し側はイメージ切り替えを排他し、プロセスや仮想メモリのロックは持たない。
+/// キューで新たな実行を止め、各 CPU の切り替え完了を待つ。
+/// メモリ管理の臨界区間で CPU を強制停止しない。
 pub(crate) fn quiesce_image_siblings(
     process: super::ProcessId,
     owner: ThreadId,
@@ -537,18 +470,16 @@ impl Drop for ImageQuiescence {
     }
 }
 
-/// The caller owns the image-transition gate and has completed all fallible
-/// image preparation. Do not release the old VM until every sibling has left
-/// its CPU, including an outgoing stack/context handoff.
+/// 呼び出し側はイメージ切り替えを排他し、失敗しうる準備を完了している。
+/// 全兄弟スレッドのスタックと実行状態の切り替えが終わるまで旧アドレス空間を保持する。
 pub(crate) fn retire_image_siblings(process: super::ProcessId, owner: ThreadId) {
     retire_process_threads(process, Some(owner));
 }
 
-/// Creation must be excluded by the image gate or the process STOPPING state.
-/// Never release mappings or publish process exit until remote CPU references,
-/// including outgoing stack/context handoffs, have disappeared.
+/// イメージ切り替えの排他か STOPPING 状態でスレッドの新規作成を防ぐ。
+/// 他の CPU がスタックや実行状態を参照する間はマッピングの解放も終了の公開も行わない。
 pub(crate) fn retire_process_threads(process: super::ProcessId, owner: Option<ThreadId>) {
-    // No allocation may fail after image preparation has completed.
+    // イメージの準備が完了した後に、失敗しうるメモリ確保を行わない。
     let mut siblings = [None; super::thread::ThreadQueue::MAX_THREADS];
     let mut count = 0;
     crate::task::for_each_thread(|thread| {
@@ -560,23 +491,31 @@ pub(crate) fn retire_process_threads(process: super::ProcessId, owner: Option<Th
     for &sibling in siblings.iter().flatten() {
         terminate_thread(sibling);
     }
-    loop {
-        for slot in &mut siblings {
-            let Some(id) = *slot else {
-                continue;
-            };
-            if let Some(thread) = super::thread::remove_quiescent_terminated_thread(id) {
-                crate::syscall::address_wait::remove_waiter(id);
-                crate::task::free_kernel_stack(thread.kernel_stack_base());
-                *slot = None;
-            } else if crate::task::with_thread(id, |_| ()).is_none() {
-                *slot = None;
-            }
-        }
-        if siblings.iter().all(Option::is_none) {
-            return;
-        }
+
+    while !reap_siblings(&mut siblings[..count]) {
         yield_now();
+    }
+}
+
+fn reap_siblings(siblings: &mut [Option<ThreadId>]) -> bool {
+    for slot in siblings.iter_mut() {
+        reap_sibling(slot);
+    }
+
+    siblings.iter().all(Option::is_none)
+}
+
+fn reap_sibling(slot: &mut Option<ThreadId>) {
+    let Some(id) = *slot else {
+        return;
+    };
+
+    if let Some(thread) = super::thread::remove_quiescent_terminated_thread(id) {
+        crate::syscall::address_wait::remove_waiter(id);
+        crate::task::free_kernel_stack(thread.kernel_stack_base());
+        *slot = None;
+    } else if crate::task::with_thread(id, |_| ()).is_none() {
+        *slot = None;
     }
 }
 
@@ -585,70 +524,66 @@ pub(crate) fn retire_process_threads(process: super::ProcessId, owner: Option<Th
 /// 現在のスレッドをTerminated状態にして削除し、次のスレッドにスケジューリング
 pub fn exit_current_task(exit_code: u64) -> ! {
     if let Some(current_id) = current_thread_id() {
-        crate::debug!("Exiting thread {:?} with code {}", current_id, exit_code);
-        if let Some(pid) = super::thread::begin_thread_exit(current_id) {
-            retire_process_threads(pid, Some(current_id));
-            if let Err(error) = crate::task::release_process_borrowed_mappings(pid) {
-                crate::warn!(
-                    "Borrowed mapping cleanup deferred for {:?}: {:#x}",
-                    pid,
-                    error
-                );
-            }
-            crate::task::mark_process_exited(pid, exit_code);
-        }
-
-        set_thread_state(current_id, ThreadState::Terminated);
-
-        // 現在のスレッドをクリア（先にクリアしないとschedule()が正しく動作しない）
-        set_current_thread(None, None);
-
-        crate::arch::interrupts::without_interrupts(|| {
-            // 次のスレッドにスケジューリング（戻ってこない）
-            if let Some((next_id, next_slot)) = schedule_with_slot() {
-                crate::debug!("Switching from exited thread to {:?}", next_id);
-
-                // スレッドをキューから削除（コンテキストスイッチ前に削除）
-                crate::syscall::address_wait::remove_waiter(current_id);
-                let kstack_base = with_thread(current_id, |t| t.kernel_stack_base()).unwrap_or(0);
-                // SAFETY: this final exit path cannot resume the old context;
-                // the switch below has no old context to save.
-                unsafe { remove_thread(current_id) };
-
-                // 実際の切替が終わるまでは現在のstackを再利用しない。
-                crate::task::retire_current_kernel_stack(kstack_base);
-
-                // コンテキストスイッチを実行（終了したスレッドのコンテキストは保存しない）
-                // old_context_ptr = None を渡すことで、現在のコンテキストを保存せずに次のスレッドにジャンプ
-                unsafe {
-                    switch_to_thread_with_slots(None, next_id, next_slot);
-                }
-
-                crate::audit::log(
-                    crate::audit::AuditEventKind::Fault,
-                    "scheduler switch_to_thread returned unexpectedly after exit",
-                );
-                crate::arch::interrupts::disable();
-                loop {
-                    crate::arch::wait_for_interrupt();
-                }
-            }
-        });
-
-        // スレッドをキューから削除
-        crate::syscall::address_wait::remove_waiter(current_id);
-        // SAFETY: the terminated current thread falls through only to halt.
-        if let Some(thread) = unsafe { remove_thread(current_id) } {
-            crate::task::retire_current_kernel_stack(thread.kernel_stack_base());
-        }
+        finish_current_thread(current_id, exit_code);
     }
 
-    // スレッドがない場合は永久にhaltして待機
-    crate::audit::log(
-        crate::audit::AuditEventKind::Fault,
-        "scheduler observed no more user threads",
-    );
+    halt_scheduler("scheduler observed no more user threads");
+}
+
+fn finish_current_thread(current_id: ThreadId, exit_code: u64) {
+    crate::debug!("Exiting thread {:?} with code {}", current_id, exit_code);
+    if let Some(pid) = super::thread::begin_thread_exit(current_id) {
+        finish_process(pid, current_id, exit_code);
+    }
+
+    // 次のスレッドを選ぶ前に、終了したスレッドを実行対象から外す。
+    set_thread_state(current_id, ThreadState::Terminated);
+    set_current_thread(None, None);
+
+    crate::arch::interrupts::without_interrupts(|| switch_after_exit(current_id));
+
+    // 切り替え先がない場合だけここに戻る。終了したスレッドは再開しない。
+    crate::syscall::address_wait::remove_waiter(current_id);
+    if let Some(thread) = unsafe { remove_thread(current_id) } {
+        crate::task::retire_current_kernel_stack(thread.kernel_stack_base());
+    }
+}
+
+fn finish_process(pid: super::ProcessId, current_id: ThreadId, exit_code: u64) {
+    retire_process_threads(pid, Some(current_id));
+
+    if let Err(error) = crate::task::release_process_borrowed_mappings(pid) {
+        crate::warn!(
+            "Borrowed mapping cleanup deferred for {:?}: {:#x}",
+            pid,
+            error
+        );
+    }
+
+    crate::task::mark_process_exited(pid, exit_code);
+}
+
+fn switch_after_exit(current_id: ThreadId) {
+    let Some((next_id, next_slot)) = schedule_with_slot() else {
+        return;
+    };
+    crate::debug!("Switching from exited thread to {:?}", next_id);
+
+    crate::syscall::address_wait::remove_waiter(current_id);
+    let kstack_base = with_thread(current_id, |t| t.kernel_stack_base()).unwrap_or(0);
+
+    // 終了した実行状態は保存しない。切り替えが完了するまでスタックの再利用を遅らせる。
+    unsafe { remove_thread(current_id) };
+    crate::task::retire_current_kernel_stack(kstack_base);
+    unsafe { switch_to_thread_with_slots(None, next_id, next_slot) };
+
+    halt_scheduler("scheduler switch_to_thread returned unexpectedly after exit");
+}
+
+fn halt_scheduler(reason: &str) -> ! {
+    crate::audit::log(crate::audit::AuditEventKind::Fault, reason);
     crate::arch::interrupts::disable();
+
     loop {
         crate::arch::wait_for_interrupt();
     }
@@ -666,117 +601,73 @@ pub fn schedule_and_switch() -> bool {
         return false;
     }
 
-    crate::arch::interrupts::without_interrupts(|| {
-        let current = current_thread_id();
-
-        // 次のスレッドを選択
-        if let Some((next_id, next_slot)) = schedule_with_slot() {
-            // 次のスレッドが現在のスレッドと異なる場合のみ切り替え
-            if Some(next_id) != current {
-                unsafe {
-                    switch_to_thread_with_slots(current, next_id, next_slot);
-                }
-                return true;
-            }
-        }
-        false
-    })
+    crate::arch::interrupts::without_interrupts(switch_if_needed)
 }
 
-/// 最初のスレッドを起動
-///
-/// スケジューラを開始して最初のスレッドにジャンプ
-pub fn start_scheduling() -> ! {
-    // 最初のスレッドを選択
-    if let Some(first_id) = super::thread::peek_next_thread() {
-        crate::arch::interrupts::without_interrupts(|| {
-            // 最初のスレッドを Running 状態に設定
-            set_thread_state(first_id, ThreadState::Running);
+fn switch_if_needed() -> bool {
+    let current = current_thread_id();
+    let Some((next_id, next_slot)) = schedule_with_slot() else {
+        return false;
+    };
 
-            with_thread(first_id, |thread| {
-                crate::info!(
-                    "Starting first thread: {} (id={:?})",
-                    thread.name(),
-                    thread.id()
-                );
-            });
-
-            // 最初のスレッドへ switch_to_thread でジャンプ（戻ってこない）
-            // user/kernel どちらも switch_context 経由で正しく動作する
-            unsafe {
-                if let Some((pid, interactive_score, cpu_burst_score)) =
-                    with_thread(first_id, |thread| {
-                        (
-                            thread.process_id(),
-                            thread.interactive_score(),
-                            thread.cpu_burst_score(),
-                        )
-                    })
-                {
-                    let (process_priority, is_foreground) =
-                        crate::task::with_process(pid, |process| {
-                            (process.priority(), process.is_foreground())
-                        })
-                        .unwrap_or((0, false));
-
-                    let first_slice = time_slice_ticks_for_thread(
-                        is_foreground,
-                        process_priority,
-                        interactive_score,
-                        cpu_burst_score,
-                    );
-
-                    scheduler().lock().set_time_slice(first_slice);
-                } else {
-                }
-
-                let first_slot = {
-                    let queue = THREAD_QUEUE.lock();
-                    queue.slot_index(first_id)
-                };
-
-                match first_slot {
-                    Some(first_slot) => {
-                        switch_to_thread_with_slots(None, first_id, first_slot);
-                    }
-                    None => {
-                        crate::audit::log(
-                            crate::audit::AuditEventKind::Fault,
-                            "start_scheduling could not resolve first thread slot",
-                        );
-
-                        crate::arch::interrupts::disable();
-
-                        loop {
-                            crate::arch::wait_for_interrupt();
-                        }
-                    }
-                }
-            }
-        });
-
-        crate::audit::log(
-            crate::audit::AuditEventKind::Fault,
-            "start_scheduling switch_to_thread returned unexpectedly",
-        );
-
-        crate::arch::interrupts::disable();
-
-        loop {
-            crate::arch::wait_for_interrupt();
-        }
-    } else {
-        crate::audit::log(
-            crate::audit::AuditEventKind::Fault,
-            "start_scheduling found no threads to schedule",
-        );
-
-        crate::arch::interrupts::disable();
-
-        loop {
-            crate::arch::wait_for_interrupt();
-        }
+    if Some(next_id) == current {
+        return false;
     }
+
+    unsafe { switch_to_thread_with_slots(current, next_id, next_slot) };
+    true
+}
+
+/// スケジューラを開始して最初のスレッドに切り替える。
+pub fn start_scheduling() -> ! {
+    let Some(first_id) = super::thread::peek_next_thread() else {
+        halt_scheduler("start_scheduling found no threads to schedule");
+    };
+
+    crate::arch::interrupts::without_interrupts(|| start_first_thread(first_id));
+    halt_scheduler("start_scheduling switch_to_thread returned unexpectedly");
+}
+
+fn start_first_thread(id: ThreadId) {
+    set_thread_state(id, ThreadState::Running);
+    with_thread(id, |thread| {
+        crate::info!(
+            "Starting first thread: {} (id={:?})",
+            thread.name(),
+            thread.id()
+        );
+    });
+
+    set_first_time_slice(id);
+
+    // 切り替え先でキューを使えるように、スロットの取得後にロックを外す。
+    let slot = THREAD_QUEUE.lock().slot_index(id);
+    let Some(slot) = slot else {
+        halt_scheduler("start_scheduling could not resolve first thread slot");
+    };
+
+    unsafe { switch_to_thread_with_slots(None, id, slot) };
+}
+
+fn set_first_time_slice(id: ThreadId) {
+    let scores = with_thread(id, |thread| {
+        (
+            thread.process_id(),
+            thread.interactive_score(),
+            thread.cpu_burst_score(),
+        )
+    });
+    let Some((pid, interactive_score, cpu_burst_score)) = scores else {
+        return;
+    };
+
+    let (priority, foreground) =
+        crate::task::with_process(pid, |process| (process.priority(), process.is_foreground()))
+            .unwrap_or((0, false));
+
+    let ticks =
+        time_slice_ticks_for_thread(foreground, priority, interactive_score, cpu_burst_score);
+    scheduler().lock().set_time_slice(ticks);
 }
 
 /// 現在のプロセス全体を終了させる。
@@ -785,21 +676,16 @@ pub fn start_scheduling() -> ! {
 /// 同一プロセスの全スレッドを終了させる。
 /// スレッド単体の終了には `ThreadExit` を使う。
 pub fn exit_current_process(exit_code: u64) -> ! {
-    if let Some(current_id) = current_thread_id() {
-        let object = with_thread(current_id, |thread| thread.process_id())
-            .and_then(|pid| crate::task::with_process(pid, |process| process.process_object()));
-        if let Some(object) = object.filter(|object| object.begin_termination()) {
-            let pid = object.id();
-            retire_process_threads(pid, Some(current_id));
-            if let Err(error) = crate::task::release_process_borrowed_mappings(pid) {
-                crate::warn!(
-                    "Borrowed mapping cleanup deferred for {:?}: {:#x}",
-                    pid,
-                    error
-                );
-            }
-            crate::task::mark_process_exited(pid, exit_code);
-        }
+    let Some(current_id) = current_thread_id() else {
+        exit_current_task(exit_code);
+    };
+
+    let object = with_thread(current_id, |thread| thread.process_id())
+        .and_then(|pid| crate::task::with_process(pid, |process| process.process_object()));
+
+    if let Some(object) = object.filter(|object| object.begin_termination()) {
+        finish_process(object.id(), current_id, exit_code);
     }
+
     exit_current_task(exit_code)
 }

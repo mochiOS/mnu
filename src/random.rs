@@ -1,4 +1,4 @@
-//! Kernel cryptographic random generator.
+//! カーネルの暗号学的擬似乱数生成器。
 
 use mnu_csprng::Csprng;
 use sha2::{Digest, Sha256};
@@ -42,8 +42,8 @@ pub fn initialize(firmware_seed: &[u8; 32], firmware_seed_valid: bool) -> Result
         return Err(RandomError::HardwareUnavailable);
     }
 
-    // Hardware output is not used as the seed verbatim. Independent boot-varying
-    // state is mixed through SHA-256 before the ChaCha20 DRBG is initialized.
+    // ハードウェアの出力に起動ごとに変化する別の情報を加え、
+    // SHA-256 で混合した結果を ChaCha20 の初期シードに使う。
     hasher.update(crate::cpu::boot_entropy_u64().to_le_bytes());
     hasher.update((core::ptr::addr_of!(CSPRNG) as usize).to_le_bytes());
     let mut seed: [u8; 32] = hasher.finalize().into();
@@ -57,5 +57,3 @@ pub fn fill(destination: &mut [u8]) -> Result<(), RandomError> {
         .fill(destination)
         .map_err(|_| RandomError::Uninitialized)
 }
-
-// random ran dom ra ndom r amdom haaahhhaaaaaaaaas

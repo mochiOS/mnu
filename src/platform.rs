@@ -1,7 +1,7 @@
-//! Optional platform integration supplied by the system using mnu.
+//! mnu を組み込むシステムが必要に応じて提供する機能。
 //!
-//! The kernel owns the syscall and capability checks. Device discovery,
-//! transport protocols, and product policy stay behind this interface.
+//! システムコールと権限の検査はカーネルが担当する。
+//! デバイスの検出、通信手順、製品固有の方針は実装側に任せる。
 
 use crate::interrupt::spinlock::SpinLock;
 
@@ -14,7 +14,7 @@ pub enum PlatformError {
 }
 
 impl PlatformError {
-    /// Platform mechanism failures never select a userspace errno namespace.
+    /// プラットフォームの失敗をユーザー空間の errno に変換しない。
     pub(crate) const fn native(self) -> mnu_abi::status::Error {
         use mnu_abi::status::Error;
         match self {
@@ -63,8 +63,8 @@ pub struct PlatformOps {
 static PLATFORM_OPS: SpinLock<Option<&'static PlatformOps>> = SpinLock::new(None);
 static BOOT_REALTIME: SpinLock<Option<fn() -> Option<u64>>> = SpinLock::new(None);
 
-/// Select the trusted platform's UTC reader before entering the kernel. It
-/// runs once during initialization after the kernel page table is available.
+/// カーネルに入る前に信頼するプラットフォームの UTC 読み取り処理を指定する。
+/// 初期化中にカーネルのページテーブルが利用可能になってから一度だけ呼び出す。
 pub fn install_boot_realtime(source: fn() -> Option<u64>) -> Result<(), PlatformError> {
     let mut slot = BOOT_REALTIME.lock();
     if slot.is_some() {

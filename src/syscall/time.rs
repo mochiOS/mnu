@@ -1,14 +1,14 @@
 //! 時間関連システムコール
 
+mod realtime;
+pub use realtime::{initialize_realtime, realtime};
+
 use super::types::SUCCESS;
 use crate::interrupt::spinlock::SpinLock;
 use crate::task::ThreadId;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use mnu_abi::status::Error;
 
-static REALTIME_VALID: AtomicBool = AtomicBool::new(false);
-static REALTIME_BASE_SECONDS: AtomicU64 = AtomicU64::new(0);
-static REALTIME_BASE_TICKS: AtomicU64 = AtomicU64::new(0);
 const NO_DEADLINE: u64 = u64::MAX;
 
 pub(super) struct DeadlineHint(AtomicU64);
@@ -26,7 +26,7 @@ impl DeadlineHint {
         now >= self.0.load(Ordering::Acquire)
     }
 
-    /// Replaces the hint after scanning the queue while its lock is held.
+    /// キューのロックを保持したまま、走査で求めた最短期限を設定する。
     pub fn replace_after_scan(&self, deadline: u64) {
         self.0.store(deadline, Ordering::Release);
     }
@@ -37,42 +37,6 @@ pub enum RealtimeError {
     Unavailable,
     InvalidDate,
     InvalidYear,
-}
-
-pub fn initialize_realtime() -> Result<(), RealtimeError> {
-    let seconds = if crate::hypervisor_guest::is_active() {
-        crate::hypervisor_guest::realtime_seconds().ok_or(RealtimeError::Unavailable)?
-    } else if let Some(read_utc) = crate::platform::take_boot_realtime() {
-        read_utc().ok_or(RealtimeError::Unavailable)?
-    } else {
-        let date = crate::cpu::rtc_utc().ok_or(RealtimeError::Unavailable)?;
-        mnu_time_core::unix_seconds(date).map_err(|error| match error {
-            mnu_time_core::Error::InvalidDate => RealtimeError::InvalidDate,
-            mnu_time_core::Error::InvalidYear => RealtimeError::InvalidYear,
-        })?
-    };
-    REALTIME_BASE_SECONDS.store(seconds, Ordering::Release);
-    REALTIME_BASE_TICKS.store(get_ticks(), Ordering::Release);
-    REALTIME_VALID.store(true, Ordering::Release);
-    Ok(())
-}
-
-pub fn realtime() -> Result<(u64, u64), RealtimeError> {
-    if !REALTIME_VALID.load(Ordering::Acquire) {
-        return Err(RealtimeError::Unavailable);
-    }
-    let ticks_per_second = crate::interrupt::timer::ticks_per_second();
-    if ticks_per_second == 0 {
-        return Err(RealtimeError::Unavailable);
-    }
-    let elapsed = get_ticks().saturating_sub(REALTIME_BASE_TICKS.load(Ordering::Acquire));
-    let seconds = REALTIME_BASE_SECONDS
-        .load(Ordering::Acquire)
-        .saturating_add(elapsed / ticks_per_second);
-    let nanoseconds = (elapsed % ticks_per_second)
-        .saturating_mul(crate::interrupt::timer::tick_ms())
-        .saturating_mul(1_000_000);
-    Ok((seconds, nanoseconds))
 }
 
 #[derive(Clone, Copy)]
@@ -94,21 +58,17 @@ fn store_sleep_entry(slot: &mut Option<SleepEntry>, entry: SleepEntry) {
 fn register_sleep_entry(tid: ThreadId, wake_tick: u64) -> bool {
     let mut queue = SLEEP_QUEUE.lock();
 
-    for slot in queue.iter_mut() {
-        if slot.is_some_and(|entry| entry.tid == tid) {
-            store_sleep_entry(slot, SleepEntry { tid, wake_tick });
-            return true;
-        }
-    }
+    // 同じスレッドの期限を優先して更新し、重複登録を防ぐ。
+    let index = queue
+        .iter()
+        .position(|slot| slot.is_some_and(|entry| entry.tid == tid))
+        .or_else(|| queue.iter().position(Option::is_none));
+    let Some(index) = index else {
+        return false;
+    };
 
-    for slot in queue.iter_mut() {
-        if slot.is_none() {
-            store_sleep_entry(slot, SleepEntry { tid, wake_tick });
-            return true;
-        }
-    }
-
-    false
+    store_sleep_entry(&mut queue[index], SleepEntry { tid, wake_tick });
+    true
 }
 
 pub(crate) fn arm_thread_deadline(tid: ThreadId, wake_tick: u64) -> bool {
@@ -117,10 +77,12 @@ pub(crate) fn arm_thread_deadline(tid: ThreadId, wake_tick: u64) -> bool {
 
 pub(crate) fn disarm_thread_deadline(tid: ThreadId) {
     let mut queue = SLEEP_QUEUE.lock();
-    for slot in queue.iter_mut() {
-        if slot.is_some_and(|entry| entry.tid == tid) {
-            *slot = None;
-        }
+
+    for slot in queue
+        .iter_mut()
+        .filter(|slot| slot.is_some_and(|entry| entry.tid == tid))
+    {
+        *slot = None;
     }
 }
 
@@ -154,31 +116,43 @@ pub fn wake_due_sleepers(now_tick: u64) {
 #[inline(never)]
 fn wake_due_sleepers_slow(now_tick: u64) -> usize {
     let mut wake_list = [None; MAX_SLEEPERS];
-    let mut wake_count = 0usize;
+    let wake_count = collect_due_sleepers(now_tick, &mut wake_list);
 
-    {
-        let mut queue = SLEEP_QUEUE.lock();
-        let mut next_deadline = NO_DEADLINE;
-        for slot in queue.iter_mut() {
-            if let Some(entry) = *slot {
-                if now_tick >= entry.wake_tick {
-                    if wake_count < wake_list.len() {
-                        wake_list[wake_count] = Some(entry.tid);
-                        wake_count += 1;
-                    }
-                    *slot = None;
-                } else {
-                    next_deadline = next_deadline.min(entry.wake_tick);
-                }
-            }
-        }
-        NEXT_SLEEP_DEADLINE.replace_after_scan(next_deadline);
-    }
-
+    // 起床処理がスレッドキューを取得する前に、休眠キューを解放しておく。
     for tid in wake_list.iter().take(wake_count).flatten() {
         crate::task::wake_registered_waiter(*tid);
     }
+
     wake_count
+}
+
+fn collect_due_sleepers(now_tick: u64, wake_list: &mut [Option<ThreadId>; MAX_SLEEPERS]) -> usize {
+    let mut queue = SLEEP_QUEUE.lock();
+    let mut next_deadline = NO_DEADLINE;
+    let mut count = 0;
+
+    // 休眠キューと起床リストは同じ容量で、各スロットから最大一件を取り出す。
+    for slot in queue.iter_mut() {
+        let Some(tid) = take_due_sleeper(slot, now_tick, &mut next_deadline) else {
+            continue;
+        };
+        wake_list[count] = Some(tid);
+        count += 1;
+    }
+
+    NEXT_SLEEP_DEADLINE.replace_after_scan(next_deadline);
+    count
+}
+
+fn take_due_sleeper(slot: &mut Option<SleepEntry>, now: u64, next: &mut u64) -> Option<ThreadId> {
+    let entry = (*slot)?;
+    if entry.wake_tick > now {
+        *next = (*next).min(entry.wake_tick);
+        return None;
+    }
+
+    *slot = None;
+    Some(entry.tid)
 }
 
 /// GetTicksシステムコール
@@ -211,7 +185,7 @@ pub(crate) fn monotonic_deadline_tick(deadline_nanoseconds: u64) -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-/// Describes the clock's source quantum without reading a protected timestamp.
+/// 保護対象の時刻を読み取らず、時計の分解能だけを返す。
 pub fn clock_describe(clock: u64, info_ptr: u64, info_len: u64) -> u64 {
     if mnu_abi::ClockId::from_raw(clock).is_none()
         || info_len != core::mem::size_of::<mnu_abi::ClockInfo>() as u64
@@ -221,8 +195,7 @@ pub fn clock_describe(clock: u64, info_ptr: u64, info_len: u64) -> u64 {
     if info_ptr == 0 {
         return Error::InvalidAddress.into_raw();
     }
-    // All current native clocks advance in timer ticks, including realtime
-    // interpolation and execution sampling. Query the source, not a POSIX ID.
+    // 実時刻の補間も実行時間の計測も、同じタイマーのティックを単位とする。
     let Some(quantum) = crate::interrupt::timer::tick_ms()
         .checked_mul(1_000_000)
         .filter(|quantum| *quantum != 0)
@@ -235,8 +208,8 @@ pub fn clock_describe(clock: u64, info_ptr: u64, info_len: u64) -> u64 {
     }
 }
 
-/// Reads a native `ClockInstant`; POSIX clock IDs and timespec stay in userspace.
-/// Realtime still requires SystemTimeRead.
+/// ClockInstant を読み取る。実時刻の取得には SystemTimeRead が必要。
+/// POSIX の時計 ID と timespec の変換はユーザー空間で行う。
 pub fn clock_read(clock: u64, instant_ptr: u64) -> u64 {
     let Some(clock) = mnu_abi::ClockId::from_raw(clock) else {
         return Error::InvalidArgument.into_raw();
@@ -262,45 +235,11 @@ pub fn clock_read(clock: u64, instant_ptr: u64) -> u64 {
     if ticks_per_second == 0 {
         return Error::NotReady.into_raw();
     }
-    let ticks = match clock {
-        mnu_abi::ClockId::Monotonic => get_ticks(),
-        mnu_abi::ClockId::ThreadCpu => {
-            let Some(thread_id) = crate::task::current_thread_id() else {
-                return Error::NotReady.into_raw();
-            };
-            let Some(ticks) = crate::task::with_thread(thread_id, |thread| thread.cpu_ticks())
-            else {
-                return Error::NotReady.into_raw();
-            };
-            ticks
-        }
-        mnu_abi::ClockId::ProcessCpu => {
-            let Some(thread_id) = crate::task::current_thread_id() else {
-                return Error::NotReady.into_raw();
-            };
-            let Some(ticks) =
-                crate::task::with_thread(thread_id, |thread| thread.process_cpu_ticks()).flatten()
-            else {
-                return Error::NotReady.into_raw();
-            };
-            ticks
-        }
-        mnu_abi::ClockId::Realtime => 0,
+
+    let Some((seconds, nanoseconds)) = sample_clock(clock, ticks_per_second) else {
+        return Error::NotReady.into_raw();
     };
-    let (seconds, nanoseconds) = match clock {
-        mnu_abi::ClockId::Realtime => match realtime() {
-            Ok(value) => value,
-            Err(_) => return Error::NotReady.into_raw(),
-        },
-        mnu_abi::ClockId::Monotonic
-        | mnu_abi::ClockId::ProcessCpu
-        | mnu_abi::ClockId::ThreadCpu => (
-            ticks / ticks_per_second,
-            (ticks % ticks_per_second)
-                .saturating_mul(crate::interrupt::timer::tick_ms())
-                .saturating_mul(1_000_000),
-        ),
-    };
+
     let mut bytes = [0u8; core::mem::size_of::<mnu_abi::ClockInstant>()];
     bytes[..8].copy_from_slice(&seconds.to_le_bytes());
     bytes[8..12].copy_from_slice(&(nanoseconds as u32).to_le_bytes());
@@ -308,6 +247,30 @@ pub fn clock_read(clock: u64, instant_ptr: u64) -> u64 {
         Ok(()) => SUCCESS,
         Err(error) => error.into_raw(),
     }
+}
+
+fn sample_clock(clock: mnu_abi::ClockId, ticks_per_second: u64) -> Option<(u64, u64)> {
+    let ticks = match clock {
+        mnu_abi::ClockId::Monotonic => get_ticks(),
+        mnu_abi::ClockId::ThreadCpu => {
+            crate::task::with_thread(crate::task::current_thread_id()?, |thread| {
+                thread.cpu_ticks()
+            })?
+        }
+        mnu_abi::ClockId::ProcessCpu => {
+            crate::task::with_thread(crate::task::current_thread_id()?, |thread| {
+                thread.process_cpu_ticks()
+            })??
+        }
+        mnu_abi::ClockId::Realtime => return realtime().ok(),
+    };
+
+    let seconds = ticks / ticks_per_second;
+    let nanoseconds = (ticks % ticks_per_second)
+        .saturating_mul(crate::interrupt::timer::tick_ms())
+        .saturating_mul(1_000_000);
+
+    Some((seconds, nanoseconds))
 }
 
 /// SleepUntilシステムコール
@@ -318,7 +281,7 @@ pub fn clock_read(clock: u64, instant_ptr: u64) -> u64 {
 /// - `ticks`: 待機する絶対ティック数
 ///
 /// # 戻り値
-/// Returns native failures without interpreting a compatibility errno.
+/// 互換層の errno に変換せず、カーネルのエラーを返す。
 pub fn sleep_until(ticks: u64) -> Result<(), Error> {
     if get_ticks() >= ticks {
         return Ok(());
