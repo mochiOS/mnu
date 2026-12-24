@@ -1761,6 +1761,40 @@ pub fn register_process_exit_waiter(thread: super::ThreadId, process: ProcessId)
     true
 }
 
+// A wait-many operation owns one subscription per thread. Build the entire
+// list before publication so allocation failure never leaves a partial wait.
+pub(crate) fn register_process_exit_waiters(
+    thread: super::ThreadId,
+    count: usize,
+    targets: impl Iterator<Item = ProcessId>,
+) -> bool {
+    let mut processes = Vec::new();
+    if processes.try_reserve_exact(count).is_err() {
+        return false;
+    }
+    for process in targets {
+        if !processes.contains(&process) {
+            if processes.len() == count {
+                return false;
+            }
+            processes.push(process);
+        }
+    }
+    if processes.is_empty() {
+        return false;
+    }
+
+    let mut waiters = PROCESS_EXIT_WAITERS.lock();
+    if waiters.iter().flatten().any(|waiter| waiter.thread == thread) {
+        return false;
+    }
+    let Some(slot) = waiters.iter_mut().find(|slot| slot.is_none()) else {
+        return false;
+    };
+    *slot = Some(ProcessExitWaiter { thread, processes });
+    true
+}
+
 pub fn remove_process_exit_waiters(thread: super::ThreadId) {
     let mut waiters = PROCESS_EXIT_WAITERS.lock();
     for slot in waiters.iter_mut() {

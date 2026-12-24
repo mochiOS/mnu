@@ -1592,28 +1592,15 @@ impl ThreadQueue {
         }
     }
 
-    // An unassigned thread can run on any CPU. Only interrupt an idle
-    // peer if another runnable thread would compete for this CPU.
+    // The caller is still running, so even a single newly runnable thread
+    // can overlap its work. Leave CPU ownership to the normal scheduler.
     fn idle_cpu_for_resume(&self, previous: ReadyBitmap, cpu: usize) -> Option<usize> {
-        let mut ready = self.ready_bitmap;
-        if ready & !previous == 0 {
-            return None;
-        }
-
-        let mut local = 0;
-        let mut unassigned = false;
-        while ready != 0 {
-            let slot = ready.trailing_zeros() as usize;
-            ready &= ready - 1;
+        let mut added = self.ready_bitmap & !previous;
+        while added != 0 {
+            let slot = added.trailing_zeros() as usize;
+            added &= added - 1;
             let thread = self.get_slot(slot)?;
-            if thread.idle || thread.cpu_affinity().is_some_and(|owner| owner != cpu) {
-                continue;
-            }
-            local += 1;
-            if previous & (1 << slot) == 0 && thread.cpu_affinity().is_none() {
-                unassigned = true;
-            }
-            if unassigned && local > 1 {
+            if !thread.idle && thread.cpu_affinity().is_none() {
                 return self.iter().find_map(|thread| {
                     if thread.idle && thread.state() == ThreadState::Running {
                         thread.cpu_affinity().filter(|&owner| owner != cpu)

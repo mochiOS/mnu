@@ -423,6 +423,7 @@ pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_pt
         // Polls and immediately ready waits need no subscription storage.
         // Reserve the entire batch before registering the first object. A
         // retry reuses capacity because the captured identities cannot change.
+        let mut processes = 0;
         let mut endpoints = 0;
         let mut streams = 0;
         let mut providers = 0;
@@ -430,7 +431,7 @@ pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_pt
         let mut completions = 0;
         for target in targets.iter() {
             match target {
-                WaitTarget::Process(_) => {}
+                WaitTarget::Process(_) => processes += 1,
                 WaitTarget::IpcEndpoint(_) => endpoints += 1,
                 WaitTarget::Stream(_) => streams += 1,
                 WaitTarget::Provider(_) => providers += 1,
@@ -446,6 +447,15 @@ pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_pt
             || completion_waiters.try_reserve_exact(completions).is_err()
         {
             return Error::ResourceUnavailable.into_raw();
+        }
+        if processes != 0 {
+            let ids = targets.iter().filter_map(|target| match target {
+                WaitTarget::Process(id) => Some(*id),
+                _ => None,
+            });
+            if !crate::task::process::register_process_exit_waiters(current, processes, ids) {
+                return Error::ResourceUnavailable.into_raw();
+            }
         }
         for target in targets.drain(..) {
             match target {
@@ -467,11 +477,7 @@ pub fn wait_many(items_ptr: u64, count: u64, deadline_nanoseconds: u64, guard_pt
                         return error;
                     }
                 }
-                WaitTarget::Process(process_id) => {
-                    if !crate::task::register_process_exit_waiter(current, process_id) {
-                        return Error::ResourceUnavailable.into_raw();
-                    }
-                }
+                WaitTarget::Process(_) => {}
                 WaitTarget::IpcEndpoint(endpoint) => {
                     if let Err(error) = crate::ipc::register_endpoint_waiter(endpoint, current) {
                         return error;
