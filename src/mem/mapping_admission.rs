@@ -1,51 +1,56 @@
-//! Preflight a complete virtual range before changing PTEs or mapping metadata.
-//! The caller holds the mapping/process lock until its edit is committed;
-//! backing reservations start under that same lock. No allocation or IPC.
-/// Native VM editors retain typed backing failures through admission. The
-/// caller holds mapping exclusion until its edit is committed.
-pub(crate) fn check_native(
-    regions: &[crate::task::MemoryRegion],
+//! ページや管理情報を変更する前に範囲全体を検査する。
+//! 呼び出し元は確定までプロセスのロックを保持する。ここではメモリ確保や IPC を行わない。
+
+use crate::task::MemoryRegion;
+use mnu_abi::status::Error;
+
+pub(crate) fn check_native(regions: &[MemoryRegion], start: u64, end: u64) -> Result<(), Error> {
+    check_overlaps(regions, start, end, check_generation)
+}
+
+fn check_generation(region: &MemoryRegion) -> Result<(), Error> {
+    let Some(object) = region.backing().file_object() else {
+        return Ok(());
+    };
+
+    object.with_memory_generation_native(object.memory_generation(), || Ok(()))
+}
+
+/// 解除時は利用不能なデータも破棄できるが、サイズ変更中のページは除外する。
+/// 権限変更やデータへのアクセスにはこの検査を使わない。
+pub(crate) fn check_unmap(regions: &[MemoryRegion], start: u64, end: u64) -> Result<(), Error> {
+    check_overlaps(regions, start, end, check_removal)
+}
+
+fn check_removal(region: &MemoryRegion) -> Result<(), Error> {
+    let Some(object) = region.backing().file_object() else {
+        return Ok(());
+    };
+
+    object.check_mapping_removal()
+}
+
+fn check_overlaps(
+    regions: &[MemoryRegion],
     start: u64,
     end: u64,
-) -> Result<(), mnu_abi::status::Error> {
-    use mnu_abi::status::Error;
+    check: impl Fn(&MemoryRegion) -> Result<(), Error>,
+) -> Result<(), Error> {
     if start >= end {
         return Err(Error::InvalidArgument);
     }
+
     for region in regions {
-        let region_end = region.end().ok_or(Error::BackingFailure)?;
-        if start < region_end && region.start() < end {
-            if let Some(object) = region.backing().file_object() {
-                object.with_memory_generation_native(object.memory_generation(), || Ok(()))?;
-            }
+        let limit = region.end().ok_or(Error::BackingFailure)?;
+        if start < limit && region.start() < end {
+            check(region)?;
         }
     }
+
     Ok(())
 }
 
-/// Unmapping can discard unavailable data, but not an extent owner's PTEs.
-/// This admission must never be used for protection changes or data access.
-pub(crate) fn check_unmap(
-    regions: &[crate::task::MemoryRegion],
-    start: u64,
-    end: u64,
-) -> Result<(), mnu_abi::status::Error> {
-    use mnu_abi::status::Error;
-    if start >= end {
-        return Err(Error::InvalidArgument);
-    }
-    for region in regions {
-        let region_end = region.end().ok_or(Error::BackingFailure)?;
-        if start < region_end && region.start() < end {
-            if let Some(object) = region.backing().file_object() {
-                object.check_mapping_removal()?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Resident kernel accesses use a typed transient condition, not a user fault.
+/// 常駐ページへのカーネルからのアクセスでは一時的な競合を Busy として扱う。
 pub(crate) fn check_access(
     regions: &[crate::task::MemoryRegion],
     start: u64,

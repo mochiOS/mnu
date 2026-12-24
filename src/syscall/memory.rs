@@ -1,4 +1,4 @@
-//! Generic virtual-memory system calls.
+//! 仮想メモリの範囲検査と保護設定。
 
 use super::types::SUCCESS;
 use mnu_abi::status::Error;
@@ -37,8 +37,7 @@ fn memory_range_is_mapped(
     )
 }
 
-/// Observe only the caller's own reserved-or-retained virtual range. This
-/// neither faults in pages nor inspects backing objects or access contents.
+/// 呼び出し元の予約済み領域と常駐ページだけを検査し、ページの読み込みは行わない。
 pub fn check_range(address: u64, length: u64) -> u64 {
     if length == 0 {
         return SUCCESS;
@@ -47,18 +46,17 @@ pub fn check_range(address: u64, length: u64) -> u64 {
         return Error::InvalidAddress.into_raw();
     }
     let start = address & !4095;
-    // Canonical-range validation above already checked the inclusive end.
+    // 最終バイトのアドレスは上の範囲検査で確認済み。
     let end = ((address + length - 1) & !4095) + 4096;
     let Some(pid) = current_pid() else {
         return Error::NotReady.into_raw();
     };
+
     match crate::task::with_process(pid, |process| {
         let table = process.page_table().ok_or(Error::NotReady)?;
-        if memory_range_is_mapped(process, table, start, end) {
-            Ok(())
-        } else {
-            Err(Error::InvalidAddress)
-        }
+        memory_range_is_mapped(process, table, start, end)
+            .then_some(())
+            .ok_or(Error::InvalidAddress)
     }) {
         Some(Ok(())) => SUCCESS,
         Some(Err(error)) => error.into_raw(),
@@ -78,34 +76,52 @@ fn prepare_memory_pages<'owner>(
 ) -> Result<alloc::vec::Vec<crate::mem::paging::PreparedProtection<'owner>>, Error> {
     let table_phys = edit.table();
     let mut prepared = alloc::vec::Vec::new();
-    let mut page = start;
-    while page < end {
-        // The caller holds PROC, retaining this root and excluding native VM
-        // writers. Include allocated non-present leaves, skip absent subtrees.
-        let resident = unsafe { crate::mem::paging::next_user_page_entry(table_phys, page, end) };
-        let Some(resident) = resident.map_err(memory_protection_error)? else {
-            break;
-        };
-        page = resident;
-        let page_writable = writable
-            && !process.find_memory_region(page).is_some_and(|region| {
-                let page_index = (page - region.start()) / 4096;
-                region.is_shared()
-                    && region.backing().file_object().is_some()
-                    && !region.dirty_pages().contains(&page_index)
-            });
-        if let Some(protection) = edit
+    let mut cursor = start;
+
+    // プロセス表のロックでルートを保持する。未使用の階層を飛ばし、非表示の確保済みページも扱う。
+    while let Some(page) = next_page(table_phys, cursor, end)? {
+        let page_writable = writable && !needs_write_fault(process, page);
+        let change = edit
             .prepare_protection(page, present, page_writable, executable)
-            .map_err(memory_protection_error)?
-        {
-            prepared
-                .try_reserve(1)
-                .map_err(|_| Error::ResourceUnavailable)?;
-            prepared.push(protection);
-        }
-        page += 4096;
+            .map_err(memory_protection_error)?;
+        append_change(&mut prepared, change)?;
+        cursor = page + 4096;
     }
+
     Ok(prepared)
+}
+
+fn next_page(table: u64, cursor: u64, end: u64) -> Result<Option<u64>, Error> {
+    if cursor >= end {
+        return Ok(None);
+    }
+
+    unsafe { crate::mem::paging::next_user_page_entry(table, cursor, end) }
+        .map_err(memory_protection_error)
+}
+
+fn needs_write_fault(process: &crate::task::Process, page: u64) -> bool {
+    let Some(region) = process.find_memory_region(page) else {
+        return false;
+    };
+
+    // 未変更の共有ページでは、最初の書き込みを例外処理で記録する。
+    let index = (page - region.start()) / 4096;
+    region.is_shared()
+        && region.backing().file_object().is_some()
+        && !region.dirty_pages().contains(&index)
+}
+
+fn append_change<T>(changes: &mut alloc::vec::Vec<T>, change: Option<T>) -> Result<(), Error> {
+    let Some(change) = change else {
+        return Ok(());
+    };
+
+    changes
+        .try_reserve(1)
+        .map_err(|_| Error::ResourceUnavailable)?;
+    changes.push(change);
+    Ok(())
 }
 
 fn prepare_mapping_access(
@@ -115,25 +131,20 @@ fn prepare_mapping_access(
     access: u64,
 ) -> Result<alloc::vec::Vec<(usize, crate::task::process::PreparedAccess)>, Error> {
     let mut prepared = alloc::vec::Vec::new();
+
     for (index, region) in process.memory_regions().iter().enumerate() {
-        let region_end = region.end().ok_or(Error::BackingFailure)?;
         let low = start.max(region.start());
-        let high = end.min(region_end);
-        if low < high {
-            let edit = region.prepare_access(low, high - low, access)?;
-            prepared
-                .try_reserve(1)
-                .map_err(|_| Error::ResourceUnavailable)?;
-            prepared.push((index, edit));
-        }
+        let high = end.min(region.end().ok_or(Error::BackingFailure)?);
+        let change = (low < high)
+            .then(|| region.prepare_access(low, high - low, access))
+            .transpose()?;
+        append_change(&mut prepared, change.map(|edit| (index, edit)))?;
     }
+
     Ok(prepared)
 }
 
-/// Changes the native access permissions of an existing user mapping.
-///
-/// The kernel accepts only the generic `MEMORY_ACCESS_*` ABI. It deliberately
-/// knows nothing about POSIX `mprotect`, `PROT_*`, or their error conventions.
+/// 既存のユーザーマッピングの権限を変更する。POSIX のフラグとエラーは互換層で変換する。
 pub fn protect(addr: u64, len: u64, access: u64) -> u64 {
     const USER_SPACE_END: u64 = 0x0000_7FFF_FFFF_FFFF;
 
@@ -172,54 +183,96 @@ pub fn protect(addr: u64, len: u64, access: u64) -> u64 {
         None => return Error::NotReady.into_raw(),
     };
     let end = start + length;
-    let result = crate::task::process::with_process_vm(pid, |process, edit| {
-        let table_phys = process.page_table().ok_or(Error::NotReady)?;
-        if !memory_range_is_mapped(process, table_phys, start, end) {
-            return Err(Error::InvalidAddress);
-        }
-        // Validate the entire range before changing any page permissions.
-        // A mapping retains the authority of its original backing handle even
-        // after that handle is closed or transferred with fewer rights.
-        for region in process.memory_regions() {
-            let region_end = region.end().ok_or(Error::BackingFailure)?;
-            if start < region_end && end > region.start() && !region.permits_access(access) {
-                return Err(Error::AccessDenied);
-            }
-        }
-        crate::mem::mapping_admission::check_native(process.memory_regions(), start, end)?;
-        // Metadata publication is infallible after this preparation point.
+    let result: Option<Result<(), Error>> = crate::task::process::with_process_vm(pid, |process, edit| {
+        validate_access(process, start, end, access)?;
+
+        // 検査とメモリ確保をすべて終えてからページテーブルに触れる。
         let prepared = prepare_mapping_access(process, start, end, access)?;
-        let mut pages =
-            prepare_memory_pages(process, edit, start, end, present, writable, executable)?;
-        // All discovery, authority checks and allocations have finished.
-        for page in &mut pages {
-            page.apply();
-        }
-        if crate::mem::tlb_shootdown::invalidate_all().is_err() {
-            for page in &mut pages {
-                page.restore();
-            }
-            // No frame ownership changed, so even failed remote transport can
-            // never make an unacknowledged translation reference freed RAM.
-            if crate::mem::tlb_shootdown::invalidate_all().is_err() {
-                crate::audit::log(
-                    crate::audit::AuditEventKind::Quarantine,
-                    "VM permission rollback awaits remote TLB acknowledgement",
-                );
-            }
-            return Err(Error::BackingFailure);
-        }
-        for page in pages {
-            page.commit();
-        }
-        for (index, edit) in prepared {
-            process.memory_regions_mut()[index].publish_access(edit);
-        }
+        let pages = prepare_memory_pages(process, edit, start, end, present, writable, executable)?;
+        apply_pages(pages)?;
+
+        publish_access(process, prepared);
         Ok(())
     });
+
     match result {
         Some(Ok(())) => SUCCESS,
         Some(Err(error)) => error.into_raw(),
         None => Error::NotReady.into_raw(),
+    }
+}
+
+fn validate_access(
+    process: &crate::task::Process,
+    start: u64,
+    end: u64,
+    access: u64,
+) -> Result<(), Error> {
+    let table = process.page_table().ok_or(Error::NotReady)?;
+    if !memory_range_is_mapped(process, table, start, end) {
+        return Err(Error::InvalidAddress);
+    }
+
+    // 元のハンドルを閉じたり権限を縮小して移譲したりしても、作成時の上限を守る。
+    for region in process.memory_regions() {
+        let region_end = region.end().ok_or(Error::BackingFailure)?;
+        let overlaps = start < region_end && end > region.start();
+        check_region_access(region, overlaps, access)?;
+    }
+
+    crate::mem::mapping_admission::check_native(process.memory_regions(), start, end)
+}
+
+fn check_region_access(
+    region: &crate::task::MemoryRegion,
+    overlaps: bool,
+    access: u64,
+) -> Result<(), Error> {
+    if overlaps && !region.permits_access(access) {
+        return Err(Error::AccessDenied);
+    }
+
+    Ok(())
+}
+
+fn apply_pages(
+    mut pages: alloc::vec::Vec<crate::mem::paging::PreparedProtection<'_>>,
+) -> Result<(), Error> {
+    for page in &mut pages {
+        page.apply();
+    }
+
+    if crate::mem::tlb_shootdown::invalidate_all().is_err() {
+        restore_pages(&mut pages);
+        return Err(Error::BackingFailure);
+    }
+
+    for page in pages {
+        page.commit();
+    }
+
+    Ok(())
+}
+
+fn restore_pages(pages: &mut [crate::mem::paging::PreparedProtection<'_>]) {
+    for page in pages {
+        page.restore();
+    }
+
+    // フレームの所有権は移していない。応答が届かない間も参照先は解放されない。
+    if crate::mem::tlb_shootdown::invalidate_all().is_err() {
+        crate::audit::log(
+            crate::audit::AuditEventKind::Quarantine,
+            "VM permission rollback awaits remote TLB acknowledgement",
+        );
+    }
+}
+
+fn publish_access(
+    process: &mut crate::task::Process,
+    prepared: alloc::vec::Vec<(usize, crate::task::process::PreparedAccess)>,
+) {
+    for (index, edit) in prepared {
+        process.memory_regions_mut()[index].publish_access(edit);
     }
 }
