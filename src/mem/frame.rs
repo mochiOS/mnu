@@ -613,6 +613,11 @@ pub(crate) fn report_pressure() {
         Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
+    crate::arch::interrupts::without_interrupts(sample_pressure);
+}
+
+fn sample_pressure() {
+    let now = crate::interrupt::timer::get_ticks();
     let Some(mut guard) = FRAME_ALLOCATOR.try_lock() else { return };
     let Some(a) = guard.as_mut() else { return };
     let f = a.fragmentation_snapshot();
@@ -624,8 +629,8 @@ pub(crate) fn report_pressure() {
     let total = a.usable_frames();
     drop(guard);
     crate::util::console::print(format_args!(
-        "[memory] tick={} usable_pages={} free_pages={} recycled={} largest_run={} exhausted={} contiguous_failed={}\n",
-        now, total, free, f.recycled_pages, f.largest_contiguous_pages, key.1, key.2
+        "[memory] tick={} usable_pages={} free_pages={} heap_bytes={} recycled={} largest_run={} exhausted={} contiguous_failed={}\n",
+        now, total, free, crate::mem::allocator::heap_committed_bytes(), f.recycled_pages, f.largest_contiguous_pages, key.1, key.2
     ));
 }
 
