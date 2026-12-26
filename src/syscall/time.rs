@@ -292,19 +292,19 @@ pub fn sleep_until(ticks: u64) -> Result<(), Error> {
         None => return Err(Error::NotReady),
     };
 
-    let queued = crate::arch::interrupts::without_interrupts(|| {
+    crate::arch::interrupts::without_interrupts(|| {
         if !register_sleep_entry(current_tid, ticks) {
-            return false;
+            return Err(Error::ResourceUnavailable);
         }
-        crate::task::sleep_thread(current_tid);
-        true
-    });
-    if !queued {
-        return Err(Error::ResourceUnavailable);
-    }
-
-    while get_ticks() < ticks {
-        crate::task::yield_now();
-    }
-    Ok(())
+        // IPC や別の通知で期限前に起きた場合も再び待機する。
+        // 実行可能なまま yield を繰り返すと時計を進める CPU を占有し得る。
+        // 期限確認と休眠の間に届いた通知はキューのロック下で消費する。
+        while get_ticks() < ticks {
+            if crate::task::sleep_thread_unless_woken(current_tid) {
+                crate::task::yield_now();
+            }
+        }
+        disarm_thread_deadline(current_tid);
+        Ok(())
+    })
 }
