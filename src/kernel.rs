@@ -135,8 +135,11 @@ fn kernel_main() -> ! {
 
     crate::info!("init pid = {:#x}", init_pid);
 
-    if init_pid != 0 && task::with_process(task::ProcessId::from_u64(init_pid), |_| ()).is_some() {
+    let init = task::ProcessId::from_u64(init_pid);
+    let registered = init_pid != 0 && task::with_process(init, |_| ()).is_some();
+    if registered {
         crate::policy::register_init_pid(init_pid);
+        crate::util::log::release_boot_marker(format_args!("init registered"));
         if let Some(capabilities) =
             task::with_process(task::ProcessId::from_u64(init_pid), |proc| {
                 let spawn = proc
@@ -164,6 +167,10 @@ fn kernel_main() -> ! {
     crate::util::log::release_boot_marker(format_args!(
         "Kernel initialization complete. Entering idle loop..."
     ));
+    if registered && task::resume_process_threads(init) != Some(1) {
+        crate::error!("Failed to resume init");
+        halt_forever();
+    }
     idle_loop()
 }
 

@@ -2,6 +2,7 @@ use mnu_abi::status::Error;
 use mnu_abi::{SUCCESS, StorageControlRequest, StorageControlResponse};
 
 use crate::capability::Capability;
+use crate::hypervisor_guest::disk;
 
 const MAX_BLOCK_TRANSFER: usize = 256 * 1024;
 const SECTOR_BYTES: usize = 512;
@@ -37,16 +38,23 @@ pub fn block_read(disk_id: u64, lba: u64, destination: u64, length: u64) -> u64 
     if destination == 0 || destination.checked_add(length as u64 - 1).is_none() {
         return Error::InvalidAddress.into_raw();
     }
-    if !crate::cext::disk::is_loaded() {
+    let snapshot = disk::owns(disk_id);
+    if !snapshot && !crate::cext::disk::is_loaded() {
         return Error::NotReady.into_raw();
     }
     let mut bytes = match crate::util::object_snapshot::zeroed_native(length) {
         Ok(bytes) => bytes,
         Err(error) => return error.into_raw(),
     };
-    let result = crate::cext::disk::read_sector(disk_id, lba, &mut bytes);
-    if result != 0 {
-        return disk_result(result);
+    if snapshot {
+        if let Err(error) = disk::read(lba, &mut bytes) {
+            return error.into_raw();
+        }
+    } else {
+        let result = crate::cext::disk::read_sector(disk_id, lba, &mut bytes);
+        if result != 0 {
+            return disk_result(result);
+        }
     }
     if let Err(error) = crate::syscall::copy_to_user_native(destination, &bytes) {
         return error.into_raw();
@@ -73,7 +81,11 @@ pub fn block_write(disk_id: u64, lba: u64, source: u64, length: u64) -> u64 {
     if source == 0 || source.checked_add(length as u64 - 1).is_none() {
         return Error::InvalidAddress.into_raw();
     }
-    if !crate::cext::disk::is_loaded() {
+    let mediated = disk::owns(disk_id);
+    if mediated && disk::data_offset(lba, length).is_none() {
+        return Error::AccessDenied.into_raw();
+    }
+    if !mediated && !crate::cext::disk::is_loaded() {
         return Error::NotReady.into_raw();
     }
     let mut bytes = match crate::util::object_snapshot::zeroed_native(length) {
@@ -82,6 +94,9 @@ pub fn block_write(disk_id: u64, lba: u64, source: u64, length: u64) -> u64 {
     };
     if let Err(error) = crate::syscall::copy_from_user_native(source, &mut bytes) {
         return error.into_raw();
+    }
+    if mediated {
+        return disk::transfer(lba, &mut bytes, true).map_or_else(Error::into_raw, |()| SUCCESS);
     }
     disk_result(crate::cext::disk::write_sector(disk_id, lba, &bytes))
 }
@@ -93,6 +108,9 @@ pub fn block_flush(disk_id: u64) -> u64 {
     let Ok(disk_id) = u32::try_from(disk_id) else {
         return Error::InvalidArgument.into_raw();
     };
+    if disk::owns(disk_id) {
+        return disk::flush().map_or_else(Error::into_raw, |()| SUCCESS);
+    }
     if !crate::cext::disk::is_loaded() {
         return Error::NotReady.into_raw();
     }

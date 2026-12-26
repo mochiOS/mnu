@@ -293,6 +293,11 @@ pub(super) fn map_elf_image(
             .unwrap_or(segment.p_memsz);
         // 重なる LOAD は通常の順次コピーに任せる。
         let immutable = domain.filter(|_| can_map_verified(index, &segments));
+        // 申請中は専有フレームが必要。読取り専用データの共有は維持する。
+        #[cfg(all(target_arch = "x86_64", not(test)))]
+        let immutable = immutable.filter(|_| {
+            segment.p_flags & PF_EXECUTE == 0 || !crate::hypervisor_guest::requires_private_code()
+        });
         let mapped = measurement.load(|| {
             if let Some((signer, builtin)) = immutable {
                 return edit.map_verified_readonly(

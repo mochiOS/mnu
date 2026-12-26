@@ -71,6 +71,8 @@ pub fn try_write_direct(bytes: &[u8]) -> Result<usize, mnu_abi::status::Error> {
     }
 }
 
+// 64 バイト以内の起動通知を、ページ境界で分割せずに渡す。
+#[repr(C, align(64))]
 struct HypervisorConsole {
     bytes: [u8; 1024],
     len: usize,

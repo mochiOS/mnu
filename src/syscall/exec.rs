@@ -993,6 +993,20 @@ fn exec_with_data(prepared: PreparedLaunch<'_>, measurement: &mut ExecMeasuremen
         }
     }
 
+    // 未公開のページ表を保持している間に、起動主体の実行ページを一括申請する。
+    #[cfg(target_arch = "x86_64")]
+    {
+        let accepted = match launch {
+            ImageLaunch::Bootstrap(_) => crate::hypervisor_guest::approve_boot_pages(new_pt_phys),
+            ImageLaunch::Created(_, digest) => {
+                crate::hypervisor_guest::approve_image_pages(new_pt_phys, digest)
+            }
+        };
+        if !accepted {
+            return Error::AccessDenied.into_raw();
+        }
+    }
+
     // プロセスを作成してページテーブルをセット
     const DEFAULT_PROCESS_PRIORITY: u8 = 8;
     let priority = DEFAULT_PROCESS_PRIORITY;
@@ -1086,9 +1100,8 @@ fn exec_with_data(prepared: PreparedLaunch<'_>, measurement: &mut ExecMeasuremen
         kstack_size,
     );
     thread.set_fs_base(initial_fs_base);
-    if !is_boot_init {
-        thread.suspend();
-    }
+    // init も登録が終わるまで、ほかの CPU の実行対象にしない。
+    thread.suspend();
 
     crate::debug!(
         "exec: loaded '{}', entry={:#x}, pid={:?}",
@@ -1308,6 +1321,10 @@ fn replace_current_process_image(
     let stack_mapping =
         unsafe { crate::task::prepare_kernel_stack_user_table(kernel_stack, new_pt_phys) }
             .ok_or(Error::ResourceUnavailable.into_raw())?;
+    #[cfg(target_arch = "x86_64")]
+    if !crate::hypervisor_guest::approve_image_pages(new_pt_phys, authorization.executable_digest) {
+        return Err(Error::AccessDenied.into_raw());
+    }
     // 一時停止は取り消せる。借用 PTE・TLB の更新に失敗したら、
     // 他スレッドを再開し、旧スタックの別名マッピングと所有者を保持する。
     let quiescence = crate::task::scheduler::quiesce_image_siblings(pid, current_tid);
