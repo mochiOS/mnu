@@ -36,6 +36,9 @@ pub(crate) struct MnuFrameAllocator {
     next_region: usize,
     /// 解放済みフレームのフリーリスト先頭（物理アドレス、0 = 空）
     free_list_head: u64,
+    reusable: u64,
+    exhausted: u64,
+    contiguous_failed: u64,
     /// 解放済みフレームの短期退避領域
     quarantine: [u64; FRAME_QUARANTINE_CAP],
     quarantine_head: usize,
@@ -45,6 +48,7 @@ pub(crate) struct MnuFrameAllocator {
     phys_offset: u64,
     /// `phys_offset == 0` もidentity mappingとして有効なので、初期化状態は分けて持つ。
     phys_mapping_ready: bool,
+    last_report: Option<(u64, u64, u64)>,
 }
 
 const FRAME_QUARANTINE_CAP: usize = 32;
@@ -107,12 +111,16 @@ impl MnuFrameAllocator {
             next_frame: 0x100000 / 4096, // 1MB から開始（低位メモリ予約領域をスキップ）
             next_region: 0,
             free_list_head: 0,
+            reusable: 0,
+            exhausted: 0,
+            contiguous_failed: 0,
             quarantine: [0; FRAME_QUARANTINE_CAP],
             quarantine_head: 0,
             quarantine_len: 0,
             free_cookie_seed: seed,
             phys_offset,
             phys_mapping_ready: false,
+            last_report: None,
         }
     }
 
@@ -161,7 +169,7 @@ impl MnuFrameAllocator {
         let cookie = self.free_cookie(phys_addr);
         self.write_frame_meta(phys_addr, self.free_list_head, cookie);
         self.free_list_head = phys_addr;
-        performance::add_frame_recycled();
+        self.reusable += 1;
         true
     }
 
@@ -291,6 +299,7 @@ impl MnuFrameAllocator {
         // 加算があふれた場合はその時点で中止し、次の領域へ進まない。
         let candidate = available.find(|(_, _, end, limit)| end.is_none_or(|end| end <= *limit));
         let Some((index, phys_addr, end, _)) = candidate else {
+            self.contiguous_failed = self.contiguous_failed.saturating_add(1);
             performance::record_frame_failure(
                 performance::FrameAllocationFailure::ContiguousUnavailable,
             );
@@ -324,7 +333,7 @@ impl MnuFrameAllocator {
 
     fn discard_free_list(&mut self) {
         self.free_list_head = 0;
-        performance::clear_frame_recycled();
+        self.reusable = 0;
     }
 
     fn take_recycled(&mut self) -> Option<PhysFrame> {
@@ -359,7 +368,7 @@ impl MnuFrameAllocator {
         // 先頭が正当なら、後続の参照が壊れていてもこの一枚は再利用できる。
         if next == 0 || (next & 0xfff == 0 && self.is_usable_frame_addr(next)) {
             self.free_list_head = next;
-            performance::remove_frame_recycled();
+            self.reusable = self.reusable.saturating_sub(1);
         } else {
             self.discard_free_list();
         }
@@ -373,7 +382,6 @@ impl MnuFrameAllocator {
         performance::record_frame_allocation(page_count);
     }
 
-    #[cfg(feature = "performance-instrumentation")]
     fn fragmentation_snapshot(&self) -> mnu_abi::performance::FrameFragmentationSnapshot {
         let min_phys = (self.next_frame as u64).saturating_mul(4096);
         let mut bump_free_pages = 0u64;
@@ -394,7 +402,7 @@ impl MnuFrameAllocator {
 
         mnu_abi::performance::FrameFragmentationSnapshot {
             bump_free_pages,
-            recycled_pages: performance::frame_recycled_pages()
+            recycled_pages: self.reusable
                 .saturating_add(self.quarantine_len as u64),
             largest_contiguous_pages,
         }
@@ -468,6 +476,7 @@ unsafe impl FrameAllocator<Size4KiB> for MnuFrameAllocator {
             performance::record_frame_bump_hit();
             return Some(PhysFrame::containing_address(PhysAddr::new(phys_addr)));
         }
+        self.exhausted = self.exhausted.saturating_add(1);
         performance::record_frame_failure(performance::FrameAllocationFailure::Exhausted);
         None
     }
@@ -590,6 +599,34 @@ pub fn deallocate_frame(frame: PhysFrame) -> Result<()> {
     } else {
         Err(Kernel::Memory(Memory::InvalidAddress))
     }
+}
+
+/// Idle CPUs share one sampling window. Do not block an allocator or print
+/// while holding its lock. Report 32 MiB bands and allocation failures only.
+pub(crate) fn report_pressure() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use crate::interrupt::timer;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = timer::get_ticks();
+    let due = NEXT.load(Ordering::Relaxed);
+    if now < due || NEXT.compare_exchange(due, now.saturating_add(timer::ticks_per_second()),
+        Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let Some(mut guard) = FRAME_ALLOCATOR.try_lock() else { return };
+    let Some(a) = guard.as_mut() else { return };
+    let f = a.fragmentation_snapshot();
+    let free = f.bump_free_pages.saturating_add(f.recycled_pages);
+    let band = if free < 8192 { free / 1024 } else { 7 + free / 8192 };
+    let key = (band, a.exhausted, a.contiguous_failed);
+    if a.last_report == Some(key) { return; }
+    a.last_report = Some(key);
+    let total = a.usable_frames();
+    drop(guard);
+    crate::util::console::print(format_args!(
+        "[memory] tick={} usable_pages={} free_pages={} recycled={} largest_run={} exhausted={} contiguous_failed={}\n",
+        now, total, free, f.recycled_pages, f.largest_contiguous_pages, key.1, key.2
+    ));
 }
 
 /// 使用可能なメモリ情報を取得

@@ -33,6 +33,7 @@ fn idle_loop() -> ! {
     }
 
     loop {
+        crate::mem::frame::report_pressure();
         crate::arch::interrupts::idle_once(task::schedule_and_switch);
     }
 }

@@ -63,8 +63,6 @@ static FRAME_ALLOCATOR_FAILURES: [AtomicU64; FrameAllocationFailure::COUNT] =
 #[cfg(feature = "performance-instrumentation")]
 static FRAME_ALLOCATOR_LOCK_WAIT: AtomicHistogram = AtomicHistogram::new();
 #[cfg(feature = "performance-instrumentation")]
-static FRAME_RECYCLED_PAGES: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "performance-instrumentation")]
 static FRAME_ALLOCATED_PAGES_BY_CPU: [AtomicU64; mnu_abi::performance::PERFORMANCE_CPU_SLOTS] =
     [const { AtomicU64::new(0) }; mnu_abi::performance::PERFORMANCE_CPU_SLOTS];
 #[cfg(feature = "performance-instrumentation")]
@@ -328,33 +326,6 @@ pub fn record_frame_allocator_lock_wait(start: u64) {
 
     #[cfg(not(feature = "performance-instrumentation"))]
     let _ = start;
-}
-
-#[inline]
-pub fn add_frame_recycled() {
-    #[cfg(feature = "performance-instrumentation")]
-    FRAME_RECYCLED_PAGES.fetch_add(1, Ordering::Relaxed);
-}
-
-#[inline]
-pub fn remove_frame_recycled() {
-    #[cfg(feature = "performance-instrumentation")]
-    {
-        let _ = FRAME_RECYCLED_PAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pages| {
-            Some(pages.saturating_sub(1))
-        });
-    }
-}
-
-#[inline]
-pub fn clear_frame_recycled() {
-    #[cfg(feature = "performance-instrumentation")]
-    FRAME_RECYCLED_PAGES.store(0, Ordering::Relaxed);
-}
-
-#[cfg(feature = "performance-instrumentation")]
-pub fn frame_recycled_pages() -> u64 {
-    FRAME_RECYCLED_PAGES.load(Ordering::Relaxed)
 }
 
 pub fn initialize_clock() -> ClockInfo {
