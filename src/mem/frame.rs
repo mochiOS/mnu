@@ -616,12 +616,19 @@ pub(crate) fn report_pressure() {
     crate::arch::interrupts::without_interrupts(sample_pressure);
 }
 
+static AVAILABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn availability() -> u64 {
+    AVAILABLE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 fn sample_pressure() {
     let now = crate::interrupt::timer::get_ticks();
     let Some(mut guard) = FRAME_ALLOCATOR.try_lock() else { return };
     let Some(a) = guard.as_mut() else { return };
     let f = a.fragmentation_snapshot();
     let free = f.bump_free_pages.saturating_add(f.recycled_pages);
+    AVAILABLE.store(1 + free / 256, core::sync::atomic::Ordering::Relaxed);
     let band = if free < 8192 { free / 1024 } else { 7 + free / 8192 };
     let key = (band, a.exhausted, a.contiguous_failed);
     if a.last_report == Some(key) { return; }

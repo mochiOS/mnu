@@ -928,6 +928,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         x if x == SyscallNumber::ClockRead as u64 => time::clock_read(arg0, arg1),
         x if x == SyscallNumber::ClockDescribe as u64 => time::clock_describe(arg0, arg1, arg2),
 
+        x if x == SyscallNumber::MemoryAvailability as u64 => crate::mem::frame::availability(),
         x if x == SyscallNumber::ProcessorDescribe as u64 => processor_describe(arg0, arg1),
         x if x == SyscallNumber::Sleep as u64 => process::sleep(arg0),
         x if x == SyscallNumber::DebugWrite as u64 => io::debug_write(arg0, arg1),

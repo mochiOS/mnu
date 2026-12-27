@@ -562,6 +562,9 @@ pub enum SyscallNumber {
     /// stream selector. Process exit records require record-aligned ranges.
     /// No names, filesystem access, process selection or reporting policy.
     DiagnosticStreamRead = 709,
+    /// Latest global free physical RAM sample, in whole MiB plus one.
+    /// Zero means no sample. No reservation or access to other processes.
+    MemoryAvailability = 710,
     CheckGravityExist = 999,
 }
 
