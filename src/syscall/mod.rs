@@ -16,6 +16,7 @@ pub mod memory;
 mod memory_copy;
 mod owned_buffer;
 pub mod performance;
+mod platform_power;
 pub mod process;
 mod process_stack;
 pub mod security;
@@ -861,6 +862,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         }
         x if x == SyscallNumber::BootSystemSlot as u64 => boot_system_slot(),
         x if x == SyscallNumber::BootEspGuid as u64 => boot_esp_guid(arg0, arg1),
+        x if x == SyscallNumber::PlatformPower as u64 => platform_power::request(arg0, arg1, arg2),
         x if x == SyscallNumber::DeviceControl as u64 => {
             storage::device_control(arg0, arg1, arg2, arg3)
         }

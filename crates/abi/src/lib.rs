@@ -565,6 +565,9 @@ pub enum SyscallNumber {
     /// Latest global free physical RAM sample, in whole MiB plus one.
     /// Zero means no sample. No reservation or access to other processes.
     MemoryAvailability = 710,
+    /// Request one firmware-defined transition. Operation 1 = power off,
+    /// 2 = restart. Mode 0 probes support, 1 commits. No caller-supplied I/O.
+    PlatformPower = 711,
     CheckGravityExist = 999,
 }
 

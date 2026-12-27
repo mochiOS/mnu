@@ -22,6 +22,35 @@ pub const BOOT_FEATURE_ENTROPY: u64 = 1 << 4;
 pub const BOOT_FEATURE_HYPERVISOR_DOMAIN: u64 = 1 << 5;
 pub const BOOT_FEATURE_SYSTEM_SLOT: u64 = 1 << 6;
 pub const BOOT_FEATURE_BOOT_ESP_GUID: u64 = 1 << 7;
+pub const BOOT_FEATURE_PLATFORM_POWER: u64 = 1 << 9;
+
+/// Firmware-selected fixed operations. Fits the six reserved bytes in v4.
+/// A zero port denotes an operation not described by the platform.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub struct PlatformPower {
+    pub reset_port: u16,
+    pub sleep_port: u16,
+    pub reset_value: u8,
+    pub sleep_type: u8,
+}
+
+impl PlatformPower {
+    pub const fn empty() -> Self {
+        Self { reset_port: 0, sleep_port: 0, reset_value: 0, sleep_type: 0 }
+    }
+
+    pub fn valid(self) -> bool {
+        (self.reset_port != 0 || self.sleep_port != 0)
+            && (self.reset_port != 0 || self.reset_value == 0)
+            && (self.sleep_port != 0 || self.sleep_type == 0)
+            && self.sleep_type <= 7
+            && self.sleep_port % 2 == 0
+            && (self.sleep_port == 0 || self.reset_port == 0
+                || self.reset_port & !1 != self.sleep_port)
+    }
+}
+
 pub const BOOT_FEATURE_ARM64_INTERRUPTS: u64 = 1 << 8;
 pub const BOOT_SYSTEM_SLOT_LEGACY: u8 = 0;
 pub const BOOT_SYSTEM_SLOT_A: u8 = 1;
@@ -39,6 +68,7 @@ pub enum BootInfoError {
     UnsupportedSmpHandoff,
     InvalidSystemSlot,
     InvalidBootEspGuid,
+    InvalidPlatformPower,
     InvalidInterruptResources,
 }
 
@@ -276,7 +306,7 @@ pub struct BootInfo {
     pub entropy_seed: [u8; 32],
     pub entropy_seed_valid: u8,
     pub system_slot: u8,
-    pub _reserved3: [u8; 6],
+    pub power: PlatformPower,
     /// Canonical GUID bytes of the EFI system partition used to load this image.
     /// Only valid when `BOOT_FEATURE_BOOT_ESP_GUID` is set.
     pub boot_esp_guid: [u8; 16],
@@ -321,7 +351,7 @@ impl BootInfo {
             entropy_seed: [0; 32],
             entropy_seed_valid: 0,
             system_slot: BOOT_SYSTEM_SLOT_LEGACY,
-            _reserved3: [0; 6],
+            power: PlatformPower::empty(),
             boot_esp_guid: [0; 16],
             arm64_interrupts: super::arm64_interrupts::Resources::empty(),
         }
@@ -345,6 +375,13 @@ impl BootInfo {
         }
         if self.memory_map_entry_size as usize != size_of::<MemoryRegion>() {
             return Err(BootInfoError::InvalidMemoryMapEntrySize);
+        }
+        if self.feature_flags & BOOT_FEATURE_PLATFORM_POWER != 0
+            && (self.architecture != BOOT_ARCH_X86_64
+                || self.feature_flags & BOOT_FEATURE_HYPERVISOR_DOMAIN != 0
+                || !self.power.valid())
+        {
+            return Err(BootInfoError::InvalidPlatformPower);
         }
         self.validate_cpu_topology()?;
         if self.feature_flags & BOOT_FEATURE_ARM64_INTERRUPTS != 0 {
@@ -441,6 +478,25 @@ mod tests {
             len,
             region_type,
         }
+    }
+
+    #[test]
+    fn power_descriptor_cannot_be_used_by_a_domain() {
+        assert_eq!(size_of::<PlatformPower>(), 6);
+        let mut info = BootInfo::empty();
+        info.feature_flags |= BOOT_FEATURE_PLATFORM_POWER;
+        assert_eq!(info.validate(), Err(BootInfoError::InvalidPlatformPower));
+        info.power.sleep_port = 0x1000;
+        if BOOT_NATIVE_ARCH == BOOT_ARCH_X86_64 {
+            assert!(info.validate().is_ok());
+        }
+        info.feature_flags |= BOOT_FEATURE_HYPERVISOR_DOMAIN;
+        assert_eq!(info.validate(), Err(BootInfoError::InvalidPlatformPower));
+        info.power.sleep_type = 8;
+        assert!(!info.power.valid());
+        info.power.sleep_type = 0;
+        info.power.reset_port = info.power.sleep_port + 1;
+        assert!(!info.power.valid());
     }
 
     #[test]
