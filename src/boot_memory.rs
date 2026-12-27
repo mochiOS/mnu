@@ -7,7 +7,13 @@ use mnu_abi::boot::{
 };
 
 const PAGE_SIZE: u64 = 4096;
-const MAX_RESERVED_RANGES: usize = 5;
+const MAX_RESERVED_RANGES: usize = 6;
+use mnu_abi::boot::resume::Resume;
+static RESUME: spin::Once<Resume> = spin::Once::new();
+
+pub fn resume_descriptor() -> Option<&'static Resume> {
+    RESUME.get()
+}
 const RECLAIMED_MEMORY_MAP_CAPACITY: usize = MAX_BOOT_MEMORY_REGIONS + MAX_RESERVED_RANGES * 2;
 const PREPARATION_UNATTEMPTED: u8 = 0;
 const PREPARATION_SUCCEEDED: u8 = 1;
@@ -164,6 +170,22 @@ pub unsafe fn prepare_boot_info(
         push_reserved_range(&mut reserved, &mut reserved_len, range)?;
     }
 
+    // Only inspect a dedicated loader-owned page. Do not let a malformed
+    // optional extension alias the live kernel, stack, AP bootstrap or images.
+    let resume = source.resume_range().and_then(|page| {
+        let address = Resume::address(source, source_memory_map)?;
+        if reserved[..reserved_len].iter().any(|r| {
+            page.start < r.start.saturating_add(r.len) && r.start < page.start + page.len
+        }) {
+            return None;
+        }
+        // SAFETY: the validated low page is still identity mapped and owned
+        // by the loader. The descriptor contains only fixed-width integers.
+        let descriptor = unsafe { (address as *const Resume).read() };
+        descriptor.valid(source, source_memory_map).then_some((page, descriptor))
+    });
+    push_reserved_range(&mut reserved, &mut reserved_len, resume.map(|(page, _)| page))?;
+
     if (source.smp_handoff_addr == 0) != (source.smp_handoff_size == 0) {
         return Err(BootMemoryError::InvalidSmpHandoff);
     }
@@ -193,6 +215,13 @@ pub unsafe fn prepare_boot_info(
     (*target).memory_map_len = output_len as u64;
     if source.smp_handoff_addr != 0 {
         (*target).smp_handoff_addr = &KERNEL_SMP_HANDOFF as *const SmpHandoff as u64;
+    }
+
+    if let Some((_, descriptor)) = resume {
+        RESUME.call_once(|| descriptor);
+    } else {
+        (*target).feature_flags &= !mnu_abi::boot::BOOT_FEATURE_RESUME_PAGE;
+        (*target)._reserved2 = 0;
     }
 
     RECLAIMED_BYTES.store(

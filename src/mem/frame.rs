@@ -714,6 +714,15 @@ pub fn is_allowed_mmio_range(start_phys: u64, size: u64) -> bool {
         None => return false,
     };
 
+    // The firmware waking vector lives in NVS. Keep its entire page out
+    // of device mappings, including requests spanning the page boundary.
+    if let Some(resume) = crate::boot_memory::resume_descriptor() {
+        let page = resume.facs & !0xfff;
+        if start_phys <= page + 0xfff && end_phys >= page {
+            return false;
+        }
+    }
+
     let guard = lock_allocator();
     let Some(alloc) = guard.as_ref() else {
         return false;

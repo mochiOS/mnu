@@ -22,6 +22,8 @@ pub const BOOT_FEATURE_ENTROPY: u64 = 1 << 4;
 pub const BOOT_FEATURE_HYPERVISOR_DOMAIN: u64 = 1 << 5;
 pub const BOOT_FEATURE_SYSTEM_SLOT: u64 = 1 << 6;
 pub const BOOT_FEATURE_BOOT_ESP_GUID: u64 = 1 << 7;
+pub mod resume;
+pub const BOOT_FEATURE_RESUME_PAGE: u64 = 1 << 10;
 pub const BOOT_FEATURE_PLATFORM_POWER: u64 = 1 << 9;
 
 /// Firmware-selected fixed operations. Fits the six reserved bytes in v4.
@@ -258,7 +260,7 @@ pub fn build_reclaimed_memory_map(
                 MemoryRegion {
                     start: reserved_start,
                     len: reserved_end - reserved_start,
-                    region_type: MemoryType::Reserved,
+                    region_type: MemoryType::KernelImage,
                 },
             )?;
             cursor = reserved_end;
@@ -381,6 +383,9 @@ impl BootInfo {
                 || self.feature_flags & BOOT_FEATURE_HYPERVISOR_DOMAIN != 0
                 || !self.power.valid())
         {
+            return Err(BootInfoError::InvalidPlatformPower);
+        }
+        if self.feature_flags & BOOT_FEATURE_RESUME_PAGE != 0 && self.resume_range().is_none() {
             return Err(BootInfoError::InvalidPlatformPower);
         }
         self.validate_cpu_topology()?;
@@ -670,7 +675,7 @@ mod tests {
 
         assert_eq!(len, 3);
         assert_eq!(output[0], region(0x1000, 0x2000, MemoryType::Usable));
-        assert_eq!(output[1], region(0x3000, 0x4000, MemoryType::Reserved));
+        assert_eq!(output[1], region(0x3000, 0x4000, MemoryType::KernelImage));
         assert_eq!(output[2], region(0x7000, 0x2000, MemoryType::Usable));
     }
 

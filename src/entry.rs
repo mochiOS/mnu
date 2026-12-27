@@ -42,6 +42,9 @@ pub unsafe extern "sysv64" fn kernel_entry(boot_info_ptr: *mut mnu::BootInfo) ->
         kernel_heap_addr,
     ) {
         Ok(boot_info) => {
+            if mnu::boot_memory::resume_descriptor().is_some() {
+                early_serial("entry: retained S3 resume page and firmware descriptor\n");
+            }
             early_serial("entry: prepare boot info ok\n");
             boot_info
         }
@@ -49,6 +52,10 @@ pub unsafe extern "sysv64" fn kernel_entry(boot_info_ptr: *mut mnu::BootInfo) ->
             early_serial("entry: prepare boot info failed\n");
 
             mnu::boot_memory::note_preparation_failure();
+
+            // No verified copy or retained wake page exists on the fallback path.
+            (*boot_info_ptr).feature_flags &= !mnu_abi::boot::BOOT_FEATURE_RESUME_PAGE;
+            (*boot_info_ptr)._reserved2 = 0;
 
             early_serial("entry: set fallback heap address\n");
             (*boot_info_ptr).kernel_heap_addr = kernel_heap_addr;
