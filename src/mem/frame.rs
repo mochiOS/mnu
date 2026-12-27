@@ -619,7 +619,16 @@ pub(crate) fn report_pressure() {
 static AVAILABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn availability() -> u64 {
-    AVAILABLE.load(core::sync::atomic::Ordering::Relaxed)
+    // Launch admission cannot rely on a sample taken before the previous spawn.
+    crate::arch::interrupts::without_interrupts(|| {
+        if let Some(guard) = FRAME_ALLOCATOR.try_lock() {
+            if let Some(allocator) = guard.as_ref() {
+                let f = allocator.fragmentation_snapshot();
+                return 1 + f.bump_free_pages.saturating_add(f.recycled_pages) / 256;
+            }
+        }
+        AVAILABLE.load(core::sync::atomic::Ordering::Relaxed)
+    })
 }
 
 fn sample_pressure() {
