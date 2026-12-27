@@ -134,11 +134,18 @@ global_asm!(
 __mnu_ap_trampoline_start:
     .code16
     cli
+    // Firmware can represent the wake address with different CS:IP pairs.
+    // Force the same page-relative CS base used after a startup IPI.
+    .byte 0xea
+    .word 2f - __mnu_ap_trampoline_start
+    .word 0
+2:
+    cld
     mov ax, cs
     mov ds, ax
     mov es, ax
     mov ss, ax
-    mov sp, 0xfff0
+    mov sp, 0x0fe0
 __mnu_ap_trampoline_gdtr_load:
     mov bx, 0x1234
     lgdt [bx]
@@ -156,15 +163,22 @@ __mnu_ap_trampoline_kernel_cr3_load:
     mov ds, ax
     mov es, ax
     mov ss, ax
-    mov esp, 0x0ff0
+    mov esp, 0x0fe0
     mov eax, dword ptr [ebx]
+    // A dormant wake page must not enter paging or branch to AP state.
+    test eax, eax
+    jnz 3f
+4:
+    hlt
+    jmp 4b
+3:
     mov cr3, eax
     mov eax, cr4
     or eax, 1 << 5
     mov cr4, eax
     mov ecx, 0xC0000080
     rdmsr
-    or eax, 1 << 8
+    or eax, (1 << 8) | (1 << 11)
     wrmsr
     mov eax, cr0
     or eax, 1 << 31
@@ -626,44 +640,21 @@ unsafe fn write_trampoline_gdtr(base_virt: u64, gdtr_offset: usize, gdt_phys: u6
     ptr::write_unaligned(gdtr_ptr.add(2) as *mut u32, gdt_phys as u32);
 }
 
-unsafe fn install_trampoline(boot_info: &'static BootInfo) -> Option<()> {
-    let trampoline_phys = boot_info.smp_trampoline_addr;
-    if trampoline_phys == 0 {
-        crate::warn!("SMP trampoline address missing");
-        return None;
-    }
+/// Copy and relocate the same 16/32/64-bit transition code for both paths.
+/// The caller must own a writable low page. No CPU may be executing from it.
+unsafe fn relocate_trampoline(trampoline_phys: u64, capacity: u64) -> Option<u64> {
     let layout = trampoline_layout();
-    if boot_info.smp_trampoline_size < layout.size as u64 {
-        crate::warn!(
-            "SMP trampoline too small: have={} need={}",
-            boot_info.smp_trampoline_size,
-            layout.size
-        );
+    if trampoline_phys == 0 || trampoline_phys >= 1 << 20 || trampoline_phys % 4096 != 0
+        || layout.size == 0 || layout.size as u64 > capacity || layout.size > 0xfe0
+    {
         return None;
     }
-
     let phys_off = crate::mem::paging::physical_memory_offset().unwrap_or(0);
+    let trampoline_virt = trampoline_phys.checked_add(phys_off)?;
     let template = core::slice::from_raw_parts(trampoline_start_ptr(), layout.size);
-    let trampoline_virt = trampoline_phys + phys_off;
-    let dst = trampoline_virt as *mut u8;
-    ptr::copy_nonoverlapping(template.as_ptr(), dst, layout.size);
-
-    let kernel_cr3 = handoff()?.kernel_cr3.load(Ordering::Acquire);
-    let entry_ptr = handoff()?.kernel_secondary_entry.load(Ordering::Acquire);
-    let boot_info_ptr = crate::smp::boot_info().map_or(0, |info| info as *const BootInfo as u64);
-    if kernel_cr3 > u32::MAX as u64 {
-        crate::warn!("kernel_cr3 too large for AP trampoline: {:#x}", kernel_cr3);
-        return None;
-    }
-    if entry_ptr == 0 {
-        crate::warn!("secondary CPU entry unavailable for AP trampoline");
-        return None;
-    }
-    if boot_info_ptr == 0 {
-        crate::warn!("boot_info pointer unavailable for AP trampoline");
-        return None;
-    }
-
+    ptr::copy_nonoverlapping(template.as_ptr(), trampoline_virt as *mut u8, layout.size);
+    // cli; ljmp ptr16:16. The offset was resolved by the assembler.
+    ptr::write_unaligned((trampoline_virt + 4) as *mut u16, (trampoline_phys >> 4) as u16);
     patch_trampoline_u16(
         trampoline_virt,
         layout.gdtr_load_off,
@@ -684,13 +675,6 @@ unsafe fn install_trampoline(boot_info: &'static BootInfo) -> Option<()> {
         layout.lm64_jump_off,
         (trampoline_phys + layout.lm64_entry_off as u64) as u32,
     );
-    write_trampoline_field(trampoline_virt, layout.kernel_cr3_off, kernel_cr3);
-    write_trampoline_field(trampoline_virt, layout.boot_info_ptr_off, boot_info_ptr);
-    write_trampoline_field(
-        trampoline_virt,
-        layout.kernel_secondary_entry_off,
-        entry_ptr,
-    );
     write_trampoline_gdtr(
         trampoline_virt,
         layout.gdtr_off,
@@ -698,6 +682,34 @@ unsafe fn install_trampoline(boot_info: &'static BootInfo) -> Option<()> {
     );
     patch_gdt_descriptor_base(trampoline_virt, layout.gdt_off + 8, trampoline_phys as u32);
     patch_gdt_descriptor_base(trampoline_virt, layout.gdt_off + 16, trampoline_phys as u32);
+    Some(trampoline_virt)
+}
+
+fn prepare_resume_page() {
+    let Some(resume) = crate::boot_memory::resume_descriptor() else { return };
+    let page = u64::from(resume.page);
+    // Only the verified, kernel-retained page is used. The trailer remains
+    // intact. CR3, stack and entry stay zero until a suspend transaction.
+    // No firmware vector or additional executable mapping is published.
+    if unsafe { relocate_trampoline(page, mnu_abi::boot::resume::Resume::OFFSET) }.is_none() {
+        crate::warn!("S3 bootstrap does not fit its dedicated page");
+    }
+}
+
+unsafe fn install_trampoline(boot_info: &'static BootInfo) -> Option<()> {
+    let trampoline_phys = boot_info.smp_trampoline_addr;
+    let layout = trampoline_layout();
+    let handoff = handoff()?;
+    let kernel_cr3 = handoff.kernel_cr3.load(Ordering::Acquire);
+    let entry_ptr = handoff.kernel_secondary_entry.load(Ordering::Acquire);
+    if kernel_cr3 == 0 || kernel_cr3 > u32::MAX as u64 || entry_ptr == 0 {
+        crate::warn!("Invalid secondary CPU entry or page table");
+        return None;
+    }
+    let trampoline_virt = relocate_trampoline(trampoline_phys, boot_info.smp_trampoline_size)?;
+    write_trampoline_field(trampoline_virt, layout.kernel_cr3_off, kernel_cr3);
+    write_trampoline_field(trampoline_virt, layout.boot_info_ptr_off, boot_info as *const BootInfo as u64);
+    write_trampoline_field(trampoline_virt, layout.kernel_secondary_entry_off, entry_ptr);
     TRAMPOLINE_PHYS.store(trampoline_phys, Ordering::Release);
     TRAMPOLINE_SIZE.store(layout.size, Ordering::Release);
 
@@ -711,6 +723,7 @@ unsafe fn install_trampoline(boot_info: &'static BootInfo) -> Option<()> {
 }
 
 pub fn start_secondary_cpus() {
+    prepare_resume_page();
     let boot_info = match boot_info() {
         Some(info) => info,
         None => {
@@ -833,12 +846,28 @@ pub fn start_secondary_cpus() {
             continue;
         }
 
-        if wait_for_ap(handoff, before, apic_id) {
-            started += 1;
-            reclaim_ap_stack(boot_stack, apic_id);
+        if !wait_for_ap(handoff, before, apic_id) {
+            // A late AP can still read the shared entry page. Keep its stack
+            // and never overwrite the handoff for another AP on this boot.
+            crate::util::console::print(format_args!(
+                "SMP: APIC ID {} timed out, stopping secondary CPU startup\n",
+                apic_id
+            ));
+            break;
         }
+        started += 1;
+        reclaim_ap_stack(boot_stack, apic_id);
     }
 
+    if started == expected_ap_count as usize {
+        // All APs have consumed their handoff. Disarm the entry before
+        // dropping the reference to the last temporary stack.
+        unsafe {
+            write_trampoline_field(trampoline_virt, layout.kernel_cr3_off, 0);
+            write_trampoline_field(trampoline_virt, layout.stack_top_off, 0);
+        }
+        crate::util::console::print(format_args!("SMP: all secondary CPUs online\n"));
+    }
     crate::info!(
         "APIC startup finished: started={} expected={}",
         started,
