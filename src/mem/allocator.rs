@@ -177,19 +177,24 @@ impl HardenedKernelHeap {
     }
 
     unsafe fn allocate_with_growth(&self, raw_layout: Layout) -> *mut u8 {
-        let mut raw = self.allocate_raw(raw_layout);
-        while raw.is_null() && self.reclaim_or_grow(raw_layout.size()) {
-            raw = self.allocate_raw(raw_layout);
+        loop {
+            let raw = self.allocate_raw(raw_layout);
+            if !raw.is_null() {
+                return raw;
+            }
+            if !self.reclaim_or_grow() {
+                // 拡張ロックを待つ間に別 CPU が最後の領域を追加した場合も確認する。
+                return self.allocate_raw(raw_layout);
+            }
         }
-        raw
     }
 
-    unsafe fn reclaim_or_grow(&self, size: usize) -> bool {
+    unsafe fn reclaim_or_grow(&self) -> bool {
         if let Some(block) = self.release_one_quarantine_block() {
             self.release_block(block);
             return true;
         }
-        self.grow(size)
+        self.grow()
     }
 
     unsafe fn allocate_slot(&self, layout: Layout) -> *mut u8 {
@@ -259,10 +264,10 @@ impl HardenedKernelHeap {
         block
     }
 
-    fn grow(&self, minimum_bytes: usize) -> bool {
+    fn grow(&self) -> bool {
         // スケジューラーはスレッドキューのロック中にスタックのマッピングを検査する。
         // 別の CPU がキューを保持してページ表を待つ場合があるため、拡張中はタイマーからキューを待たない。
-        crate::arch::interrupts::without_interrupts(|| self.grow_uninterruptible(minimum_bytes))
+        crate::arch::interrupts::without_interrupts(|| self.grow_uninterruptible())
     }
 
     fn map_heap_page(
@@ -299,14 +304,15 @@ impl HardenedKernelHeap {
         }
     }
 
-    fn grow_uninterruptible(&self, minimum_bytes: usize) -> bool {
+    fn grow_uninterruptible(&self) -> bool {
         let _growth = self.growth.lock();
         let committed = self.committed_bytes.load(Ordering::Acquire);
         if committed >= HEAP_SIZE {
             return false;
         }
-        let wanted = minimum_bytes.max(HEAP_GROWTH_SIZE).saturating_add(4095) & !4095;
-        let grow_by = wanted.min(HEAP_SIZE - committed);
+        // 末尾の空きと結合できるため、要求全体を一度に追加しない。
+        // 各拡張後にロックと割り込み状態を戻し、first-fit を再試行する。
+        let grow_by = HEAP_GROWTH_SIZE.min(HEAP_SIZE - committed);
         let mut mapped = 0usize;
         let mut page_table = crate::mem::paging::PAGE_TABLE.lock();
         let Some(mapper) = page_table.as_mut() else {
