@@ -162,6 +162,22 @@ fn control_authorized(request_ptr: u64, response_ptr: u64, authority: &str) -> u
     if request.reserved0 != 0 {
         return Error::InvalidArgument.into_raw();
     }
+    if request.operation == mnu_abi::STORAGE_CONTROL_LIST_AUXILIARY && authority == "device.storage" {
+        if request.device_id != 0 || request.arguments[1..] != [0; 3] {
+            return Error::InvalidArgument.into_raw();
+        }
+        let Ok(index) = usize::try_from(request.arguments[0]) else {
+            return Error::InvalidArgument.into_raw();
+        };
+        let values = crate::cext::disk::observation(index);
+        let response = StorageControlResponse {
+            status: if values.is_some() { mnu_abi::STORAGE_STATUS_OK } else { mnu_abi::STORAGE_STATUS_END },
+            device_id: 0,
+            values: values.unwrap_or_default(),
+        };
+        return crate::syscall::copy_to_user_native(response_ptr, &encode_response(response))
+            .map_or_else(Error::into_raw, |()| SUCCESS);
+    }
     let response = match crate::platform::device_control(
         authority,
         request.operation,

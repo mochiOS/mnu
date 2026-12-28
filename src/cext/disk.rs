@@ -10,6 +10,51 @@ pub struct McxDiskOps {
     pub flush: extern "C" fn(disk_id: u32) -> i32,
 }
 
+// Provider initialization is the only publication window. Do not expose
+// partial records, or keep records from a failed provider.
+struct Observations {
+    collecting: bool,
+    records: alloc::vec::Vec<[u64; 4]>,
+}
+static AUXILIARY: spin::Mutex<Observations> = spin::Mutex::new(Observations {
+    collecting: false,
+    records: alloc::vec::Vec::new(),
+});
+
+pub(super) fn begin_observation() {
+    let mut state = AUXILIARY.lock();
+    state.records.clear();
+    state.collecting = true;
+}
+
+pub(super) fn finish_observation(success: bool) {
+    let mut state = AUXILIARY.lock();
+    state.collecting = false;
+    if !success {
+        state.records.clear();
+    }
+}
+
+pub(super) extern "C" fn observe_disk(bytes: u64, sector: u32, read_only: u32) -> i32 {
+    let mut state = AUXILIARY.lock();
+    if !state.collecting || bytes == 0 || sector < 512 || !sector.is_power_of_two()
+        || bytes % u64::from(sector) != 0 || read_only > 1
+        || state.records.len() >= 16 || state.records.try_reserve(1).is_err()
+    {
+        return -1;
+    }
+    state.records.push([bytes, u64::from(sector), u64::from(read_only), 0]);
+    0
+}
+
+pub(crate) fn observation(index: usize) -> Option<[u64; 4]> {
+    let state = AUXILIARY.lock();
+    if state.collecting || !is_loaded() {
+        return None;
+    }
+    state.records.get(index).copied()
+}
+
 static LOADED: AtomicBool = AtomicBool::new(false);
 static VERSION: AtomicU16 = AtomicU16::new(0);
 static OPS: AtomicPtr<McxDiskOps> = AtomicPtr::new(core::ptr::null_mut());

@@ -1198,6 +1198,10 @@ pub const STORAGE_CONTROL_INSTALL_PARTITION: u16 = 4;
 pub const STORAGE_CONTROL_OPEN_REGION: u16 = 5;
 /// Close the exact opaque region ID returned by OPEN_REGION; no flush implied.
 pub const STORAGE_CONTROL_CLOSE_REGION: u16 = 6;
+/// Read-only boot observations outside the active block session. Argument 0
+/// is a zero-based index. Values: bytes, sector size, hardware RO, reserved.
+/// The result has no device handle and cannot be used for region selection.
+pub const STORAGE_CONTROL_LIST_AUXILIARY: u16 = 0x8000;
 
 pub const STORAGE_STATUS_OK: u32 = 0;
 pub const STORAGE_STATUS_END: u32 = 6;

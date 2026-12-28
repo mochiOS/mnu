@@ -52,6 +52,8 @@ pub struct McxKernelApi {
     pub register_irq: extern "C" fn(irq: u8, handler: extern "C" fn(u8)) -> i32,
     pub now_seconds: extern "C" fn() -> u32,
     pub boot_system_slot: extern "C" fn() -> u32,
+    /// Optional ABI 4 tail. Boot observations only, never a block I/O handle.
+    pub observe_disk: extern "C" fn(bytes: u64, sector_bytes: u32, read_only: u32) -> i32,
 }
 
 /// cext インスタンス
@@ -219,6 +221,7 @@ extern "C" fn kernel_boot_system_slot() -> u32 {
 static KERNEL_API: McxKernelApi = McxKernelApi {
     abi: MCX_CEXT_ABI,
     struct_size: core::mem::size_of::<McxKernelApi>() as u16,
+    observe_disk: disk::observe_disk,
     alloc_dma: kernel_alloc_dma,
     log: kernel_log,
     register_irq: kernel_register_irq,
@@ -228,7 +231,9 @@ static KERNEL_API: McxKernelApi = McxKernelApi {
 
 fn register_disk_provider(init_addr: u64, module_version: u16) -> bool {
     let init: DiskInitFn = unsafe { core::mem::transmute(init_addr) };
+    disk::begin_observation();
     let ops = unsafe { init(&KERNEL_API) };
+    disk::finish_observation(!ops.is_null());
     !ops.is_null() && disk::activate_bundle(module_version, ops)
 }
 
