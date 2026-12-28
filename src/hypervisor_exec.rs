@@ -37,7 +37,7 @@ pub(crate) fn approve_boot_pages(table: u64) -> bool {
     if range == HYPERCALL_UNSUPPORTED {
         return true;
     }
-    if !approve(table, link, Image::Initial(range)) || !super::disk::attach(link) {
+    if !approve(table, link, Image::Initial(range)) {
         return false;
     }
     SIGNED.store(true, Ordering::Release);
@@ -54,11 +54,7 @@ pub(crate) fn approve_image_pages(table: u64, digest: [u8; 32]) -> bool {
     approve(table, link, Image::Created(digest))
 }
 
-fn approve(
-    table: u64,
-    link: super::Transport,
-    image: Image,
-) -> bool {
+fn approve(table: u64, link: super::Transport, image: Image) -> bool {
     let mut storage = Vec::<u64>::new();
     if storage.try_reserve_exact(1024).is_err() {
         return false;

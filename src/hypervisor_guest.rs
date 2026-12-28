@@ -13,8 +13,6 @@ static GRANT_WINDOW_SIZE: AtomicU64 = AtomicU64::new(0);
 
 #[path = "hypervisor_buffer.rs"]
 mod buffer;
-#[path = "hypervisor_disk.rs"]
-pub(crate) mod disk;
 
 /// 保持中のカーネルバッファの全ページを変換する。EL1 の仮想ポインタを EL2 にゲスト物理アドレスとして渡さない。
 pub(crate) fn buffer_address(address: u64, length: usize) -> Option<u64> {
@@ -96,3 +94,18 @@ fn transport(backend: u32) -> Option<Transport> {
 mod executable;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use executable::{approve_boot_pages, approve_image_pages, requires_private_code};
+
+#[cfg(target_arch = "x86_64")]
+#[path = "hypervisor_channel.rs"]
+mod channel;
+
+pub(crate) fn install_boot_connections(
+    process: &mut crate::task::Process,
+) -> Result<crate::cext::worker::PendingConnections, mnu_abi::status::Error> {
+    use crate::cext::worker;
+    #[cfg(target_arch = "x86_64")]
+    if requires_private_code() {
+        return worker::install_devices(process, channel::install);
+    }
+    worker::install_devices(process, worker::install_platform)
+}

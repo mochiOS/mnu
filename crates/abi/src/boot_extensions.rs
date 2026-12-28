@@ -2,19 +2,22 @@
 //! All offsets are relative to this index and refer to adjacent, disjoint
 //! payloads. Validate the entire index before executing any selected module.
 pub const MAGIC: [u8; 8] = *b"MNUXMOD\0";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const HEADER_LEN: usize = 24;
 pub const ENTRY_LEN: usize = 24;
 pub const MAX_ENTRIES: usize = 64;
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
-pub const ADAPTER_BLOCK: u32 = 1;
+pub const ABI: u32 = super::cext::ABI as u32;
 pub const REQUIRED: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidHeader,
     InvalidRange,
-    UnsupportedAdapter,
+    UnsupportedAbi,
+    InvalidPackage,
+    DuplicateProvider,
+    MissingDependency,
     LimitExceeded,
 }
 
@@ -26,7 +29,6 @@ pub struct Modules<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry<'a> {
-    pub adapter: u32,
     pub required: bool,
     pub bytes: &'a [u8],
 }
@@ -64,8 +66,8 @@ pub fn decode(bytes: &[u8]) -> Result<Modules<'_>, Error> {
         let at = HEADER_LEN + index * ENTRY_LEN;
         let offset = usize::try_from(u64_at(bytes, at)).map_err(|_| Error::InvalidRange)?;
         let length = usize::try_from(u64_at(bytes, at + 8)).map_err(|_| Error::InvalidRange)?;
-        if u32_at(bytes, at + 16) != ADAPTER_BLOCK {
-            return Err(Error::UnsupportedAdapter);
+        if u32_at(bytes, at + 16) != ABI {
+            return Err(Error::UnsupportedAbi);
         }
         if u32_at(bytes, at + 20) & !REQUIRED != 0 {
             return Err(Error::InvalidHeader);
@@ -89,6 +91,41 @@ impl<'a> Modules<'a> {
         self.count
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// 先行する提供元だけに依存できる。循環と自己参照もここで拒否する。
+    pub fn validate(&self) -> Result<(), Error> {
+        for index in 0..self.count {
+            let current = self.package(index)?;
+            let mut unresolved = current.requires.iter().count();
+            for previous in 0..index {
+                let provider = self.package(previous)?;
+                if current.name == provider.name {
+                    return Err(Error::DuplicateProvider);
+                }
+                for provided in provider.provides.iter() {
+                    if current.provides.iter().any(|id| id == provided) {
+                        return Err(Error::DuplicateProvider);
+                    }
+                    if current.requires.iter().any(|id| id == provided) {
+                        unresolved -= 1;
+                    }
+                }
+            }
+            if unresolved != 0 {
+                return Err(Error::MissingDependency);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn package(&self, index: usize) -> Result<super::cext::Package<'a>, Error> {
+        let entry = self.get(index).ok_or(Error::InvalidRange)?;
+        super::cext::Package::parse(entry.bytes).ok_or(Error::InvalidPackage)
+    }
+
     pub fn get(&self, index: usize) -> Option<Entry<'a>> {
         if index >= self.count {
             return None;
@@ -98,7 +135,6 @@ impl<'a> Modules<'a> {
         let offset = u64_at(self.bytes, at) as usize;
         let length = u64_at(self.bytes, at + 8) as usize;
         Some(Entry {
-            adapter: u32_at(self.bytes, at + 16),
             required: u32_at(self.bytes, at + 20) & REQUIRED != 0,
             bytes: &self.bytes[offset..offset + length],
         })

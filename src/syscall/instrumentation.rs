@@ -15,11 +15,6 @@ pub(super) fn allocation_subsystem_for_syscall(
         AllocationSubsystem::ProcessCreation
     } else if num == SyscallNumber::ThreadCreate as u64 {
         AllocationSubsystem::ThreadCreation
-    } else if num == SyscallNumber::BlockRead as u64
-        || num == SyscallNumber::BlockWrite as u64
-        || num == SyscallNumber::StorageControl as u64
-    {
-        AllocationSubsystem::BlockIo
     } else {
         AllocationSubsystem::Syscall
     }

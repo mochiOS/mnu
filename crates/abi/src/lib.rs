@@ -3,8 +3,10 @@
 /// ブートローダーからmnuへ渡す起動情報のABIです。
 pub mod boot;
 pub mod arm64_interrupts;
-/// Boot-selected native modules, with checked ranges and numeric adapters.
+/// Boot-selected native modules, in dependency order.
 pub mod boot_extensions;
+pub mod cext;
+pub mod domain;
 /// Boot-selected initial image and opaque resources, without pathname policy.
 pub mod boot_module;
 
@@ -110,13 +112,7 @@ pub enum SyscallNumber {
     /// Returns 1/0 for authority of an IPC-resolved sender. Input, allocation
     /// and usercopy failures use status::Error; an absent sender returns 0.
     CheckThreadCapability = 553,
-    /// Transfers aligned sectors under device authority. Local validation,
-    /// allocation and usercopy failures use status::Error. Driver status is
-    /// returned unchanged; an unavailable backend is NotReady.
-    BlockRead = 555,
-    /// Copies all input before invoking the driver, with BlockRead's native
-    /// failure contract. Transfers are bounded to 256 KiB.
-    BlockWrite = 556,
+    // 555, 556 は廃止。再利用しない。
     /// Returns the endpoint's native process identity. Requires ProcessInspect;
     /// failures use status::Error, never POSIX process or errno semantics.
     IpcEndpointOwner = 557,
@@ -171,9 +167,7 @@ pub enum SyscallNumber {
     /// Snapshots bounded user pixels before platform I/O. Authority, size,
     /// allocation, usercopy and transport failures use status::Error.
     PresentFramebuffer = 610,
-    /// Native authority/transport/usercopy failures use status::Error. The
-    /// platform's response status remains opaque in StorageControlResponse.
-    StorageControl = 611,
+    // 611 は廃止。
     /// Copies the supported prefix of the versioned performance snapshot under
     /// profile authority. Failures use status::Error; a build without sampling
     /// returns Unsupported rather than a retryable NotReady.
@@ -183,14 +177,12 @@ pub enum SyscallNumber {
     /// Commits display storage under display authority. Validation and
     /// platform failures use status::Error without errno translation.
     CommitFramebuffer = 614,
-    /// StorageControl's mechanism with an explicit, bounded authority name.
+    /// Opaque device request with an explicit, bounded authority name.
     DeviceControl = 615,
     AuthorizeExec = 616,
     GetThreadSecurityContext = 617,
     BootSystemSlot = 618,
-    /// Flushes under device authority. Local failures are native; driver
-    /// status is opaque, and an unavailable backend returns NotReady.
-    BlockFlush = 619,
+    // 619 は廃止。
     /// Copies the boot-supplied ESP GUID. Failures use status::Error: missing
     /// boot context is NotReady; a legacy/missing identity is Unsupported.
     BootEspGuid = 620,
@@ -1053,20 +1045,20 @@ impl IpcObjectHandles {
     }
 }
 
-/// `StorageControl` が受け取る、プラットフォーム固有ストレージ操作の固定長要求です。
+/// `DeviceControl` が受け取る、機器操作の固定長要求です。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StorageControlRequest {
+pub struct DeviceControlRequest {
     pub operation: u16,
     pub reserved0: u16,
     pub device_id: u32,
     pub arguments: [u64; 4],
 }
 
-/// `StorageControl` が返す固定長応答です。
+/// `DeviceControl` が返す固定長応答です。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StorageControlResponse {
+pub struct DeviceControlResponse {
     pub status: u32,
     pub device_id: u32,
     pub values: [u64; 4],
@@ -1184,10 +1176,6 @@ mod object_handle_tests {
     }
 }
 
-/// Opaque platform device messages; the selected capability scopes operations.
-pub type DeviceControlRequest = StorageControlRequest;
-pub type DeviceControlResponse = StorageControlResponse;
-
 /// `arguments[0]` 番目のストレージ候補を返します。
 pub const STORAGE_CONTROL_LIST_DEVICE: u16 = 0;
 pub const STORAGE_CONTROL_INSPECT: u16 = 1;
@@ -1248,14 +1236,14 @@ impl Default for ThreadSecurityContext {
 
 #[cfg(test)]
 mod syscall_layout_tests {
-    use super::{StorageControlRequest, StorageControlResponse};
+    use super::{DeviceControlRequest, DeviceControlResponse};
 
     #[test]
     fn storage_control_layout_is_fixed() {
-        assert_eq!(core::mem::size_of::<StorageControlRequest>(), 40);
-        assert_eq!(core::mem::align_of::<StorageControlRequest>(), 8);
-        assert_eq!(core::mem::size_of::<StorageControlResponse>(), 40);
-        assert_eq!(core::mem::align_of::<StorageControlResponse>(), 8);
+        assert_eq!(core::mem::size_of::<DeviceControlRequest>(), 40);
+        assert_eq!(core::mem::align_of::<DeviceControlRequest>(), 8);
+        assert_eq!(core::mem::size_of::<DeviceControlResponse>(), 40);
+        assert_eq!(core::mem::align_of::<DeviceControlResponse>(), 8);
     }
 
     #[test]

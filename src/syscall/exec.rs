@@ -1030,6 +1030,14 @@ fn exec_with_data(prepared: PreparedLaunch<'_>, measurement: &mut ExecMeasuremen
     if let Err(error) = install_inherited_handles(&mut proc, inherited_handles) {
         return error.into_raw();
     }
+    let boot_connections = if is_boot_init {
+        match crate::hypervisor_guest::install_boot_connections(&mut proc) {
+            Ok(connections) => Some(connections),
+            Err(error) => return error.into_raw(),
+        }
+    } else {
+        None
+    };
     if let Err(error) = install_inherited_values(&mut proc, inherited_values) {
         return error.into_raw();
     }
@@ -1165,6 +1173,9 @@ fn exec_with_data(prepared: PreparedLaunch<'_>, measurement: &mut ExecMeasuremen
         entry
     );
 
+    if let Some(connections) = boot_connections {
+        connections.commit();
+    }
     if let Some(handle) = created_handle.0.take() {
         handle
     } else {

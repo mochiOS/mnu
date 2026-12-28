@@ -413,8 +413,8 @@ impl BootInfo {
             return Err(BootInfoError::InvalidSystemSlot);
         }
         if (self.feature_flags & BOOT_FEATURE_BOOT_ESP_GUID) != 0 {
-            if (self.feature_flags & BOOT_FEATURE_SYSTEM_SLOT) == 0 || self.boot_esp_guid == [0; 16]
-            {
+            // An ESP identifies a disk even when no A/B slot was selected.
+            if self.boot_esp_guid == [0; 16] {
                 return Err(BootInfoError::InvalidBootEspGuid);
             }
         } else if self.boot_esp_guid != [0; 16] {
@@ -603,12 +603,12 @@ mod tests {
     }
 
     #[test]
-    fn boot_esp_guid_requires_ab_slot_and_explicit_feature() {
+    fn boot_esp_guid_requires_an_explicit_feature_on_both_layouts() {
         let mut info = BootInfo::empty();
         info.boot_esp_guid = [1; 16];
         assert_eq!(info.validate(), Err(BootInfoError::InvalidBootEspGuid));
         info.feature_flags |= BOOT_FEATURE_BOOT_ESP_GUID;
-        assert_eq!(info.validate(), Err(BootInfoError::InvalidBootEspGuid));
+        assert_eq!(info.validate(), Ok(()));
         info.system_slot = BOOT_SYSTEM_SLOT_B;
         info.feature_flags |= BOOT_FEATURE_SYSTEM_SLOT;
         assert_eq!(info.validate(), Ok(()));

@@ -20,7 +20,7 @@ mod platform_power;
 pub mod process;
 mod process_stack;
 pub mod security;
-pub mod storage;
+pub mod device;
 pub mod syscall_entry;
 pub mod task;
 mod thread_local;
@@ -757,11 +757,6 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         }
         x if x == SyscallNumber::FramebufferTransferLimit as u64 => framebuffer_transfer_limit(),
         x if x == SyscallNumber::CommitFramebuffer as u64 => commit_framebuffer(arg0, arg1),
-        x if x == SyscallNumber::StorageControl as u64 => storage::control(arg0, arg1),
-
-        x if x == SyscallNumber::BlockRead as u64 => storage::block_read(arg0, arg1, arg2, arg3),
-        x if x == SyscallNumber::BlockWrite as u64 => storage::block_write(arg0, arg1, arg2, arg3),
-        x if x == SyscallNumber::BlockFlush as u64 => storage::block_flush(arg0),
         x if x == SyscallNumber::HandleClose as u64 => handle::close(arg0),
         x if x == SyscallNumber::HandleDuplicate as u64 => handle::duplicate(arg0, arg1),
         x if x == SyscallNumber::LaunchHandleGet as u64 => handle::launch_get(arg0),
@@ -864,7 +859,7 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         x if x == SyscallNumber::BootEspGuid as u64 => boot_esp_guid(arg0, arg1),
         x if x == SyscallNumber::PlatformPower as u64 => platform_power::request(arg0, arg1, arg2),
         x if x == SyscallNumber::DeviceControl as u64 => {
-            storage::device_control(arg0, arg1, arg2, arg3)
+            device::device_control(arg0, arg1, arg2, arg3)
         }
         x if x == SyscallNumber::PerformanceSnapshot as u64 => performance::snapshot(arg0, arg1),
 

@@ -786,6 +786,13 @@ fn send_to_endpoint_with_attachments(
 
     // 呼び出し元が特定した権限を保持する。ここでスレッド ID を引き直すと、
     // 古いハンドルが別の世代に結び付くおそれがある。
+    if crate::cext::worker::owns(destination)
+        && (!expects_reply || is_reply || !object_handles.is_empty()
+            || object_handles.delivery_flags != mnu_abi::IPC_DELIVERY_ENDPOINT_HANDLE
+            || !crate::syscall::security::caller_has_any_capability(&[crate::capability::Capability::IpcClient]))
+    {
+        return Error::AccessDenied.into_raw();
+    }
     let idx = destination.slot as usize;
 
     if idx >= MAX_THREADS {

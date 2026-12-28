@@ -87,7 +87,7 @@ pub fn kinit(boot_info: &'static BootInfo) -> Result<&'static [MemoryRegion]> {
         crate::cext::init_runtime_config();
     } else {
         crate::cext::init_runtime_config();
-        crate::cext::load_modules();
+        crate::cext::load_modules()?;
     }
 
     task::init_scheduler();

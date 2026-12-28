@@ -138,7 +138,6 @@ pub const CAPABILITIES: &[CapabilityMetadata] = &[
     privileged!("device.gpu"),
     privileged!("device.audio"),
     privileged!("device.input"),
-    privileged!("device.storage"),
     // Owner-issued bounded storage objects; does not authorize raw disk syscalls.
     privileged!("device.storage.scoped"),
     privileged!("device.storage.scoped.write"),

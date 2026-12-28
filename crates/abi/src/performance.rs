@@ -143,7 +143,7 @@ pub enum AllocationSubsystem {
     PageFault,
     NetworkReceive,
     NetworkTransmit,
-    BlockIo,
+    Reserved7,
     ProcessCreation,
     ThreadCreation,
     Syscall,

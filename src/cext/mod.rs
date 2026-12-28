@@ -1,301 +1,32 @@
-//! cext 境界の共通定義
-//!
-//! ブロックデバイスの実装を CExt の ABI 境界で隔離する。
-//! ファイルシステムサービスや POSIX のメタデータはここでは扱わない。
-//! このモジュールは、cext の登録・停止・endpoint・resource limit を束ねる
-//! 最小の信頼基盤を表す。
+//! CEXT の実行イメージと起動順を管理する。
 
-extern crate alloc;
-
-use alloc::collections::BTreeMap;
-use alloc::string::String;
-use alloc::string::ToString;
 use alloc::vec::Vec;
-use core::convert::TryFrom;
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
 
-use crate::task::ResourceLimits;
-
-pub mod disk;
-mod package;
+pub mod domain;
+pub(crate) mod worker;
+pub use worker::{bind_device, bind_platform};
+mod provider;
+pub mod runtime;
 mod sections;
 
 use sections::{apply_relocations, find_symbol_runtime_addr};
-mod provider;
 
-use package::parse_cext;
-use provider::provider_kind;
-pub use provider::CextKind;
-
-const MCX_CEXT_ABI: u16 = 4;
-const MCX_LOG_ERROR: u32 = 0;
-const MCX_LOG_WARN: u32 = 1;
-const MCX_LOG_INFO: u32 = 2;
-const MCX_LOG_DEBUG: u32 = 3;
-const MCX_LOG_BOOT: u32 = 4;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct McxDmaRegion {
-    pub virt: *mut u8,
-    pub phys: u64,
-    pub len: usize,
-}
-
-#[repr(C)]
-pub struct McxKernelApi {
-    pub abi: u16,
-    pub struct_size: u16,
-    pub alloc_dma: extern "C" fn(size: usize, align: usize, out_region: *mut McxDmaRegion) -> i32,
-    pub log: extern "C" fn(level: u32, ptr: *const u8, len: usize),
-    pub register_irq: extern "C" fn(irq: u8, handler: extern "C" fn(u8)) -> i32,
-    pub now_seconds: extern "C" fn() -> u32,
-    pub boot_system_slot: extern "C" fn() -> u32,
-    /// Optional ABI 4 tail. Boot observations only, never a block I/O handle.
-    pub observe_disk: extern "C" fn(bytes: u64, sector_bytes: u32, read_only: u32) -> i32,
-}
-
-/// cext インスタンス
-#[derive(Clone, Debug)]
-pub struct CextInstance {
-    pub id: u64,
-    pub name: String,
-    pub kind: CextKind,
-    pub process_id: Option<u64>,
-    pub endpoint: Option<crate::ipc::IpcEndpoint>,
-    pub limits: ResourceLimits,
-    pub loaded: bool,
-}
-
-static NEXT_CEXT_ID: AtomicU64 = AtomicU64::new(1);
+const STRICT_RELOCATIONS: bool = true;
 static NEXT_MODULE_LOAD_BASE: AtomicU64 = AtomicU64::new(0);
-static CEXT_REGISTRY: Mutex<Option<BTreeMap<u64, CextInstance>>> = Mutex::new(None);
-
-fn with_registry_mut<R>(f: impl FnOnce(&mut BTreeMap<u64, CextInstance>) -> R) -> R {
-    let mut guard = CEXT_REGISTRY.lock();
-    let map = guard.get_or_insert_with(BTreeMap::new);
-    f(map)
-}
-
-pub fn load_cext(name: &str, kind: CextKind, process_id: Option<u64>) -> u64 {
-    let id = NEXT_CEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let instance = CextInstance {
-        id,
-        name: name.to_string(),
-        kind,
-        process_id,
-        endpoint: None,
-        limits: ResourceLimits::default(),
-        loaded: true,
-    };
-    with_registry_mut(|registry| {
-        registry.insert(id, instance);
-    });
-    id
-}
-
-pub fn register_endpoint(id: u64, endpoint: crate::ipc::IpcEndpoint) -> bool {
-    with_registry_mut(|registry| {
-        let Some(instance) = registry.get_mut(&id) else {
-            return false;
-        };
-        instance.endpoint = Some(endpoint);
-        true
-    })
-}
-
-pub fn endpoint_for(id: u64) -> Option<crate::ipc::IpcEndpoint> {
-    with_registry_mut(|registry| registry.get(&id).and_then(|instance| instance.endpoint))
-}
-
-pub fn revoke(id: u64) -> bool {
-    with_registry_mut(|registry| {
-        if let Some(instance) = registry.get_mut(&id) {
-            instance.loaded = false;
-            instance.endpoint = None;
-            true
-        } else {
-            false
-        }
-    })
-}
-
-pub fn unregister(id: u64) -> bool {
-    with_registry_mut(|registry| registry.remove(&id).is_some())
-}
-
-type DiskInitFn = unsafe extern "C" fn(api: *const McxKernelApi) -> *const disk::McxDiskOps;
-
-extern "C" fn kernel_log(level: u32, ptr: *const u8, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    let Ok(msg) = core::str::from_utf8(unsafe { core::slice::from_raw_parts(ptr, len) }) else {
-        return;
-    };
-    match level {
-        MCX_LOG_ERROR => crate::error!("cext: {}", msg),
-        MCX_LOG_WARN => crate::warn!("cext: {}", msg),
-        MCX_LOG_INFO => crate::info!("cext: {}", msg),
-        MCX_LOG_DEBUG => crate::debug!("cext: {}", msg),
-        MCX_LOG_BOOT => {
-            crate::info!("cext: {}", msg);
-            crate::util::log::release_boot_marker(format_args!("cext: {}", msg));
-        }
-        _ => crate::info!("cext: {}", msg),
-    }
-}
-
-extern "C" fn kernel_alloc_dma(size: usize, align: usize, out_region: *mut McxDmaRegion) -> i32 {
-    if out_region.is_null() || size == 0 || align == 0 || !align.is_power_of_two() {
-        return -22;
-    }
-    if size > 256 * 1024 || align > 4096 {
-        return -38;
-    }
-    let pages = size.div_ceil(4096);
-    let phys_off = match crate::mem::paging::physical_memory_offset() {
-        Some(v) => v,
-        None => return -5,
-    };
-    let Ok(first_frame) = crate::mem::frame::allocate_contiguous_frames(pages) else {
-        return -12;
-    };
-    let phys = first_frame.start_address().as_u64();
-
-    let release = || {
-        for page in 0..pages {
-            let frame = crate::arch::memory::paging::PhysFrame::containing_address(
-                crate::arch::memory::PhysAddr::new(phys + (page as u64) * 4096),
-            );
-            let _ = crate::mem::frame::deallocate_frame(frame);
-        }
-    };
-    for page in 0..pages {
-        let frame = crate::arch::memory::paging::PhysFrame::containing_address(
-            crate::arch::memory::PhysAddr::new(phys + (page as u64) * 4096),
-        );
-        if crate::mem::frame::zero_frame(frame).is_err() {
-            release();
-            return -5;
-        }
-    }
-    let Some(virt) = phys.checked_add(phys_off) else {
-        release();
-        return -5;
-    };
-    unsafe {
-        *out_region = McxDmaRegion {
-            virt: virt as *mut u8,
-            phys,
-            len: pages * 4096,
-        };
-    }
-    0
-}
-
-extern "C" fn kernel_register_irq(irq: u8, handler: extern "C" fn(u8)) -> i32 {
-    crate::interrupt::dispatch::register_handler(irq, handler)
-}
-
-extern "C" fn kernel_now_seconds() -> u32 {
-    let ticks_per_second = crate::interrupt::timer::ticks_per_second();
-    if ticks_per_second == 0 {
-        return 0;
-    }
-    let seconds = crate::interrupt::timer::get_ticks() / ticks_per_second;
-    core::cmp::min(seconds, u32::MAX as u64) as u32
-}
-
-extern "C" fn kernel_boot_system_slot() -> u32 {
-    let Some(info) = crate::smp::boot_info() else {
-        return 0;
-    };
-    if (info.feature_flags & crate::BOOT_FEATURE_SYSTEM_SLOT) == 0 {
-        return 0;
-    }
-    info.system_slot as u32
-}
-
-static KERNEL_API: McxKernelApi = McxKernelApi {
-    abi: MCX_CEXT_ABI,
-    struct_size: core::mem::size_of::<McxKernelApi>() as u16,
-    observe_disk: disk::observe_disk,
-    alloc_dma: kernel_alloc_dma,
-    log: kernel_log,
-    register_irq: kernel_register_irq,
-    now_seconds: kernel_now_seconds,
-    boot_system_slot: kernel_boot_system_slot,
-};
-
-fn register_disk_provider(init_addr: u64, module_version: u16) -> bool {
-    let init: DiskInitFn = unsafe { core::mem::transmute(init_addr) };
-    disk::begin_observation();
-    let ops = unsafe { init(&KERNEL_API) };
-    disk::finish_observation(!ops.is_null());
-    !ops.is_null() && disk::activate_bundle(module_version, ops)
-}
-
-fn register_provider(kind: CextKind, init_addr: u64, version: u16) -> bool {
-    match kind {
-        CextKind::BlockDevice => register_disk_provider(init_addr, version),
-        CextKind::DeviceService | CextKind::Other => false,
-    }
-}
 
 fn load_boot_modules() -> bool {
-    let Ok(module) = mnu_abi::boot_module::decode(crate::init::boot_data::boot_module_bytes())
-    else {
-        crate::util::log::release_boot_marker(format_args!("cext: invalid boot module"));
+    let bytes = crate::init::boot_data::boot_module_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let Ok(module) = mnu_abi::boot_module::decode(bytes) else {
         return false;
     };
     let Ok(entries) = mnu_abi::boot_extensions::decode(module.native_modules) else {
-        crate::util::log::release_boot_marker(format_args!("cext: invalid native module index"));
         return false;
     };
-
-    let mut loaded = false;
-    for index in 0..entries.len() {
-        let entry = entries.get(index).unwrap();
-        let Some(kind) = provider_kind(entry.adapter) else {
-            return false;
-        };
-
-        let success = load_boot_module(index, kind, entry.bytes);
-        if !success && entry.required {
-            return false;
-        }
-        loaded |= success;
-    }
-    loaded
-}
-
-fn load_boot_module(index: usize, kind: CextKind, bytes: &[u8]) -> bool {
-    let Some(meta) = parse_cext(bytes) else {
-        crate::warn!("cext: invalid selected module {}", index);
-        return false;
-    };
-    let Some(mut module) = load_elf_symbol(&meta.elf, "mnu_module_init") else {
-        crate::warn!("cext: init symbol not found in selected module {}", index);
-        crate::util::log::release_boot_marker(format_args!("cext: init symbol missing {}", index));
-        return false;
-    };
-
-    if !register_provider(kind, module.address, meta.module_version) {
-        crate::warn!("cext: module init failed for {}", meta.name);
-        crate::util::log::release_boot_marker(format_args!(
-            "cext: module init failed {}",
-            meta.name
-        ));
-        return false;
-    }
-
-    module.keep_mapped();
-    load_cext(&meta.name, kind, None);
-    crate::info!("cext: loaded module {} v{}", meta.name, meta.module_version);
-    crate::util::log::release_boot_marker(format_args!("cext: loaded bundle {}", meta.name));
-    true
+    provider::activate(entries)
 }
 
 #[inline]
@@ -356,6 +87,15 @@ struct LoadedSegment {
     executable: bool,
 }
 
+impl LoadedSegment {
+    fn contains(&self, address: u64, length: u64) -> bool {
+        address
+            .checked_sub(self.vaddr)
+            .and_then(|offset| offset.checked_add(length))
+            .is_some_and(|end| end <= self.memsz)
+    }
+}
+
 #[inline]
 fn align_up_4k(v: u64) -> Option<u64> {
     v.checked_add(0xfff).map(|x| x & !0xfff)
@@ -382,7 +122,19 @@ fn alloc_module_base(span: u64) -> Option<u64> {
 fn load_elf_symbol(elf: &[u8], symbol_name: &str) -> Option<LoadedSymbol> {
     let eh = crate::elf::parse_elf_header(elf)?;
     let loaded = load_elf_image(elf, &eh)?;
-    let reloc_ok = apply_relocations(elf, &eh, loaded.base, loaded.min_vaddr, loaded.max_vaddr);
+    let reloc_ok = apply_relocations(
+        elf,
+        &eh,
+        loaded.base,
+        loaded.min_vaddr,
+        loaded.max_vaddr,
+        |address, len| {
+            loaded
+                .segments
+                .iter()
+                .any(|segment| segment.contains(address, len))
+        },
+    );
     let restore_ok = finalize_loaded_elf(&loaded);
     reloc_ok?;
     restore_ok?;
@@ -449,6 +201,9 @@ fn load_elf_image(elf: &[u8], eh: &crate::elf::Elf64Ehdr) -> Option<LoadedElf> {
         }
         let writable = (ph.p_flags & 0x2) != 0;
         let executable = (ph.p_flags & 0x1) != 0;
+        if writable && executable {
+            return None;
+        }
         let filesz = usize::try_from(ph.p_filesz).ok()?;
         let memsz = usize::try_from(ph.p_memsz).ok()?;
         if filesz > memsz {
@@ -511,9 +266,10 @@ pub fn init_runtime_config() {
     let _ = crate::config::kernel().cext;
 }
 
-#[inline]
-pub fn load_modules() {
+pub fn load_modules() -> crate::Result<()> {
     if !load_boot_modules() {
-        crate::warn!("cext: no boot bundles found");
+        crate::warn!("cext: boot extension validation or activation failed");
+        return Err(crate::Kernel::InvalidParam);
     }
+    Ok(())
 }

@@ -94,6 +94,7 @@ pub enum DeviceBus {
     Usb = 2,
     Virtio = 3,
     Other = 4,
+    Domain = 5,
 }
 
 #[repr(u8)]
@@ -398,8 +399,19 @@ impl PciConfig {
     }
 }
 
+/// 接続先の識別情報。実際の送信権は別途委譲されたハンドルで検査する。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainChannel {
+    pub protocol: DeviceString,
+    pub major: u32,
+    pub instance: u64,
+    pub generation: u64,
+    pub endpoint: InterfaceHandle,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlugKitResources {
+    channel: Option<DomainChannel>,
     mmios: Vec<Mmio>,
     irqs: Vec<Irq>,
     dma_supported: bool,
@@ -422,12 +434,30 @@ impl PlugKitResources {
             dma_supported,
             has_pci_config,
             pci_config,
+            channel: None,
             next_dma_addr: 0x1000,
         }
     }
 
     pub fn empty() -> Self {
         Self::new(Vec::new(), Vec::new(), false, false, None)
+    }
+
+    pub fn for_domain(channel: DomainChannel) -> PlugKitResult<Self> {
+        if channel.protocol.as_str().is_empty() || channel.major == 0 || channel.instance == 0
+            || channel.generation == 0 || channel.endpoint.0 == 0
+        {
+            return Err(PlugKitError::InvalidHandle);
+        }
+        Ok(Self { channel: Some(channel), ..Self::empty() })
+    }
+
+    pub fn take_channel(&mut self, protocol: &str, major: u32) -> PlugKitResult<DomainChannel> {
+        let channel = self.channel.as_ref().ok_or(PlugKitError::NoDevice)?;
+        if channel.protocol.as_str() != protocol || channel.major != major {
+            return Err(PlugKitError::NotSupported);
+        }
+        self.channel.take().ok_or(PlugKitError::NoDevice)
     }
 
     pub fn mmio_count(&self) -> usize {
@@ -782,5 +812,26 @@ impl fmt::Display for PlugKitError {
             PlugKitError::Interrupted => "Interrupted",
             PlugKitError::Unknown => "Unknown",
         })
+    }
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+
+    #[test]
+    fn channel_is_consumed_only_by_a_matching_driver() {
+        let channel = DomainChannel {
+            protocol: DeviceString::new("org.example.clock"),
+            major: 1,
+            instance: 14,
+            generation: 7,
+            endpoint: InterfaceHandle(18),
+        };
+        let mut resources = PlugKitResources::for_domain(channel.clone()).unwrap();
+        assert_eq!(resources.take_channel("org.example.clock", 2), Err(PlugKitError::NotSupported));
+        assert_eq!(resources.take_channel("org.example.clock", 1), Ok(channel));
+        assert_eq!(resources.take_channel("org.example.clock", 1), Err(PlugKitError::NoDevice));
+        assert!(PlugKitResources::empty().take_channel("org.example.clock", 1).is_err());
     }
 }

@@ -192,7 +192,7 @@ fn current_allocation_subsystem() -> AllocationSubsystem {
         4 => AllocationSubsystem::PageFault,
         5 => AllocationSubsystem::NetworkReceive,
         6 => AllocationSubsystem::NetworkTransmit,
-        7 => AllocationSubsystem::BlockIo,
+        7 => AllocationSubsystem::Reserved7,
         8 => AllocationSubsystem::ProcessCreation,
         9 => AllocationSubsystem::ThreadCreation,
         10 => AllocationSubsystem::Syscall,

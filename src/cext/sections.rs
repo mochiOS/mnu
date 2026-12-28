@@ -6,7 +6,10 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_DYNSYM: u32 = 11;
 const SHF_ALLOC: u64 = 0x2;
 const SHT_RELA: u32 = 4;
-const R_X86_64_RELATIVE: u32 = 8;
+#[cfg(target_arch = "x86_64")]
+const RELATIVE: u32 = 8;
+#[cfg(target_arch = "aarch64")]
+const RELATIVE: u32 = 1027;
 
 pub(super) fn apply_relocations(
     elf: &[u8],
@@ -14,6 +17,7 @@ pub(super) fn apply_relocations(
     base: u64,
     min_vaddr: u64,
     max_vaddr: u64,
+    mapped: impl Fn(u64, u64) -> bool,
 ) -> Option<()> {
     let shoff = eh.e_shoff as usize;
     let shentsz = eh.e_shentsize as usize;
@@ -32,7 +36,7 @@ pub(super) fn apply_relocations(
         if sh_type != SHT_RELA || (sh_flags & SHF_ALLOC) == 0 {
             continue;
         }
-        apply_section(elf, sh_off, base, min_vaddr, max_vaddr)?;
+        apply_section(elf, sh_off, base, min_vaddr, max_vaddr, &mapped)?;
     }
     Some(())
 }
@@ -43,6 +47,7 @@ fn apply_section(
     base: u64,
     min_vaddr: u64,
     max_vaddr: u64,
+    mapped: impl Fn(u64, u64) -> bool,
 ) -> Option<()> {
     let rela_off = usize::try_from(read_u64(elf, sh_off + 24)?).ok()?;
     let rela_size = usize::try_from(read_u64(elf, sh_off + 32)?).ok()?;
@@ -62,7 +67,10 @@ fn apply_section(
         let r_info = read_u64(elf, ent + 8)?;
         let r_addend = i64::from_le_bytes(elf.get(ent + 16..ent + 24)?.try_into().ok()?);
         let r_type = (r_info & 0xffff_ffff) as u32;
-        if r_type != R_X86_64_RELATIVE {
+        if r_type != RELATIVE {
+            if super::STRICT_RELOCATIONS && r_type != 0 {
+                return None;
+            }
             continue;
         }
 
@@ -71,8 +79,22 @@ fn apply_section(
         if reloc_vaddr < min_vaddr || reloc_end > max_vaddr {
             return None;
         }
-        let dst = base.checked_add(reloc_vaddr.checked_sub(min_vaddr)?)? as *mut u64;
-        let value_i128 = base as i128 + r_addend as i128 - min_vaddr as i128;
+        let address = if base == 0 {
+            reloc_vaddr
+        } else {
+            base.checked_add(reloc_vaddr.checked_sub(min_vaddr)?)?
+        };
+        // PT_LOAD の隙間は予約範囲内でもマップされていない。
+        if !mapped(address, 8) {
+            return None;
+        }
+        let dst = address as *mut u64;
+        let bias = if base == 0 {
+            0
+        } else {
+            base as i128 - min_vaddr as i128
+        };
+        let value_i128 = bias + r_addend as i128;
         if value_i128 < 0 || value_i128 > u64::MAX as i128 {
             return None;
         }
@@ -119,6 +141,11 @@ pub(super) fn find_symbol_runtime_addr(
         let strtab_offset = usize::try_from(read_u64(elf, link_sh_off + 24)?).ok()?;
         let strtab_size = usize::try_from(read_u64(elf, link_sh_off + 32)?).ok()?;
 
+        if symtab_offset.checked_add(symtab_size)? > elf.len()
+            || strtab_offset.checked_add(strtab_size)? > elf.len()
+        {
+            return None;
+        }
         let Some(value) = search_symbols(
             elf,
             symbol_name,
@@ -162,8 +189,11 @@ fn search_symbols(
             continue;
         }
         let mut end = name_off;
-        while end < elf.len() && elf[end] != 0 {
+        while end < strtab_offset + strtab_size && elf[end] != 0 {
             end += 1;
+        }
+        if end == strtab_offset + strtab_size {
+            continue;
         }
         let Ok(name_str) = core::str::from_utf8(&elf[name_off..end]) else {
             continue;
