@@ -1,3 +1,4 @@
+use crate::arch::interrupts::without_interrupts;
 use crate::arch::memory::{
     paging::{mapper::MapToError, FrameAllocator, Mapper, Page, PageTableFlags, Size4KiB},
     VirtAddr,
@@ -158,6 +159,8 @@ impl HardenedKernelHeap {
         KERNEL_HEAP_PTR.store(self as *const Self as usize, Ordering::Release);
     }
 
+    // 割り込み処理でもヒープを使う。ロックを待つ前からガードの破棄まで、
+    // 同じ CPU で割り込みによる再入を許さない。
     // ヒープからスラブ全体を確保する。二つのロックは同時に持たず、
     // 断片化でスラブを作れない場合は通常の割り当てに戻す。
     unsafe fn allocate_raw(&self, layout: Layout) -> *mut u8 {
@@ -166,7 +169,7 @@ impl HardenedKernelHeap {
             return slot;
         }
 
-        let raw = GlobalAlloc::alloc(&self.inner, layout);
+        let raw = without_interrupts(|| GlobalAlloc::alloc(&self.inner, layout));
         if !raw.is_null() {
             performance::gauge_add(GaugeMetric::HeapReservedBytes, layout.size() as u64);
         }
@@ -194,20 +197,19 @@ impl HardenedKernelHeap {
             return ptr::null_mut();
         }
 
-        if let Some(offset) = self.slabs.lock().take(layout) {
+        if let Some(offset) = without_interrupts(|| self.slabs.lock().take(layout)) {
             return (HEAP_START + offset) as *mut u8;
         }
 
-        let base = GlobalAlloc::alloc(&self.inner, SLAB_LAYOUT);
+        let base = without_interrupts(|| GlobalAlloc::alloc(&self.inner, SLAB_LAYOUT));
         if base.is_null() {
             return base;
         }
-        if !self
-            .slabs
-            .lock()
-            .register(base as usize - HEAP_START, layout)
-        {
-            GlobalAlloc::dealloc(&self.inner, base, SLAB_LAYOUT);
+        let registered = without_interrupts(|| {
+            self.slabs.lock().register(base as usize - HEAP_START, layout)
+        });
+        if !registered {
+            without_interrupts(|| GlobalAlloc::dealloc(&self.inner, base, SLAB_LAYOUT));
             return ptr::null_mut();
         }
 
@@ -217,7 +219,7 @@ impl HardenedKernelHeap {
 
     unsafe fn release_raw(&self, mut raw: *mut u8, mut layout: Layout) {
         let release = if reuse::eligible(layout) {
-            self.slabs.lock().release(raw as usize - HEAP_START, layout)
+            without_interrupts(|| self.slabs.lock().release(raw as usize - HEAP_START, layout))
         } else {
             reuse::Release::Direct
         };
@@ -231,7 +233,7 @@ impl HardenedKernelHeap {
         }
 
         performance::gauge_subtract(GaugeMetric::HeapReservedBytes, layout.size() as u64);
-        GlobalAlloc::dealloc(&self.inner, raw, layout);
+        without_interrupts(|| GlobalAlloc::dealloc(&self.inner, raw, layout));
     }
 
     fn release_block(&self, block: QuarantinedBlock) {
@@ -247,7 +249,7 @@ impl HardenedKernelHeap {
     }
 
     fn release_one_quarantine_block(&self) -> Option<QuarantinedBlock> {
-        let block = self.quarantine.lock().pop_oldest();
+        let block = without_interrupts(|| self.quarantine.lock().pop_oldest());
         if let Some(block) = block {
             performance::gauge_subtract(
                 GaugeMetric::HeapQuarantinedBytes,
@@ -468,19 +470,22 @@ unsafe impl GlobalAlloc for HardenedKernelHeap {
             raw_ptr,
             raw_layout,
         };
-        let mut quarantine = self.quarantine.lock();
-        if quarantine.contains(ptr) {
+        let Some(evicted) = without_interrupts(|| {
+            let mut quarantine = self.quarantine.lock();
+            if quarantine.contains(ptr) {
+                return None;
+            }
+            // 隔離キューから追い出される前に上書きを終える。
+            ptr::write_bytes(ptr, 0xDD, header.user_size as usize);
+            Some(quarantine.push(block))
+        }) else {
             crate::warn!("heap double free detected at {:#x}", ptr as u64);
             crate::audit::log(
                 crate::audit::AuditEventKind::Quarantine,
                 "heap double free detected",
             );
             return;
-        }
-
-        ptr::write_bytes(ptr, 0xDD, header.user_size as usize);
-        let evicted = quarantine.push(block);
-        drop(quarantine);
+        };
 
         performance::increment(CounterMetric::HeapFrees, 1);
         performance::increment(CounterMetric::HeapFreedBytes, u64::from(header.user_size));
