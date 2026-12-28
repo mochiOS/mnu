@@ -2,6 +2,7 @@
 
 /// ブートローダーからmnuへ渡す起動情報のABIです。
 pub mod boot;
+pub mod boot_media;
 pub mod arm64_interrupts;
 /// Boot-selected native modules, in dependency order.
 pub mod boot_extensions;

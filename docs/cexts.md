@@ -1,7 +1,7 @@
 # CEXT V1
 
 The boot module contains a version 2 index of V1 packages. The packer in
-scripts/mmake/pack-cext-v1.py checks the dependency order. The loader in
+cexts/tools/cext checks the dependency order. The loader in
 src/cext/provider.rs validates the index, the ELF entry and all callback
 addresses before starting an extension. Loaded extensions are trusted code
 in the System domain. They cannot protect plaintext from that domain.

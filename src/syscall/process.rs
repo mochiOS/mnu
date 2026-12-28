@@ -743,15 +743,13 @@ pub fn find_process_by_name(name_ptr: u64, len: u64) -> u64 {
         None => return 0,
     };
 
-    // IPCの宛先はプロセスIDではなくスレッドIDなので、
-    // 対象プロセスに属する先頭スレッドIDを返す。
-    let mut thread_id: Option<u64> = None;
+    // キューの空き枠は再利用される。後発のワーカーが若い枠を得ても、
+    // 名前解決は生存している最古のスレッドの端点を返す。
+    let mut thread_id = None;
     task::for_each_thread(|thread| {
-        if thread_id.is_none()
-            && thread.process_id() == pid
-            && thread.state() != task::ThreadState::Terminated
-        {
-            thread_id = Some(thread.id().as_u64());
+        if thread.process_id() == pid && thread.state() != task::ThreadState::Terminated {
+            let id = thread.id().as_u64();
+            thread_id = Some(thread_id.map_or(id, |current: u64| current.min(id)));
         }
     });
 

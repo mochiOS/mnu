@@ -3,8 +3,8 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use mnu_abi::cext::{ABI, Extension, Grant, Host, Instance, Request, Status};
-use mnu_abi::cext::{BOOT_TRANSPORT, Pinned, TransportHost};
+use mnu_abi::cext::{Extension, Grant, Host, Instance, Request, Status, ABI};
+use mnu_abi::cext::{Pinned, TransportHost, BOOT_TRANSPORT};
 use mnu_abi::status::Error;
 use spin::Mutex;
 
@@ -30,6 +30,7 @@ struct Module {
     ops: Extension,
     state: State,
     interfaces: BTreeMap<u64, Option<u64>>,
+    automatic: Option<u64>,
     parents: Vec<Instance>,
     pending: BTreeMap<u64, Pending>,
     last_id: u64,
@@ -49,21 +50,31 @@ pub(super) fn start_image(
     ops: Extension,
     provides: &[u64],
     requires: &[u64],
+    automatic: Option<u64>,
     retain: impl FnOnce(),
 ) -> Result<Instance, Status> {
-    register(ops, provides, requires, false, retain)
+    if let Some(interface) = automatic {
+        if provides != [interface]
+            || interface == BOOT_TRANSPORT
+            || mnu_abi::cext::DEVICE_TRANSPORTS.contains(&interface)
+        {
+            return Err(INVALID);
+        }
+    }
+    register(ops, provides, requires, automatic, false, retain)
 }
 
 /// ブート側が所有する接続ごとに同じ事前リンク済みの拡張を起動する。
 /// これらの接続は名前で解決可能な大域インターフェースを公開しない。
 pub(super) fn start_private(ops: Extension) -> Result<Instance, Status> {
-    register(ops, &[], &[], true, || {})
+    register(ops, &[], &[], None, true, || {})
 }
 
 fn register(
     ops: Extension,
     provides: &[u64],
     requires: &[u64],
+    automatic: Option<u64>,
     private: bool,
     retain: impl FnOnce(),
 ) -> Result<Instance, Status> {
@@ -88,7 +99,8 @@ fn register(
         // per instance. Two independently scheduled channels cannot share it.
         let mut has_transport = false;
         for &interface in provides {
-            if interface == BOOT_TRANSPORT || mnu_abi::cext::DEVICE_TRANSPORTS.contains(&interface) {
+            if interface == BOOT_TRANSPORT || mnu_abi::cext::DEVICE_TRANSPORTS.contains(&interface)
+            {
                 if has_transport {
                     return Err(INVALID);
                 }
@@ -126,6 +138,7 @@ fn register(
                 ops,
                 state: State::Starting,
                 interfaces,
+                automatic,
                 parents,
                 pending: BTreeMap::new(),
                 last_id: 0,
@@ -362,6 +375,43 @@ extern "C" fn release(id: Instance, handle: u64) -> Status {
         }
     }
     INVALID
+}
+
+const SLOTS: usize = mnu_abi::domain::DEVICE_SLOTS as usize;
+
+/// Reserve platform and numbered endpoints first. BTreeMap iteration then
+/// assigns the remaining endpoints in activation order, independent of timing.
+pub(super) fn device_interfaces(platform: [bool; SLOTS]) -> Result<[Option<u64>; SLOTS], Error> {
+    let registry = REGISTRY.lock();
+    let running = registry
+        .iter()
+        .filter(|(_, module)| module.state == State::Running);
+    let fixed: [u64; SLOTS] = mnu_abi::cext::DEVICE_TRANSPORTS;
+    let mut slots = [None; SLOTS];
+    for (slot, interface) in fixed.into_iter().enumerate() {
+        if running
+            .clone()
+            .any(|(&id, module)| module.interfaces.get(&interface) == Some(&Some(id)))
+        {
+            if platform[slot] {
+                return Err(Error::AlreadyExists);
+            }
+            slots[slot] = Some(interface);
+        }
+    }
+    let mut free = slots
+        .iter_mut()
+        .zip(platform)
+        .filter_map(|(slot, reserved)| (!reserved && slot.is_none()).then_some(slot));
+    for (&id, module) in running {
+        if let Some(interface) = module.automatic {
+            if module.interfaces.get(&interface) != Some(&Some(id)) {
+                return Err(Error::NotReady);
+            }
+            *free.next().ok_or(Error::LimitExceeded)? = Some(interface);
+        }
+    }
+    Ok(slots)
 }
 
 pub(super) fn published(interface: u64) -> Option<Instance> {

@@ -4,7 +4,7 @@ use super::domain::{Channel, Exchange, Failure};
 use crate::ipc::{self, IpcEndpoint, Message};
 use crate::task::{self, HandleRights, KernelObject, ObjectHandleEntry};
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
-use mnu_abi::domain::{HEADER, Header};
+use mnu_abi::domain::{Header, HEADER};
 use mnu_abi::status::Error;
 use spin::Mutex;
 
@@ -279,6 +279,7 @@ pub(crate) fn install_devices(
     install_boot: impl FnOnce(&mut task::Process) -> Result<Registration, Error>,
 ) -> Result<PendingConnections, Error> {
     let devices = *DEVICES.lock();
+    let interfaces = super::runtime::device_interfaces(devices.map(|item| item.is_some()))?;
     let mut installed = alloc::vec::Vec::new();
     installed
         .try_reserve_exact(devices.len() + 1)
@@ -286,14 +287,11 @@ pub(crate) fn install_devices(
     let result = (|| {
         for (slot, exchange) in devices.into_iter().enumerate() {
             let key = mnu_abi::domain::DEVICE_BASE + slot as u64;
-            let channel = match (
-                exchange,
-                Channel::published(mnu_abi::cext::DEVICE_TRANSPORTS[slot]),
-            ) {
+            let channel = match (exchange, interfaces[slot]) {
                 (Some(exchange), None) => {
                     Channel::open(exchange).map_err(|_| Error::ResourceUnavailable)?
                 }
-                (None, Some(channel)) => channel,
+                (None, Some(interface)) => Channel::published(interface).ok_or(Error::NotReady)?,
                 (None, None) => continue,
                 _ => return Err(Error::AlreadyExists),
             };

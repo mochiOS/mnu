@@ -42,7 +42,20 @@ fn load(package: Package<'_>) -> Option<u64> {
     let ops = entry(&module)?;
     let provides: Vec<_> = package.provides.iter().collect();
     let requires: Vec<_> = package.requires.iter().collect();
-    runtime::start_image(ops, &provides, &requires, || module.keep_mapped()).ok()
+    // An automatic transport declares a stable interface derived from its
+    // package name. It consumes a launch slot only after a successful start.
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(cext::NAMED_TRANSPORT_PREFIX)
+        .chain_update(package.name)
+        .chain_update(".v1")
+        .finalize();
+    let named = u64::from_le_bytes(digest[..8].try_into().ok()?);
+    let automatic = provides.contains(&named).then_some(named);
+    runtime::start_image(ops, &provides, &requires, automatic, || {
+        module.keep_mapped()
+    })
+    .ok()
 }
 
 pub(super) fn activate(entries: Modules<'_>) -> bool {

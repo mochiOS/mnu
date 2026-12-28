@@ -3,7 +3,7 @@ use super::*;
 use core::sync::atomic::AtomicUsize;
 
 fn start(ops: Extension, provides: &[u64], requires: &[u64]) -> Result<Instance, Status> {
-    start_image(ops, provides, requires, || {})
+    start_image(ops, provides, requires, None, || {})
 }
 
 static QUIESCES: AtomicUsize = AtomicUsize::new(0);
@@ -143,7 +143,9 @@ fn rollback_before_publication_and_retry() {
         ..PROVIDER
     };
     assert_eq!(
-        start_image(ops, &[31, 32], &[], || panic!("rolled back image retained")),
+        start_image(ops, &[31, 32], &[], None, || panic!(
+            "rolled back image retained"
+        )),
         Err(INVALID)
     );
     assert_eq!(start(Extension { start: fail, ..ops }, &[31], &[]), Err(-5));
@@ -190,9 +192,71 @@ fn stop_during_submit_closes_admission_and_notifications_expire_with_request() {
 fn a_boot_instance_cannot_share_its_frame_between_workers() {
     let [a, b, ..] = mnu_abi::cext::DEVICE_TRANSPORTS;
     for interfaces in [[BOOT_TRANSPORT, a], [a, b]] {
-        let result = start_image(PROVIDER, &interfaces, &[], || {
+        let result = start_image(PROVIDER, &interfaces, &[], None, || {
             panic!("retained invalid image")
         });
         assert_eq!(result, Err(INVALID));
     }
+}
+
+#[test]
+fn automatic_devices_respect_platform_and_fixed_slots() {
+    let fixed = mnu_abi::cext::DEVICE_TRANSPORTS[1];
+    unsafe extern "C" fn numbered(
+        id: Instance,
+        host: *const Host,
+        _: *const Grant,
+        _: u32,
+    ) -> Status {
+        (unsafe { &*host }.publish)(id, mnu_abi::cext::DEVICE_TRANSPORTS[1], id)
+    }
+    unsafe extern "C" fn auto(id: Instance, host: *const Host, _: *const Grant, _: u32) -> Status {
+        (unsafe { &*host }.publish)(id, 901, id)
+    }
+
+    let ops = Extension {
+        start: auto,
+        quiesce: finish,
+        ..PROVIDER
+    };
+    let named = start_image(ops, &[901], &[], Some(901), || {}).unwrap();
+    let manual = start(
+        Extension {
+            start: numbered,
+            ..ops
+        },
+        &[fixed],
+        &[],
+    )
+    .unwrap();
+    let mut reserved = [false; SLOTS];
+    reserved[0] = true;
+    reserved[2..5].fill(true);
+    let slots = device_interfaces(reserved).unwrap();
+    assert_eq!(slots[0], None);
+    assert_eq!(slots[1], Some(fixed));
+    assert_eq!(slots[5], Some(901));
+    reserved[1] = true;
+    assert_eq!(device_interfaces(reserved), Err(Error::AlreadyExists));
+    assert_eq!(stop(manual), 0);
+    assert_eq!(device_interfaces([true; SLOTS]), Err(Error::LimitExceeded));
+    assert_eq!(stop(named), 0);
+    assert!(device_interfaces([false; SLOTS])
+        .unwrap()
+        .iter()
+        .all(Option::is_none));
+}
+
+#[test]
+fn a_named_channel_cannot_alias_a_numbered_or_boot_channel() {
+    for channel in [BOOT_TRANSPORT, mnu_abi::cext::DEVICE_TRANSPORTS[4]] {
+        assert_eq!(
+            start_image(PROVIDER, &[channel], &[], Some(channel), || {}),
+            Err(INVALID)
+        );
+    }
+    assert_eq!(
+        start_image(PROVIDER, &[1, 2], &[], Some(1), || {}),
+        Err(INVALID)
+    );
 }
