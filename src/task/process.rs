@@ -1092,6 +1092,11 @@ impl Process {
         core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("???")
     }
 
+    /// 表のロックを解放してから、ヒープ確保なしで診断を出力するためのコピー。
+    pub(crate) fn name_snapshot(&self) -> ([u8; 32], usize) {
+        (self.name, self.name_len)
+    }
+
     /// プロセスの状態を取得
     pub fn state(&self) -> ProcessState {
         self.state

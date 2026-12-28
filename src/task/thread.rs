@@ -731,6 +731,11 @@ impl Thread {
         self.upcall.exception_diagnostic = Some(exception);
     }
 
+    /// 例外処理中に再度フォルトした場合も、先行する診断情報を消費せず参照する。
+    pub(crate) fn pending_exception(&self) -> Option<crate::util::process_diagnostics::Exception> {
+        self.upcall.exception_diagnostic
+    }
+
     pub fn take_exception(&mut self) -> Option<crate::util::process_diagnostics::Exception> {
         self.upcall.exception_diagnostic.take()
     }

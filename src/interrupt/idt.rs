@@ -722,6 +722,7 @@ pub(super) fn page_fault_handler(
     }
 
     if is_user_mode {
+        error!("  Memory fault cause: {:?}", fault_cause);
         log_faulting_user(&stack_frame);
 
         error!("Terminating faulting user process");
@@ -931,15 +932,23 @@ fn log_faulting_user(stack_frame: &InterruptStackFrame) {
     let Some(tid) = crate::task::current_thread_id() else {
         return;
     };
-    let Some((pid, name)) = crate::task::with_thread(tid, |t| {
-        let pid = t.process_id();
-        let name = crate::task::with_process(pid, |p| alloc::string::String::from(p.name()))
-            .unwrap_or_else(|| alloc::string::String::from("<unknown>"));
-        (pid, name)
+    let Some((pid, pending)) = crate::task::with_thread(tid, |thread| {
+        (thread.process_id(), thread.pending_exception())
     }) else {
         return;
     };
-
+    // メモリ枯渇時にも出力できるよう、表のロックを重ねず固定長の名前だけコピーする。
+    let snapshot = crate::task::with_process(pid, |process| process.name_snapshot());
+    let name = snapshot
+        .as_ref()
+        .and_then(|(bytes, len)| core::str::from_utf8(bytes.get(..*len)?).ok())
+        .unwrap_or("<unknown>");
+    if let Some(first) = pending {
+        error!(
+            "Interrupted user exception: pid={:?}, tid={:?}, vector={}, cause={}, address={:#x}, rip={:#x}, rsp={:#x}",
+            pid, tid, first.vector, first.cause, first.address, first.instruction, first.stack_pointer
+        );
+    }
     error!(
         "Faulting user context: pid={:?}, tid={:?}, process='{}', rip={:#x}, rsp={:#x}",
         pid,
