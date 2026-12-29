@@ -1195,6 +1195,10 @@ pub const STORAGE_CONTROL_LIST_AUXILIARY: u16 = 0x8000;
 pub const STORAGE_STATUS_OK: u32 = 0;
 pub const STORAGE_STATUS_END: u32 = 6;
 
+/// Catalogue INSPECT, device 0, arguments [selector, 0, 0, 0].
+/// Returns the selected medium's generation, count of 512-byte sectors,
+/// and two reserved zeros. This identifies no writable device or region.
+pub const STORAGE_QUERY_BOOT_CAPACITY: u64 = 0x8000;
 pub const STORAGE_QUERY_DEVICE_IDENTITY: u64 = 3;
 pub const STORAGE_QUERY_DISK: u64 = 0;
 pub const STORAGE_QUERY_PARTITION_GUIDS: u64 = 1;
