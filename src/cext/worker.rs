@@ -1,15 +1,17 @@
 //! 一接続につき受信者は一つ。IPC が所有するメッセージを取り出し、
 //! 返信にも同じ領域を使う。処理中はスケジューラーやメールボックスをロックしない。
 use super::domain::{Channel, Exchange, Failure};
+use crate::interrupt::spinlock::SpinLock;
 use crate::ipc::{self, IpcEndpoint, Message};
 use crate::task::{self, HandleRights, KernelObject, ObjectHandleEntry};
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
 use mnu_abi::domain::{Header, HEADER};
 use mnu_abi::status::Error;
-use spin::Mutex;
 
 const STACK: usize = 32 * 1024;
-static WORKERS: Mutex<BTreeMap<u64, Arc<Channel>>> = Mutex::new(BTreeMap::new());
+// IPC 送信中の owns() からも参照する。割り込みによる再入を防ぎ、
+// 通信やスレッド操作に入る前に必ず表のロックを解放する。
+static WORKERS: SpinLock<BTreeMap<u64, Arc<Channel>>> = SpinLock::new(BTreeMap::new());
 
 pub(crate) fn install(
     process: &mut task::Process,
@@ -259,8 +261,8 @@ pub(crate) fn install_platform(process: &mut task::Process) -> Result<Registrati
 
 // Optional endpoints are bound only by the boot platform. The opaque
 // device description is supplied by the peer, never by a requesting child.
-static DEVICES: Mutex<[Option<Exchange>; mnu_abi::domain::DEVICE_SLOTS as usize]> =
-    Mutex::new([None; mnu_abi::domain::DEVICE_SLOTS as usize]);
+static DEVICES: SpinLock<[Option<Exchange>; mnu_abi::domain::DEVICE_SLOTS as usize]> =
+    SpinLock::new([None; mnu_abi::domain::DEVICE_SLOTS as usize]);
 
 pub fn bind_device(exchange: Exchange) -> Result<(), Error> {
     let mut devices = DEVICES.lock();

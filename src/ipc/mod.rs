@@ -5,7 +5,6 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
 
 mod message_cache;
 pub(crate) use message_cache::{allocate_message, release_message};
@@ -68,10 +67,14 @@ pub(crate) const ENDPOINT_HANDLE_LIMIT: u64 = 0x7fff_ffff;
 pub(crate) static NEXT_ENDPOINT_HANDLE: AtomicU64 = AtomicU64::new(ENDPOINT_HANDLE_BASE);
 pub(crate) static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
-pub(crate) static ENDPOINTS: Mutex<Option<BTreeMap<u64, EndpointRecord>>> = Mutex::new(None);
+// 割り込み禁止中の IPC 経路からも参照する。保持中の割り込みによる再入・
+// プリエンプションを防ぎ、競合中も TLB 無効化要求に応答する。
+// 両方が必要な場合は既定ハンドル表、次にレコード表の順に取得する。
+pub(crate) static ENDPOINTS: SpinLock<Option<BTreeMap<u64, EndpointRecord>>> =
+    SpinLock::new(None);
 // キーには再利用されるスレッド ID を使わず、IPC の有効期間ごとに一意の値を使う。
-pub(crate) static DEFAULT_ENDPOINTS_BY_GENERATION: Mutex<Option<BTreeMap<u64, u64>>> =
-    Mutex::new(None);
+pub(crate) static DEFAULT_ENDPOINTS_BY_GENERATION: SpinLock<Option<BTreeMap<u64, u64>>> =
+    SpinLock::new(None);
 
 pub fn endpoint_for_thread(thread_id: u64) -> Option<IpcEndpoint> {
     let (slot, generation) = crate::task::ipc_slot_index_and_generation_by_u64(thread_id)?;
