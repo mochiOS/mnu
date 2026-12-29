@@ -278,7 +278,7 @@ pub fn bind_device(exchange: Exchange) -> Result<(), Error> {
 /// starts. Roll back earlier registrations if a later binding fails.
 pub(crate) fn install_devices(
     process: &mut task::Process,
-    install_boot: impl FnOnce(&mut task::Process) -> Result<Registration, Error>,
+    install_boot: impl FnOnce(&mut task::Process) -> Result<Option<Registration>, Error>,
 ) -> Result<PendingConnections, Error> {
     let devices = *DEVICES.lock();
     let interfaces = super::runtime::device_interfaces(devices.map(|item| item.is_some()))?;
@@ -303,7 +303,7 @@ pub(crate) fn install_devices(
     })();
     match result {
         Ok(boot) => {
-            installed.push(boot);
+            installed.extend(boot);
             Ok(PendingConnections(installed))
         }
         Err(error) => {
