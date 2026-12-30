@@ -278,13 +278,16 @@ pub fn bind_device(exchange: Exchange) -> Result<(), Error> {
 /// starts. Roll back earlier registrations if a later binding fails.
 pub(crate) fn install_devices(
     process: &mut task::Process,
-    install_boot: impl FnOnce(&mut task::Process) -> Result<Option<Registration>, Error>,
+    install_boot: impl FnOnce(
+        &mut task::Process,
+        &mut alloc::vec::Vec<Registration>,
+    ) -> Result<(), Error>,
 ) -> Result<PendingConnections, Error> {
     let devices = *DEVICES.lock();
     let interfaces = super::runtime::device_interfaces(devices.map(|item| item.is_some()))?;
     let mut installed = alloc::vec::Vec::new();
     installed
-        .try_reserve_exact(devices.len() + 1)
+        .try_reserve_exact(devices.len() + 2)
         .map_err(|_| Error::ResourceUnavailable)?;
     let result = (|| {
         for (slot, exchange) in devices.into_iter().enumerate() {
@@ -299,13 +302,10 @@ pub(crate) fn install_devices(
             };
             installed.push(attach(process, key, channel)?);
         }
-        install_boot(process)
+        install_boot(process, &mut installed)
     })();
     match result {
-        Ok(boot) => {
-            installed.extend(boot);
-            Ok(PendingConnections(installed))
-        }
+        Ok(()) => Ok(PendingConnections(installed)),
         Err(error) => {
             for registration in installed.into_iter().rev() {
                 process

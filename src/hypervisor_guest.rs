@@ -107,5 +107,8 @@ pub(crate) fn install_boot_connections(
     if requires_private_code() {
         return worker::install_devices(process, channel::install);
     }
-    worker::install_devices(process, |process| worker::install_platform(process).map(Some))
+    worker::install_devices(process, |process, installed| {
+        installed.push(worker::install_platform(process)?);
+        Ok(())
+    })
 }
